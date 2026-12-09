@@ -215,7 +215,7 @@ class Pipeline:
                     start = bcfg.get('start')
                     if not start:
                         raise BranchQuarantine(rid, branch, f'Il branch di integrazione {branch} non esiste e manca lo SHA di partenza autorizzato (integration_branches.{branch}.start)')
-                    g.run(pre, 'switch', '-c', branch, start)
+                    g.switch_verified(pre, branch, start)
                     if repo_cfg.get('push', True):
                         self.promotion_guard(None)
                         g.push(pre, branch, list(repo_cfg['integration_branches']), repo_cfg.get('protected_branches', []))
@@ -223,7 +223,7 @@ class Pipeline:
                 else:
                     if rec and rec.get('head') and rec['head'] != remote:
                         raise BranchQuarantine(rid, branch, f'{branch}: remoto {remote[:12]} diverso dalla testa registrata {rec["head"][:12]}')
-                    g.run(pre, 'switch', '-c', branch, '--track', f'origin/{branch}')
+                    g.switch_verified(pre, branch, remote, track=f'origin/{branch}')
                     head = remote
                 d.parent.mkdir(parents=True, exist_ok=True)
                 pre.rename(d)
@@ -298,7 +298,7 @@ class Pipeline:
             base_ref = f'origin/{task["integration_branch"]}' if repo_cfg.get('push', True) else 'FETCH_HEAD'
             if g.sha(pre, base_ref) != head:
                 raise OrchestratorError('Branch di integrazione avanzato durante l\'inizializzazione; riprovo')
-            g.run(pre, 'switch', '-c', br, head)
+            g.switch_verified(pre, br, head)
             pre.rename(self.repo_dir(tid))
         t.update(base=head, expected_head=head, started=True, branch=br, git_config_fp=git_config_fingerprint(self.repo_dir(tid)))
         self.note(t, f'inizializzato su {head[:12]}, branch {br}')
@@ -702,10 +702,12 @@ class Pipeline:
             with tempfile.TemporaryDirectory(prefix='init-', dir=self.root / 'worktrees') as tmp:
                 pre = Path(tmp) / 'repo'
                 g.clone(tmp, rc['url'], pre)
-                if g.remote_ref(pre, rb):
-                    g.run(pre, 'switch', '-c', rb, '--track', f'origin/{rb}')
+                remote = g.remote_ref(pre, rb)
+                if remote:
+                    g.switch_verified(pre, rb, remote, track=f'origin/{rb}')
                 else:
-                    g.run(pre, 'switch', '-c', rb, f"origin/{task['integration_branch']}")
+                    head = g.sha(pre, f"origin/{task['integration_branch']}")
+                    g.switch_verified(pre, rb, head)
                 d.parent.mkdir(parents=True, exist_ok=True)
                 pre.rename(d)
         g.sync_guard(d, rb)

@@ -112,6 +112,10 @@ class Git:
             (self.sleeper or time.sleep)(min(5, max(0, end - time.monotonic())))
 
     def run(self, cwd, *args, check=True, identity=None, timeout=None):
+        return self._run_result(cwd, *args, check=check, identity=identity, timeout=timeout).stdout.strip()
+
+    def _run_result(self, cwd, *args, check=True, identity=None, timeout=None):
+        """Keep the result and its unique log paths local to this invocation."""
         pre = []
         if identity:
             pre = ['-c', f"user.name={identity['name']}", '-c', f"user.email={identity['email']}"]
@@ -123,7 +127,7 @@ class Git:
                 raise StopRequested('STOP durante Git; verificare il journal al riavvio')
             transient = network and r.returncode != 0 and (r.timed_out or bool(NET.search(r.stderr)))
             if r.returncode == 0 and not r.timed_out:
-                return r.stdout.strip()
+                return r
             if transient and attempt < len(delays):
                 if self.on_retry:
                     self.on_retry(args[0], attempt + 1, len(delays) + 1, delays[attempt])
@@ -133,7 +137,7 @@ class Git:
                 raise NetworkUnavailable(f'git {args[0]}: rete non disponibile dopo {attempt + 1} tentativi; log {r.stderr_path}')
             if check:
                 raise GitError(f"git {' '.join(args[:2])}: exit {r.returncode}; log {r.stdout_path} / {r.stderr_path}\n{r.stderr[-800:]}")
-            return r.stdout.strip()
+            return r
 
     def rc(self, cwd, *args):
         r = run_process(['git', *self.safe, *args], cwd, self.log_dir, 'git', timeout=self.timeout, env=self.env)
@@ -151,9 +155,33 @@ class Git:
     def branch(self, cwd):
         return self.run(cwd, 'branch', '--show-current')
 
+    @staticmethod
+    def _evidence(result):
+        return (f'exit={result.returncode}, timeout={result.timed_out}, stdout={result.stdout[-300:]!r}, '
+                f'stderr={result.stderr[-300:]!r}, log={result.stdout_path} / {result.stderr_path}')
+
     def require_branch(self, cwd, branch):
-        if self.branch(cwd) != branch:
-            raise IntegrityError(f'Branch inatteso in {cwd}: atteso {branch}')
+        result = self._run_result(cwd, 'branch', '--show-current', check=False)
+        if result.returncode or result.timed_out or result.stdout.strip() != branch:
+            raise IntegrityError(f'Branch inatteso in {cwd}: atteso {branch}; {self._evidence(result)}')
+
+    def switch_verified(self, cwd, branch, expected_sha, track=None):
+        """Verify branch AND exact commit before publishing or adopting a fresh clone.
+
+        Preserve diagnostics from the actual switch and queries, not a shared
+        'last result' variable. A mismatch is never retried as a successful switch.
+        """
+        args = ('--track', track) if track is not None else (expected_sha,)
+        switched = self._run_result(cwd, 'switch', '-c', branch, *args, check=False)
+        if switched.returncode or switched.timed_out:
+            raise IntegrityError(f'Switch fallito in {cwd}: atteso {branch}; {self._evidence(switched)}')
+        try:
+            self.require_branch(cwd, branch)
+            head = self._run_result(cwd, 'rev-parse', 'HEAD', check=False)
+            if head.returncode or head.timed_out or head.stdout.strip() != expected_sha:
+                raise IntegrityError(f'HEAD inatteso in {cwd}: atteso {expected_sha}; {self._evidence(head)}')
+        except (IntegrityError, GitError) as ex:
+            raise IntegrityError(f'{ex}; switch: {self._evidence(switched)}') from ex
 
     def remote_url(self, cwd):
         return self.run(cwd, 'remote', 'get-url', 'origin')
