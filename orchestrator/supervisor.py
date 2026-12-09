@@ -36,7 +36,7 @@ def supervise(instance, approve_by=None):
             note('supervisore interrotto da tastiera')
             return 0
         svc = read_json(instance / 'state' / 'service.json', {})
-        if rc == 0 or svc.get('stopped_by_operator'):
+        if rc == 0 or svc.get('stopped_by_operator') or svc.get('stop_requested'):
             note(f'servizio arrestato dall\'operatore (exit {rc}): nessun riavvio')
             return 0
         if rc == 2:

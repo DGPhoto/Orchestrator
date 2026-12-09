@@ -119,6 +119,8 @@ class Git:
         delays = self.delays if network else ()
         for attempt in range(len(delays) + 1):
             r = run_process(['git', *self.safe, *pre, *args], cwd, self.log_dir, 'git', timeout=timeout or self.timeout, env=self.env)
+            if r.cancelled:
+                raise StopRequested('STOP durante Git; verificare il journal al riavvio')
             transient = network and r.returncode != 0 and (r.timed_out or bool(NET.search(r.stderr)))
             if r.returncode == 0 and not r.timed_out:
                 return r.stdout.strip()
@@ -135,7 +137,9 @@ class Git:
 
     def rc(self, cwd, *args):
         r = run_process(['git', *self.safe, *args], cwd, self.log_dir, 'git', timeout=self.timeout, env=self.env)
-        return r.returncode
+        if r.cancelled:
+            raise StopRequested('STOP durante Git')
+        return -1 if r.timed_out else r.returncode
 
     # --- interrogazioni
     def sha(self, cwd, ref='HEAD'):

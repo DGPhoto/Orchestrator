@@ -46,7 +46,8 @@ class Permanent(Env):
         self.run_ticks(svc, 6)
         self.assertEqual(svc.svc['status'], 'WAITING_BUDGET')
         self.assertEqual(self.tstate(svc, 'T1')['status'], 'WAITING_BUDGET')
-        self.assertTrue(any(json.loads(l)['event'] == 'budget' for l in open(self.instance / 'notifications.jsonl')))
+        with open(self.instance / 'notifications.jsonl', encoding='utf-8') as f:
+            self.assertTrue(any(json.loads(l)['event'] == 'budget' for l in f))
         r = self.control(svc, 'budget-set', key='agent_sessions', value=None)
         self.assertTrue(r['ok'])
         self.run_ticks(svc, 6)
@@ -279,7 +280,11 @@ class Persistence(Env):
         svc.tick()
         self.assertIn('T1', svc.jobs)
         import time
-        time.sleep(1.5)
+        partial = svc.pipeline.repo_dir('T1') / 'src/a.txt'
+        deadline = time.monotonic() + 15
+        while not partial.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(partial.exists(), 'agent did not produce partial work before STOP')
         svc.request_stop('op', now=True)
         svc.jobs['T1'].thread.join(20)
         svc.tick()

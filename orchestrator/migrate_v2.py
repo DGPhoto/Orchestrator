@@ -14,10 +14,13 @@ import hashlib
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .core.config import load_config
 from .core.plan import tasks_by_id, validate_plan
+from .core.gitops import Perimeter
+from .core.services import WAITING_QUOTA
 from .core.questions import Questions
 from .core.state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, READY, STEP_DEVELOP, STEP_INTEGRATE, STEP_PUBLISH,
                          STEP_REVIEW, Store, new_task_state)
@@ -82,7 +85,7 @@ def plan_report(v2_home, v2_plan, cfg, v3_plan):
     return control, rows, problems
 
 
-def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=False):
+def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=False, confirm_scope_change=False):
     instance = Path(instance)
     v2_home = Path(v2_home)
     cfg = load_config(instance)
@@ -112,6 +115,9 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
         return 1 if (problems or busy) else 0
     if busy or [p for p in problems if 'assente' in p or 'branch' in p]:
         print('Migrazione rifiutata: risolvere i problemi sopra.')
+        return 2
+    if problems and not confirm_scope_change:
+        print('Migrazione rifiutata: differenze di perimetro richiedono --confirm-scope-change.')
         return 2
     if not confirmed or not who or not cfg.can_approve_plan(who):
         print('Migrazione rifiutata: servono --confirm-v2-stopped e --as con un responsabile autorizzato ad approvare il piano.')
@@ -165,7 +171,13 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
                      migrated_from={'phase': s.get('phase'), 'error': s.get('error'), 'utc': iso()})
             n['branch'] = tasks_by_id(v3_plan)[t['id']].get('development_branch') or n['branch']
             n['counters']['stalls'] = s.get('claude_stalls', 0)
+            n['counters']['regates'] = s.get('nochange_regates', 0)
+            n['regate_sha'] = s.get('nochange_regate_sha')
             ph = s.get('phase')
+            if ph == 'develop' and (s.get('quota_until') or 0) > time.time():
+                sid = cfg.role_agent('coder')
+                until = max(s['quota_until'], svc.services.get(sid).get('until') or 0)
+                svc.services.temporary(sid, WAITING_QUOTA, 'Attesa quota migrata dalla v2', until, [900], t['id'])
             if ph == 'done':
                 n.update(status=DONE, step=None, integrated_sha=s.get('candidate') or s.get('expected_head'), done_at=iso())
             else:
@@ -181,6 +193,11 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
                     if not offline and _git(dest, 'branch', '-r', '--list', f"origin/{n['branch']}"):
                         _git(dest, 'branch', '--set-upstream-to', f"origin/{n['branch']}")
                     changed = _status_paths(v2_repo)
+                    mandate = tasks_by_id(v3_plan)[t['id']]
+                    perim = Perimeter(rcfg, mandate['allowed_paths'])
+                    committed = _git(dest, 'diff', '--name-only', n['base'], n['expected_head']).splitlines()
+                    if any(not perim.allowed(p) or (v2_repo / p).is_symlink() for p in changed + committed):
+                        raise RuntimeError(f"{t['id']}: lavoro v2 incompatibile con il perimetro v3")
                     for p in changed:
                         src, dst = v2_repo / p, dest / p
                         if src.is_file():
@@ -193,6 +210,9 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
                     n['migrated_partial'] = changed
                 if ph in PHASES:
                     n.update(status=READY, step=PHASES[ph])
+                    if ph in ('review', 'ready'):
+                        # Revalidate under the v3 mandate; never import a promotable gate.
+                        n.update(step=STEP_PUBLISH, verdict=None, last_review=None, validation_ok=False)
                     if ph == 'integrating':
                         n['integration_journal'] = {'branch': ib, 'base': s.get('base'), 'candidate': s.get('candidate'), 'started': iso()}
                 else:

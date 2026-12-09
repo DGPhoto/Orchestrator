@@ -8,7 +8,7 @@ import json
 import re
 from pathlib import Path
 
-from .util import OrchestratorError, read_json
+from .util import OrchestratorError, read_json, safe_name
 
 
 class ConfigError(OrchestratorError):
@@ -131,6 +131,7 @@ class ProjectConfig:
         if not isinstance(repos, dict) or not repos:
             errors.append('repositories: almeno un repository')
             repos = {}
+        clone_names = {}
         for rid, r in repos.items():
             if not _ID.match(rid):
                 errors.append(f'repository id non valido: {rid}')
@@ -148,7 +149,14 @@ class ProjectConfig:
                     errors.append(f'{rid}.integration_branches.{b} deve essere un oggetto')
                     continue
                 rb = bc.get('reports_branch')
-                if rb and rb in protected:
+                for kind, branch in [('integration', b), ('reports', rb)]:
+                    if not branch:
+                        continue
+                    key = (kind, safe_name(f'{rid}__{branch}').casefold())
+                    prior = clone_names.setdefault(key, (rid, branch))
+                    if prior != (rid, branch):
+                        errors.append(f'{rid}: collisione directory clone {branch} con {prior}')
+                if rb and (rb in protected or rb in ib):
                     errors.append(f'{rid}: il branch dei report {rb} è protetto')
                 start = bc.get('start')
                 if start is not None and not re.fullmatch(r'[0-9a-f]{40}', str(start)):
