@@ -1,0 +1,802 @@
+"""Processo per task: sviluppo -> validazione e pubblicazione -> review -> correzioni -> integrazione.
+
+Porting di engine_v1 (develop, publish, review) e di orchestrator.py v2 (initialize,
+audit_candidate, reconcile_and_integrate, unblock). Differenze principali:
+- nessuna variabile globale: ogni passo riceve il task e il suo stato;
+- un problema del task non ferma il servizio: diventa un blocco del solo task
+  (TaskBlocked) o una pausa del servizio interessato (ServiceWait/ServiceHuman);
+- le incoerenze Git sul branch di integrazione mettono in quarantena solo quel branch;
+- i nomi di agenti, branch, comandi e prompt vengono dalla configurazione.
+"""
+import re
+import shutil
+import tempfile
+import threading
+from pathlib import Path
+
+from .gitops import Git, IntegrityError, NetworkUnavailable, Perimeter, fingerprint, git_config_fingerprint
+from .procs import build_env
+from .state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, STEP_DEVELOP, STEP_INTEGRATE,
+                    STEP_PUBLISH, STEP_REVIEW)
+from .util import OrchestratorError, iso, safe_name, stamp, write_text_atomic
+from .validation import run_pre_steps, run_validation, validation_ok
+
+STATUS_RE = re.compile(r'(?im)^[\s*_`>#-]*STATUS:[\s*_`]*(DONE|STOP|CANDIDATE)[\s*_`.]*$')
+FIELD_RE = r'(?im)^[\s*_`>#-]*{name}:[\s*_`]*(.+?)\s*$'
+OK_KINDS = ('ok',)
+TEMPORARY = ('quota', 'rate_limit', 'transient')
+PERMANENT = ('auth', 'credit')
+
+
+class TaskBlocked(OrchestratorError):
+    def __init__(self, kind, reason, question=None, category='technical'):
+        super().__init__(reason)
+        self.kind = kind  # 'human' | 'technical'
+        self.reason = reason
+        self.question = question or {}
+        self.category = category
+
+
+class ServiceWait(OrchestratorError):
+    def __init__(self, sid, kind, reason, reset_at=None):
+        super().__init__(reason)
+        self.sid, self.kind, self.reason, self.reset_at = sid, kind, reason, reset_at
+
+
+class ServiceHuman(OrchestratorError):
+    def __init__(self, sid, kind, reason):
+        super().__init__(reason)
+        self.sid, self.kind, self.reason = sid, kind, reason
+
+
+class BranchQuarantine(OrchestratorError):
+    def __init__(self, repo, branch, reason):
+        super().__init__(reason)
+        self.repo, self.branch, self.reason = repo, branch, reason
+
+
+class CloneBusy(OrchestratorError):
+    """Clone condiviso occupato da un altro passo: si riprova al giro successivo."""
+
+
+class Interrupted(OrchestratorError):
+    """STOP immediato durante il passo: lavoro parziale conservato, nessun contatore di stallo."""
+
+
+DEFAULT_CODER_TEMPLATE = """Sei l'agente sviluppatore del progetto {{project}}.
+Task {{task_id}} – {{title}}.
+
+Mandato:
+{{description}}
+
+Obiettivo: {{objective}}
+
+Criteri di accettazione:
+{{acceptance_criteria}}
+
+Riferimenti: {{references}}
+
+Perimetro: puoi scrivere soltanto in {{allowed_paths}}. Le modifiche fuori perimetro vengono annullate.
+Non usare Git in scrittura, non fare deploy, non leggere secret. Non alterare i test per farli passare.
+{{dependency_note}}
+Prima di chiedere una decisione, verifica se è già presa nei riferimenti e nei documenti del progetto.
+
+DECISIONI REGISTRATE:
+{{decisions}}
+
+GATE PRECEDENTE:
+{{gate_report}}
+
+ULTIMA VALIDAZIONE:
+{{last_validation}}
+{{notices}}
+{{status_protocol}}
+"""
+
+DEFAULT_REVIEWER_TEMPLATE = """Sei il revisore indipendente del progetto {{project}}.
+Task {{task_id}} – {{title}}. Esamina git diff {{base}}...{{candidate}}. SHA esatto: {{candidate}}.
+Mandato del task:
+{{description}}
+Criteri di accettazione:
+{{acceptance_criteria}}
+Perimetro: {{allowed_paths}}. Non modificare file, non fare commit o push, non accedere a credenziali.
+Stato dichiarato dallo sviluppatore: {{agent_status}}. Le evidenze sotto sono state raccolte dall'orchestratore.
+Restituisci un oggetto JSON {"sha": "...", "verdict": "...", "report": "..."} con verdict fra: {{verdicts}}.
+GATE PRECEDENTE:
+{{gate_report}}
+EVIDENZE:
+{{last_validation}}
+"""
+
+STATUS_PROTOCOL = """PROTOCOLLO DI RISPOSTA (obbligatorio, ultima parte della risposta):
+STATUS: CANDIDATE   lavoro parziale da validare e rivedere
+STATUS: DONE        task interamente implementato e verificabile
+STATUS: STOP        serve una decisione o un intervento umano; aggiungi le righe
+                    QUESTION: <domanda precisa>
+                    CATEGORY: technical | functional | editorial
+                    OPTIONS: <alternativa 1> | <alternativa 2>
+                    RECOMMENDATION: <la tua raccomandazione>
+"""
+
+
+def render(template, values):
+    return re.sub(r'\{\{(\w+)\}\}', lambda m: str(values.get(m.group(1), '')), template)
+
+
+def parse_field(text, name):
+    found = re.findall(FIELD_RE.format(name=name), text or '')
+    return found[-1].strip() if found else ''
+
+
+class Pipeline:
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.cfg = ctx.config
+        self.root = ctx.instance
+        self._locks = {}
+        self._locks_guard = threading.Lock()
+
+    def clone_lock(self, path):
+        # Un clone condiviso (integrazione, report) non è mai usato da due thread insieme (review rc1, H3).
+        with self._locks_guard:
+            return self._locks.setdefault(str(path), threading.RLock())
+
+    # --- percorsi e helper
+    def task_dir(self, tid):
+        return self.root / 'worktrees' / safe_name(tid)
+
+    def repo_dir(self, tid):
+        return self.task_dir(tid) / 'repo'
+
+    def integration_dir(self, rid, branch):
+        return self.root / 'worktrees' / '_integration' / safe_name(f'{rid}__{branch}')
+
+    def reports_dir(self, rid, branch):
+        return self.root / 'worktrees' / '_reports' / safe_name(f'{rid}__{branch}')
+
+    def log_dir(self, tid, kind):
+        return self.root / 'logs' / kind / safe_name(tid)
+
+    def git(self, tid):
+        net = self.cfg.data['network']
+        g = Git(self.log_dir(tid, 'git'), build_env(self.cfg.data['env']), net['retry_delays_seconds'],
+                net.get('git_timeout_seconds', 120), stop_check=self.ctx.stop_requested, hooks_dir=self.root / '.nohooks',
+                discard_dir=self.root / 'discarded' / safe_name(tid))
+
+        def on_retry(cmd, n, total, delay):
+            self.ctx.log.warn('GIT', f'Rete non disponibile per git {cmd} (tentativo {n}/{total}); riprovo tra {delay} s',
+                              task=tid if tid != '_integration' else None, event='network_retry')
+        g.on_retry = on_retry
+        return g
+
+    def dev_branch(self, task):
+        return task.get('development_branch') or (self.cfg.repo(task['repository']).get('development_branch_prefix', 'orchestrator/') + task['id'].lower())
+
+    def perimeter(self, task):
+        return Perimeter(self.cfg.repo(task['repository']), task['allowed_paths'])
+
+    def repo_cfg(self, task):
+        return self.cfg.repo(task['repository'])
+
+    def note(self, t, text):
+        t.setdefault('history', []).append({'ts': iso(self.ctx.clock.now()), 'event': text[:300]})
+        t['history'] = t['history'][-50:]
+
+    def labels(self):
+        return self.cfg.data['review']['verdict_labels']
+
+    def canonical_verdict(self, value):
+        labels = self.labels()
+        v = (value or '').strip()
+        for canon, label in labels.items():
+            if v == label or v.upper().replace(' ', '_') == canon:
+                return canon
+        return None
+
+    # --- branch di integrazione
+    def ensure_integration(self, rid, branch):
+        with self.clone_lock(self.integration_dir(rid, branch)):
+            return self._ensure_integration(rid, branch)
+
+    def _ensure_integration(self, rid, branch):
+        """Clone del branch di integrazione e testa registrata. Crea il branch solo dallo SHA autorizzato."""
+        repo_cfg = self.cfg.repo(rid)
+        bcfg = repo_cfg['integration_branches'][branch]
+        d = self.integration_dir(rid, branch)
+        g = self.git('_integration')
+        rec = self.ctx.store.integration(rid, branch)
+        if not d.exists():
+            (self.root / 'worktrees').mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='init-', dir=self.root / 'worktrees') as tmp:
+                pre = Path(tmp) / 'repo'
+                g.clone(tmp, repo_cfg['url'], pre)
+                remote = g.remote_ref(pre, branch)
+                if remote is None:
+                    start = bcfg.get('start')
+                    if not start:
+                        raise BranchQuarantine(rid, branch, f'Il branch di integrazione {branch} non esiste e manca lo SHA di partenza autorizzato (integration_branches.{branch}.start)')
+                    g.run(pre, 'switch', '-c', branch, start)
+                    if repo_cfg.get('push', True):
+                        g.push(pre, branch, list(repo_cfg['integration_branches']), repo_cfg.get('protected_branches', []))
+                    head = start
+                else:
+                    if rec and rec.get('head') and rec['head'] != remote:
+                        raise BranchQuarantine(rid, branch, f'{branch}: remoto {remote[:12]} diverso dalla testa registrata {rec["head"][:12]}')
+                    g.run(pre, 'switch', '-c', branch, '--track', f'origin/{branch}')
+                    head = remote
+                d.parent.mkdir(parents=True, exist_ok=True)
+                pre.rename(d)
+            if not rec:
+                rec = {'repo': rid, 'branch': branch, 'head': head, 'since': iso(self.ctx.clock.now())}
+                self.ctx.store.save_integration(rid, branch, rec)
+            return d, rec
+        g.require_branch(d, branch)
+        if g.remote_url(d) != repo_cfg['url']:
+            raise BranchQuarantine(rid, branch, 'Remote del clone di integrazione inatteso')
+        if not g.clean(d):
+            raise BranchQuarantine(rid, branch, 'Clone di integrazione non pulito')
+        if rec is None:
+            rec = {'repo': rid, 'branch': branch, 'head': g.sha(d), 'since': iso(self.ctx.clock.now())}
+            self.ctx.store.save_integration(rid, branch, rec)
+        return d, rec
+
+    def integration_head(self, rid, branch, fetch=True):
+        with self.clone_lock(self.integration_dir(rid, branch)):
+            return self._integration_head(rid, branch, fetch)
+
+    def _integration_head(self, rid, branch, fetch=True):
+        d, rec = self.ensure_integration(rid, branch)
+        g = self.git('_integration')
+        if fetch:
+            g.fetch(d)
+            remote = g.remote_ref(d, branch)
+            local = g.sha(d)
+            journal = any(x.get('integration_journal') for x in self.ctx.store.tasks().values()
+                          if x.get('integration_journal', {}).get('branch') == branch)
+            if not journal and (local != rec['head'] or (remote is not None and remote != local)):
+                raise BranchQuarantine(rid, branch, f'{branch}: cambiato esternamente (registrato {rec["head"][:12]}, locale {local[:12]}, remoto {(remote or "-")[:12]})')
+        return rec['head']
+
+    def contains(self, rid, branch, sha):
+        lk = self.clone_lock(self.integration_dir(rid, branch))
+        if not lk.acquire(blocking=False):
+            raise CloneBusy('clone di integrazione occupato')
+        try:
+            d, _ = self.ensure_integration(rid, branch)
+            return self.git('_integration').ancestor(d, sha, branch)
+        finally:
+            lk.release()
+
+    # --- inizializzazione del task
+    def initialize(self, task, t):
+        tid = task['id']
+        repo_cfg = self.repo_cfg(task)
+        head = self.integration_head(task['repository'], task['integration_branch'])
+        th = self.task_dir(tid)
+        if self.repo_dir(tid).exists():
+            raise TaskBlocked('technical', f'Directory del task già presente senza stato coerente: {self.repo_dir(tid)}')
+        th.mkdir(parents=True, exist_ok=True)
+        g = self.git(tid)
+        br = self.dev_branch(task)
+        with tempfile.TemporaryDirectory(prefix='init-', dir=th) as tmp:
+            pre = Path(tmp) / 'repo'
+            g.clone(tmp, repo_cfg['url'], pre)
+            g.fetch(pre)
+            if g.remote_ref(pre, br):
+                raise TaskBlocked('human', f'Il branch di sviluppo {br} esiste già sul remoto: serve una riconciliazione',
+                                  {'recommendation': 'Verificare il contenuto del branch; adottarlo con una migrazione o scegliere un altro development_branch nel piano.'})
+            if g.sha(pre, f'origin/{task["integration_branch"]}') != head:
+                raise OrchestratorError('Branch di integrazione avanzato durante l\'inizializzazione; riprovo')
+            g.run(pre, 'switch', '-c', br, head)
+            pre.rename(self.repo_dir(tid))
+        t.update(base=head, expected_head=head, started=True, branch=br, git_config_fp=git_config_fingerprint(self.repo_dir(tid)))
+        self.note(t, f'inizializzato su {head[:12]}, branch {br}')
+        self.ctx.log.info('TASK', f'{tid}: clone isolato creato, branch {br} da {head[:12]}', task=tid, event='task_initialized')
+
+    # --- controlli comuni
+    def check_repo(self, task, t, require_head=True):
+        tid = task['id']
+        repo = self.repo_dir(tid)
+        g = self.git(tid)
+        br = t.get('branch') or self.dev_branch(task)
+        try:
+            fp = git_config_fingerprint(repo)
+            if t.get('git_config_fp') is None:
+                t['git_config_fp'] = fp  # clone migrato: impronta registrata al primo controllo
+            elif fp != t['git_config_fp']:
+                raise IntegrityError('Configurazione Git del clone modificata fuori dall\'orchestratore (.git/config o .git/info/attributes)')
+            g.require_branch(repo, br)
+            if g.remote_url(repo) != self.repo_cfg(task)['url']:
+                raise IntegrityError('Remote del task inatteso')
+            op = g.incomplete_operation(repo)
+            if op:
+                raise IntegrityError(f'Operazione Git incompleta: {op}')
+            g.sync_guard(repo, br)
+            rj = t.get('refresh_journal')
+            if rj and g.sha(repo) != t['expected_head']:
+                head = g.sha(repo)
+                parents = g.run(repo, 'rev-list', '--parents', '-n', '1', head).split()[1:]
+                if parents == [rj['prev_head'], rj['merge_with']]:
+                    # merge di aggiornamento eseguito prima dell'interruzione: si adotta e si rivalida
+                    t.update(base=rj['merge_with'], expected_head=head, step=STEP_PUBLISH, regate=True, verdict=None,
+                             validation=[], validation_ok=False)
+                    t.pop('refresh_journal', None)
+                    self.ctx.log.info('INTEGRATOR', f"{task['id']}: merge di aggiornamento {head[:12]} recuperato dopo l'interruzione", task=task['id'], event='refresh_recovered')
+                else:
+                    raise IntegrityError('HEAD del task diverso dal journal del merge di aggiornamento')
+            elif rj:
+                t.pop('refresh_journal', None)
+            if require_head and g.sha(repo) != t['expected_head']:
+                raise IntegrityError('HEAD del task cambiato fuori dall\'orchestratore')
+        except IntegrityError as ex:
+            raise TaskBlocked('technical', str(ex))
+        return repo, g, br
+
+    def account(self, agent_id, role, res):
+        self.ctx.account(agent_id, role, res)
+
+    def agent_failure(self, agent_id, res, t, what):
+        if res.kind in TEMPORARY:
+            raise ServiceWait(agent_id, res.kind, f'{what}: {res.kind} ({res.detail[-300:]})', res.reset_at)
+        if res.kind in PERMANENT:
+            raise ServiceHuman(agent_id, res.kind, f'{what}: {res.kind} ({res.detail[-300:]})')
+        key = 'agent_errors'
+        t['counters'][key] = t['counters'].get(key, 0) + 1
+        limit = self.cfg.data['develop'].get('agent_error_limit', 3)
+        if t['counters'][key] >= limit:
+            raise TaskBlocked('technical', f'{what}: {t["counters"][key]} errori consecutivi dell\'agente ({res.kind}); ultimo log {res.log_path}')
+        self.ctx.log.warn('TASK', f'{t["id"]}: {what} non riuscito ({res.kind}); nuovo tentativo al prossimo giro. Log {res.log_path}',
+                          task=t['id'], agent=agent_id, event='agent_error')
+
+    def gate_window(self, t):
+        return t.get('report', '')[-self.cfg.data['develop']['report_window_chars']:]
+
+    def evidence(self, t):
+        import json
+        return json.dumps(t.get('validation', []), ensure_ascii=False)[-self.cfg.data['develop']['evidence_window_chars']:]
+
+    def template(self, agent_cfg, mode, default):
+        rel = (agent_cfg.get('instructions') or {}).get(mode) or self.cfg.data.get('instructions', {}).get(mode)
+        if rel:
+            p = self.cfg.path(rel)
+            try:
+                return p.read_text(encoding='utf-8')
+            except OSError:
+                raise TaskBlocked('technical', f'File di istruzioni assente: {p}')
+        return default
+
+    def values(self, task, t, extra=None):
+        v = {'project': self.cfg.project_name, 'task_id': task['id'], 'title': task['title'],
+             'description': self.task_description(task), 'objective': task.get('objective', ''),
+             'acceptance_criteria': '\n'.join(f'- {c}' for c in task.get('acceptance_criteria', [])) or '-',
+             'references': ', '.join(task.get('references', [])) or '-',
+             'allowed_paths': ', '.join(task['allowed_paths']), 'gate_report': self.gate_window(t) or '-',
+             'last_validation': self.evidence(t), 'base': t.get('base') or '', 'candidate': t.get('candidate') or '',
+             'agent_status': t.get('agent_status') or 'CANDIDATE', 'branch': t.get('branch') or '',
+             'stream': task.get('stream', ''), 'priority': task.get('priority', ''),
+             'decisions': '\n'.join(f"- {d['question']} ({d['at']}, {d['by']}): {d['answer']}" for d in t.get('decisions', [])[-20:]) or '-',
+             'verdicts': ', '.join(self.labels().values()), 'status_protocol': STATUS_PROTOCOL,
+             'dependency_note': task.get('dependency_note', '')}
+        v.update(extra or {})
+        return v
+
+    def task_description(self, task):
+        text = task.get('description', '')
+        ref = task.get('description_file')
+        if ref:
+            try:
+                text += '\n\n' + self.cfg.path(ref).read_text(encoding='utf-8')
+            except OSError:
+                pass
+        return text
+
+    # --- sviluppo
+    def develop(self, task, t, cancel):
+        tid = task['id']
+        if not t.get('started') or not self.repo_dir(tid).exists():
+            if t.get('started') and not self.repo_dir(tid).exists():
+                raise TaskBlocked('technical', 'Clone del task mancante: il lavoro registrato non è sul disco')
+            self.initialize(task, t)
+            self.ctx.save_task(t)
+        repo, g, br = self.check_repo(task, t)
+        perim = self.perimeter(task)
+        partial, bad = g.changed(repo, perim, prune=True)
+        notices = []
+        if bad:
+            t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
+        if t.get('discarded'):
+            notices.append('SCARTATI: l\'orchestratore ha annullato le modifiche a questi file fuori perimetro: '
+                           + ', '.join(t['discarded'])[:2000] + '. Non riscriverli; se il contenuto serve, usa un percorso consentito.')
+            t['discarded'] = []
+        if partial:
+            notices.append('RIPRESA: nella working tree ci sono modifiche non committate di un giro precedente: '
+                           + ', '.join(partial)[:3000] + '. Leggile e riprendi da dove eri, senza ricominciare da capo.')
+        if t.get('feedback'):
+            notices.append(t.pop('feedback'))
+        agent_id = self.cfg.role_agent('coder')
+        agent_cfg = self.cfg.agents[agent_id]
+        prompt = render(self.template(agent_cfg, 'code', DEFAULT_CODER_TEMPLATE),
+                        self.values(task, t, {'notices': '\n'.join(notices)}))
+        before = fingerprint(repo, partial)
+        adapter = self.ctx.adapter(agent_id)
+        job_dir = self.log_dir(tid, 'agents') / f'{stamp(self.ctx.clock.now())}-develop'
+        self.ctx.log.info('TASK', f'{tid}: sviluppo avviato ({agent_id}, {len(partial)} file parziali)', task=tid, agent=agent_id, event='develop_start')
+        res = adapter.run('code', prompt, repo, job_dir, cancel=cancel, on_start=lambda pid: self.ctx.job_pid(tid, pid))
+        self.account(agent_id, 'coder', res)
+        if res.kind == 'cancelled':
+            t['counters']['interrupted'] += 1
+            raise Interrupted(f'{tid}: giro di sviluppo interrotto da STOP; lavoro parziale conservato')
+        if res.kind == 'timeout':
+            now, _ = g.changed(repo, perim, prune=True)
+            progress = now != partial or fingerprint(repo, now) != before
+            t['counters']['stalls'] = 0 if progress else t['counters']['stalls'] + 1
+            limit = self.cfg.data['develop']['stall_limit']
+            if t['counters']['stalls'] >= limit:
+                raise TaskBlocked('technical', f'Agente interrotto {limit} volte di fila senza modificare file; log {res.log_path}')
+            self.ctx.log.info('TASK', f'{tid}: giro oltre il tempo massimo; {len(now)} file in lavorazione conservati, si riprende al prossimo giro',
+                              task=tid, agent=agent_id, event='develop_timeout')
+            return
+        if not res.ok:
+            self.agent_failure(agent_id, res, t, 'Sviluppo')
+            return
+        t['counters']['stalls'] = 0
+        t['counters']['agent_errors'] = 0
+        if git_config_fingerprint(repo) != t.get('git_config_fp'):
+            raise TaskBlocked('technical', 'L\'agente ha modificato la configurazione Git del clone: nessun comando Git eseguito su quel clone')
+        if g.sha(repo) != t['expected_head']:
+            raise TaskBlocked('technical', 'L\'agente ha modificato HEAD (commit o checkout non autorizzati)')
+        paths, bad = g.changed(repo, perim, prune=True)
+        if bad:
+            t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
+            self.ctx.log.warn('TASK', f'{tid}: scartati {len(bad)} file fuori perimetro: {bad[:10]}', task=tid, event='discarded')
+        statuses = STATUS_RE.findall(res.text or '')
+        if not statuses:
+            t['counters']['agent_errors'] = t['counters'].get('agent_errors', 0) + 1
+            t['feedback'] = 'NOTA: la risposta precedente non conteneva la riga STATUS obbligatoria.'
+            if t['counters']['agent_errors'] >= self.cfg.data['develop'].get('agent_error_limit', 3):
+                raise TaskBlocked('technical', f'Risposte senza STATUS ripetute; log {res.log_path}')
+            if not paths:
+                return
+            statuses = ['CANDIDATE']
+        status = statuses[-1]
+        if status == 'STOP':
+            text = res.text or ''
+            question = parse_field(text, 'QUESTION') or parse_field(text, 'DOMANDA')
+            category = (parse_field(text, 'CATEGORY') or 'technical').lower()
+            options = [o.strip() for o in parse_field(text, 'OPTIONS').split('|') if o.strip()]
+            raise TaskBlocked('human', question or text[-4000:],
+                              {'context': text[-3000:] if question else f'Log: {res.log_path}', 'alternatives': options,
+                               'recommendation': parse_field(text, 'RECOMMENDATION'), 'kind': 'agent_stop',
+                               'consequences': f'{tid} resta fermo; il lavoro parziale ({len(paths)} file) è conservato.'},
+                              category if category in ('technical', 'functional', 'editorial') else 'technical')
+        t['agent_status'] = status
+        head = t['expected_head']
+        if status == 'DONE' and not paths:
+            if t.get('last_review') == head and t.get('candidate') == head and t.get('verdict') in ('APPROVED', 'VERIFICATION_PENDING'):
+                if t.get('regate_sha') != head:
+                    t['regate_sha'] = head
+                    t['counters']['regates'] = 0
+                if t['counters']['regates'] >= 1:
+                    raise TaskBlocked('human', 'DONE senza modifiche dopo una rivalidazione già tentata dello stesso SHA: leggere il gate',
+                                      {'kind': 'regate_exhausted'})
+                t['counters']['regates'] += 1
+                t['regate'] = True
+                t['step'] = STEP_PUBLISH
+                self.ctx.log.info('TASK', f'{tid}: DONE senza modifiche sul candidato già revisionato: nuova validazione e review dello stesso SHA',
+                                  task=tid, event='regate')
+                return
+            self.no_change(t, 'DONE dichiarato senza un candidato verificabile')
+            return
+        if not paths:
+            self.no_change(t, 'Nessuna modifica prodotta')
+            return
+        t['counters']['no_change'] = 0
+        t['step'] = STEP_PUBLISH
+        self.ctx.log.info('TASK', f'{tid}: {len(paths)} file modificati, STATUS {status}; validazione in coda', task=tid, event='develop_done')
+
+    def no_change(self, t, reason):
+        t['counters']['no_change'] += 1
+        limit = self.cfg.data['develop']['no_change_limit']
+        if t['counters']['no_change'] >= limit:
+            raise TaskBlocked('technical', f'{reason} per {limit} giri consecutivi')
+        t['feedback'] = f'NOTA: {reason} nel giro precedente. Completa il lavoro o rispondi STATUS: STOP con una domanda precisa.'
+        self.ctx.log.warn('TASK', f"{t['id']}: {reason}; nuovo giro con avviso all'agente", task=t['id'], event='no_change')
+
+    # --- validazione e pubblicazione
+    def publish(self, task, t, cancel):
+        tid = task['id']
+        repo, g, br = self.check_repo(task, t, require_head=False)
+        head = g.sha(repo)
+        if head != t['expected_head']:
+            j = t.get('publish_journal')
+            if j and head != j['prev'] and g.sha(repo, 'HEAD^') == j['prev'] and sorted(g.diff_paths(repo, j['prev'], head)) == j['paths']:
+                t['expected_head'] = head  # commit avvenuto prima dell'interruzione: si adotta
+                self.ctx.log.info('TASK', f'{tid}: commit {head[:12]} già eseguito prima dell\'interruzione, adottato', task=tid, event='publish_recovered')
+            else:
+                raise TaskBlocked('technical', 'HEAD del task cambiato fuori dall\'orchestratore')
+        perim = self.perimeter(task)
+        paths, bad = g.changed(repo, perim, prune=True)
+        if bad:
+            t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
+        vcfg = self.cfg.data['validation']
+        vlog = self.log_dir(tid, 'validation')
+        pre = run_pre_steps(vcfg, repo, paths, vlog, self.cfg.data['env']) if paths else []
+        if pre and pre[-1]['exit'] != 0:
+            t['validation'] = pre
+            raise TaskBlocked('technical', f"Passo preliminare fallito: {pre[-1]['command']} (log {pre[-1]['log']})")
+        if pre:
+            paths, _ = g.changed(repo, perim, prune=False)
+        before = fingerprint(repo, paths)
+        self.ctx.log.info('VALIDATOR', f'{tid}: validazione avviata su {len(paths)} file', task=tid, event='validation_start')
+        results, steps = run_validation(vcfg, repo, vlog, self.cfg.data['env'], task.get('validation') if isinstance(task.get('validation'), list) else None, cancel)
+        if cancel is not None and cancel.is_set():
+            raise Interrupted(f'{tid}: validazione interrotta da STOP')
+        t['validation'] = pre + results
+        ok = validation_ok(results, steps)
+        t['validation_ok'] = ok
+        if not ok:
+            failed = results[-1] if results else {'command': '-', 'log': ''}
+            t['counters']['validation_failures'] += 1
+            t['step'] = STEP_DEVELOP
+            t['regate'] = False
+            limit = vcfg.get('max_consecutive_failures', 3)
+            self.ctx.log.warn('VALIDATOR', f"{tid}: validazione fallita ({failed['command']}, {t['counters']['validation_failures']}/{limit}); torna in correzione. Log {failed.get('log')}",
+                              task=tid, event='validation_failed')
+            if t['counters']['validation_failures'] >= limit:
+                raise TaskBlocked('technical', f'{limit} validazioni fallite consecutive; ultima: {failed["command"]}')
+            return
+        t['counters']['validation_failures'] = 0
+        now, _ = g.changed(repo, perim, prune=False)
+        if now != paths or fingerprint(repo, paths) != before:
+            raise TaskBlocked('technical', 'La validazione ha modificato i file candidati: controllare il clone')
+        self.ctx.log.info('VALIDATOR', f'{tid}: validazione superata ({len(results)} passi)', task=tid, event='validation_ok')
+        if paths:
+            t['publish_journal'] = {'prev': t['expected_head'], 'paths': sorted(paths)}
+            self.ctx.save_task(t)
+            g.run(repo, 'add', '--', *paths)
+            ident = self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity')
+            msg = t.pop('summary', None) or f"{task.get('commit_prefix', 'feat')}: {task['id']} {task['title']}"[:200]
+            trailer = self.repo_cfg(task).get('commit_trailer')
+            g.run(repo, 'commit', '-m', msg, *(['-m', trailer] if trailer else []), identity=ident)
+            committed = sorted(g.diff_paths(repo, 'HEAD^', 'HEAD'))
+            if committed != sorted(paths) or fingerprint(repo, paths) != before:
+                raise TaskBlocked('technical', 'Commit diverso dai file verificati')
+            t['expected_head'] = g.sha(repo)
+            t.pop('publish_journal', None)
+        candidate = g.sha(repo)
+        total = g.diff_paths(repo, t['base'], candidate)
+        if not total or any(not perim.allowed(x) or (repo / x).is_symlink() for x in total):
+            raise TaskBlocked('technical', f'Diff complessivo fuori perimetro o vuoto: {total[:20]}')
+        if not g.clean(repo):
+            raise TaskBlocked('technical', 'Working tree non pulita dopo il commit')
+        rc = self.repo_cfg(task)
+        if rc.get('push', True):
+            g.push(repo, br, [br], rc.get('protected_branches', []))
+        t.update(candidate=candidate, expected_head=candidate, step=STEP_REVIEW, regate=False)
+        self.note(t, f'candidato {candidate[:12]}')
+        self.ctx.log.info('TASK', f'{tid}: candidato {candidate[:12]} pubblicato su {br}; review in coda', task=tid, event='published')
+
+    # --- review
+    def review(self, task, t, cancel):
+        tid = task['id']
+        repo, g, br = self.check_repo(task, t)
+        candidate = t['candidate']
+        rc = self.repo_cfg(task)
+        if g.sha(repo) != candidate or not g.clean(repo) or (rc.get('push', True) and g.remote_ref(repo, br) != candidate):
+            raise TaskBlocked('technical', 'Candidato modificato: review interrotta')
+        agent_id = self.cfg.role_agent('reviewer')
+        agent_cfg = self.cfg.agents[agent_id]
+        prompt = render(self.template(agent_cfg, 'review', DEFAULT_REVIEWER_TEMPLATE), self.values(task, t))
+        adapter = self.ctx.adapter(agent_id)
+        job_dir = self.log_dir(tid, 'agents') / f'{stamp(self.ctx.clock.now())}-review'
+        self.ctx.log.info('TASK', f'{tid}: review avviata ({agent_id}) sul candidato {candidate[:12]}', task=tid, agent=agent_id, event='review_start')
+        res = adapter.run('review', prompt, repo, job_dir, cancel=cancel, on_start=lambda pid: self.ctx.job_pid(tid, pid))
+        self.account(agent_id, 'reviewer', res)
+        if res.kind == 'cancelled':
+            raise Interrupted(f'{tid}: review interrotta da STOP')
+        if res.kind == 'timeout':
+            self.agent_failure(agent_id, res, t, 'Review')
+            return
+        if not res.ok:
+            self.agent_failure(agent_id, res, t, 'Review')
+            return
+        data = res.structured or {}
+        verdict = self.canonical_verdict(data.get('verdict'))
+        if data.get('sha') != candidate or verdict is None or not isinstance(data.get('report'), str) or not data['report'].strip():
+            res.kind = 'invalid_output'
+            res.detail = f"Review non valida o SHA errato: sha={str(data.get('sha'))[:12]} verdict={data.get('verdict')}"
+            self.agent_failure(agent_id, res, t, 'Review')
+            return
+        t['counters']['agent_errors'] = 0
+        g.fetch(repo)
+        if g.sha(repo) != candidate or not g.clean(repo) or (rc.get('push', True) and g.remote_ref(repo, br) != candidate):
+            raise TaskBlocked('technical', 'SHA cambiato durante la review')
+        label = self.labels()[verdict]
+        report = (f'# Gate automatico ({agent_id})\n\n- Task: {tid}\n- SHA: `{candidate}`\n- UTC: {iso(self.ctx.clock.now())}\n'
+                  f'- Verdetto: **{label}**\n- Non è approvazione umana né autorizzazione al merge.\n\n' + data['report'] + '\n')
+        gate_dir = self.root / 'reports' / 'gates' / safe_name(tid)
+        gate_path = gate_dir / f'{candidate[:12]}-{stamp(self.ctx.clock.now())}.md'
+        write_text_atomic(gate_path, report)
+        t.update(report=report, verdict=verdict, last_review=candidate, gate_file=str(gate_path))
+        self.ctx.save_task(t)
+        try:
+            self.publish_gate(task, candidate, report)
+            t.pop('gate_publish_error', None)
+        except Exception as ex:  # la pubblicazione del report è accessoria: il gate resta registrato in locale
+            t['gate_publish_error'] = str(ex)[:500]
+            self.ctx.log.warn('REVIEW', f'{tid}: report del gate non pubblicato sul branch dei report ({ex}); resta in {gate_path}', task=tid, event='gate_publish_failed')
+        self.ctx.count('reviews')
+        self.note(t, f'gate {label} su {candidate[:12]}')
+        lvl = 'INFO' if verdict == 'APPROVED' else 'WARN'
+        self.ctx.log.emit(lvl, 'REVIEW', f'{tid}: gate {label} su {candidate[:12]}', task=tid, agent=agent_id, event='gate', verdict=verdict, sha=candidate)
+        if verdict == 'STOP':
+            raise TaskBlocked('human', f'Il revisore ha chiesto l\'arresto del task: leggere il gate {gate_path}',
+                              {'context': data['report'][-3000:], 'kind': 'reviewer_stop'})
+        if verdict == 'APPROVED':
+            t['counters']['fix_rounds'] = 0
+            t['step'] = STEP_INTEGRATE if t.get('agent_status') == 'DONE' else STEP_DEVELOP
+            return
+        t['counters']['fix_rounds'] += 1
+        t['step'] = STEP_DEVELOP
+        limit = self.cfg.data['review']['max_fix_rounds']
+        if t['counters']['fix_rounds'] >= limit:
+            raise TaskBlocked('human', f'{limit} gate consecutivi senza esito favorevole: serve una valutazione prima di consumare altri giri',
+                              {'context': data['report'][-3000:], 'kind': 'review_loop'})
+
+    def publish_gate(self, task, candidate, report):
+        rc = self.repo_cfg(task)
+        if not self.cfg.data['review'].get('publish_reports'):
+            return
+        rb = rc['integration_branches'][task['integration_branch']].get('reports_branch')
+        if not rb:
+            return
+        with self.clone_lock(self.reports_dir(task['repository'], rb)):
+            self._publish_gate(task, candidate, report, rc, rb)
+
+    def _publish_gate(self, task, candidate, report, rc, rb):
+        g = self.git('_reports')
+        d = self.reports_dir(task['repository'], rb)
+        if not d.exists():
+            (self.root / 'worktrees').mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='init-', dir=self.root / 'worktrees') as tmp:
+                pre = Path(tmp) / 'repo'
+                g.clone(tmp, rc['url'], pre)
+                if g.remote_ref(pre, rb):
+                    g.run(pre, 'switch', '-c', rb, '--track', f'origin/{rb}')
+                else:
+                    g.run(pre, 'switch', '-c', rb, f"origin/{task['integration_branch']}")
+                d.parent.mkdir(parents=True, exist_ok=True)
+                pre.rename(d)
+        g.sync_guard(d, rb)
+        if not g.clean(d):
+            raise BranchQuarantine(task['repository'], rb, 'Clone dei report non pulito')
+        rel = Path(rc.get('reports_dir', 'docs/reviews')) / f"AUTO-{candidate[:12]}-{stamp(self.ctx.clock.now())}__gate.md"
+        dest = d / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            raise OrchestratorError('Report già presente; non sovrascrivo')
+        dest.write_text(report, encoding='utf-8')
+        g.run(d, 'add', '--', rel.as_posix())
+        ident = self.cfg.agents[self.cfg.role_agent('reviewer')].get('git_identity')
+        g.run(d, 'commit', '-m', f'docs(review): gate {candidate[:12]}', identity=ident)
+        if rc.get('push', True):
+            g.push(d, rb, [rb], rc.get('protected_branches', []))
+
+    # --- integrazione
+    def audit_candidate(self, task, t):
+        tid = task['id']
+        repo, g, br = self.check_repo(task, t)
+        if not g.clean(repo):
+            raise TaskBlocked('technical', 'Candidato locale non pulito')
+        if not g.ancestor(repo, t['base'], t['expected_head']):
+            raise TaskBlocked('technical', 'Base del task non antenata del candidato')
+        perim = self.perimeter(task)
+        paths = g.diff_paths(repo, t['base'], t['expected_head'])
+        if not paths or any(not perim.allowed(x) or (repo / x).is_symlink() for x in paths):
+            raise TaskBlocked('technical', f'{tid}: diff fuori perimetro o vuoto: {paths[:20]}')
+        return repo, g, br
+
+    def integrate(self, task, t, cancel):
+        tid = task['id']
+        rid, ib = task['repository'], task['integration_branch']
+        rc = self.repo_cfg(task)
+        journal = t.get('integration_journal')
+        if t.get('verdict') != 'APPROVED' or t.get('last_review') != t.get('candidate') or t.get('agent_status') != 'DONE' or not t.get('validation_ok'):
+            raise TaskBlocked('technical', 'Gate del task non valido per l\'integrazione')
+        missing = self.ctx.missing_approvals(task, 'integrate')
+        if missing:
+            raise TaskBlocked('human', 'Approvazioni necessarie prima dell\'integrazione: ' + ', '.join(missing), {'kind': 'approval'})
+        if ib in rc.get('protected_branches', []) or ib not in rc.get('integration_branches', {}):
+            raise BranchQuarantine(rid, ib, f'Integrazione non autorizzata su {ib}')
+        repo, g, br = self.audit_candidate(task, t)
+        candidate, base = t['candidate'], t['base']
+        if rc.get('push', True) and g.remote_ref(repo, br) != candidate:
+            raise TaskBlocked('technical', 'Branch candidato remoto cambiato')
+        with self.clone_lock(self.integration_dir(rid, ib)):
+            return self._integrate_locked(task, t, repo, g, br, rc, rid, ib, journal, candidate, base)
+
+    def _integrate_locked(self, task, t, repo, g, br, rc, rid, ib, journal, candidate, base):
+        tid = task['id']
+        d, rec = self.ensure_integration(rid, ib)
+        gi = self.git('_integration')
+        gi.require_branch(d, ib)
+        gi.fetch(d)
+        current, remote = gi.sha(d), gi.remote_ref(d, ib)
+        if not gi.clean(d):
+            raise BranchQuarantine(rid, ib, 'Clone di integrazione non pulito')
+        if journal:
+            if current not in (base, candidate) or (remote is not None and remote not in (base, candidate)) or rec['head'] not in (base, candidate):
+                raise BranchQuarantine(rid, ib, 'Journal di integrazione divergente')
+        elif current != rec['head'] or (remote is not None and remote != current):
+            raise BranchQuarantine(rid, ib, f'{ib} cambiato esternamente')
+        if not journal and current != base:
+            # La base è avanzata: merge della nuova base nel branch del task, mai rebase o force push.
+            g.fetch(repo)
+            if g.remote_ref(repo, ib) != current:
+                raise OrchestratorError('Integrazione avanzata durante il refresh; riprovo')
+            ident = self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity')
+            pre = ['-c', f"user.name={ident['name']}", '-c', f"user.email={ident['email']}"] if ident else []
+            from .procs import run_process
+            t['refresh_journal'] = {'prev_head': t['expected_head'], 'merge_with': current, 'started': iso(self.ctx.clock.now())}
+            self.ctx.save_task(t)
+            r = run_process(['git', *g.safe, *pre, 'merge', '--no-edit', '--no-ff', current], repo, self.log_dir(tid, 'git'), 'refresh-merge',
+                            env=build_env(self.cfg.data['env']))
+            if r.returncode:
+                g.run(repo, 'merge', '--abort', check=False)
+                t.pop('refresh_journal', None)
+                raise TaskBlocked('technical', f'Conflitto di integrazione con {ib} ({current[:12]}): log {r.stdout_path}',
+                                  {'kind': 'integration_conflict', 'recommendation': 'Risolvere il conflitto con un task dedicato o a mano, poi rispondere alla domanda.'})
+            new = g.sha(repo)
+            t.update(base=current, expected_head=new, step=STEP_PUBLISH, regate=True, verdict=None, validation=[], validation_ok=False)
+            t.pop('refresh_journal', None)
+            self.audit_candidate(task, t)
+            self.ctx.log.info('INTEGRATOR', f'{tid}: base aggiornata a {current[:12]} con merge; nuova validazione e nuovo gate sullo SHA effettivo',
+                              task=tid, event='refresh')
+            return
+        if not journal:
+            t['integration_journal'] = {'branch': ib, 'base': base, 'candidate': candidate, 'started': iso(self.ctx.clock.now())}
+            self.ctx.save_task(t)
+        if current != candidate:
+            if current != base or not gi.ancestor(d, current, candidate):
+                raise BranchQuarantine(rid, ib, 'Integrazione non fast-forward')
+            if gi.rc(d, 'cat-file', '-e', candidate + '^{commit}') != 0:
+                gi.run(d, 'fetch', str(repo), br)
+            gi.run(d, 'merge', '--ff-only', candidate)
+        if remote != candidate and rc.get('push', True):
+            if remote is not None and remote != base:
+                raise BranchQuarantine(rid, ib, 'Remoto del branch di integrazione non atteso')
+            gi.push(d, ib, list(rc['integration_branches']), rc.get('protected_branches', []))
+        rec['head'] = candidate
+        rec['updated'] = iso(self.ctx.clock.now())
+        self.ctx.store.save_integration(rid, ib, rec)
+        t.pop('integration_journal', None)
+        t.update(status=DONE, step=None, integrated_sha=candidate, done_at=iso(self.ctx.clock.now()))
+        self.note(t, f'integrato {candidate[:12]} in {ib}')
+        self.ctx.log.info('INTEGRATOR', f'{tid}: integrato {candidate[:12]} in {ib}', task=tid, event='integrated', sha=candidate, branch=ib)
+        self.ctx.record_progress(task, t)
+
+    STEPS = {STEP_DEVELOP: 'develop', STEP_PUBLISH: 'publish', STEP_REVIEW: 'review', STEP_INTEGRATE: 'integrate'}
+
+    def run_step(self, task, t, step, cancel):
+        try:
+            return getattr(self, self.STEPS[step])(task, t, cancel)
+        except NetworkUnavailable as ex:
+            raise ServiceWait(f"network:{task['repository']}", 'transient', str(ex))
+        except IntegrityError as ex:
+            raise TaskBlocked('technical', str(ex))
+
+
+def resume_checks(pipeline, task, t, keep_partial=True):
+    """Verifiche prima di riprendere un task sbloccato (porting di unblock v2), senza reset."""
+    tid = task['id']
+    if not pipeline.repo_dir(tid).exists():
+        return
+    repo, g, br = pipeline.check_repo(task, t)
+    if not g.ancestor(repo, t['base'], t['expected_head']):
+        raise TaskBlocked('technical', 'Base non antenata del lavoro registrato')
+    perim = pipeline.perimeter(task)
+    if any(not perim.allowed(x) or (repo / x).is_symlink() for x in g.diff_paths(repo, t['base'], t['expected_head'])):
+        raise TaskBlocked('technical', 'Commit del task fuori perimetro')
+    if g.run(repo, 'diff', '--cached', '--name-only'):
+        raise TaskBlocked('technical', 'Index non pulito')
+    g.changed(repo, perim, prune=False)  # rifiuta file vietati, non scarta nulla

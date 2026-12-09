@@ -1,0 +1,224 @@
+"""Configurazione del progetto (project.json): caricamento, valori predefiniti, validazione.
+
+Le credenziali non stanno nella configurazione: solo nomi di variabili d'ambiente o directory
+di autenticazione già configurate dagli strumenti (es. `env.set_from_env`).
+"""
+import copy
+import json
+import re
+from pathlib import Path
+
+from .util import OrchestratorError, read_json
+
+
+class ConfigError(OrchestratorError):
+    pass
+
+
+ROLE_NAMES = ('coder', 'reviewer')
+VERDICTS = ('APPROVED', 'CHANGES_REQUIRED', 'VERIFICATION_PENDING', 'STOP')
+
+DEFAULTS = {
+    'schema_version': 1,
+    'workers': {'development': 1, 'validation': 1, 'max_unreviewed_candidates': 1},
+    'develop': {'stall_limit': 3, 'no_change_limit': 2, 'report_window_chars': 18000,
+                'evidence_window_chars': 22000},
+    'review': {'max_fix_rounds': 6, 'publish_reports': False,
+               'verdict_labels': {'APPROVED': 'APPROVED', 'CHANGES_REQUIRED': 'CHANGES REQUIRED',
+                                  'VERIFICATION_PENDING': 'VERIFICATION PENDING', 'STOP': 'STOP'}},
+    'validation': {'timeout_seconds': 900, 'steps': [], 'pre_steps': [], 'max_consecutive_failures': 3},
+    'limits': {'development_hours': None, 'reviews': None, 'agent_sessions': None, 'cost_usd': None,
+               'window_hours': None, 'session_wall_hours': None},
+    'network': {'retry_delays_seconds': [15, 30, 60, 120, 300, 300, 300, 300, 300, 300, 600, 600],
+                'git_timeout_seconds': 120},
+    'env': {'remove_prefixes': [], 'remove': [], 'agent_private': {}, 'set': {}},
+    'governance': {'humans': {}, 'question_routing': {'default': 'operator'},
+                   'plan_approvers': ['operator'], 'operator_roles': ['operator']},
+    'logging': {'max_bytes': 10 * 1024 * 1024, 'keep_archives': None, 'level': 'INFO'},
+    'notifications': {'command': None, 'events': ['question', 'service_requires_human', 'safe_mode',
+                                                   'plan_complete', 'budget']},
+    'monitoring': {'loop_seconds': 5, 'report_every_seconds': 15},
+    'scheduling': {'step_order': ['integrate', 'review', 'publish', 'develop']},
+}
+
+AGENT_DEFAULTS = {
+    'adapter': 'command', 'command': [], 'model': None, 'model_args': ['--model', '{model}'],
+    'timeout_seconds': 2700, 'max_sessions': 1, 'capabilities': ['code', 'review'],
+    'input': 'stdin', 'instructions': {}, 'git_identity': None,
+    'quota': {'backoff_seconds': [900, 1800, 3600, 7200], 'alarm_after_hours': 6},
+    'error_patterns': {}, 'cost_limit_usd': None, 'workdir': 'task',
+}
+
+_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
+
+
+def _merge(base, over):
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+class ProjectConfig:
+    def __init__(self, data, root):
+        self.raw = data
+        self.root = Path(root)
+        self.data = _merge(DEFAULTS, data)
+        self.agents = {aid: _merge(AGENT_DEFAULTS, a) for aid, a in self.data.get('agents', {}).items()}
+        self.validate()
+
+    # --- accesso
+    @property
+    def project_id(self):
+        return self.data['project']['id']
+
+    @property
+    def project_name(self):
+        return self.data['project'].get('name', self.project_id)
+
+    def repo(self, rid):
+        try:
+            return self.data['repositories'][rid]
+        except KeyError:
+            raise ConfigError(f'Repository non configurato: {rid}')
+
+    def role_agent(self, role):
+        return self.data['roles'].get(role)
+
+    def humans_with_role(self, role):
+        return [hid for hid, h in self.data['governance']['humans'].items() if role in h.get('roles', [])]
+
+    def human_has_role(self, who, role):
+        h = self.data['governance']['humans'].get(who)
+        return bool(h) and role in h.get('roles', [])
+
+    def is_operator(self, who):
+        return any(self.human_has_role(who, r) for r in self.data['governance']['operator_roles'])
+
+    def can_approve_plan(self, who):
+        return any(self.human_has_role(who, r) for r in self.data['governance']['plan_approvers'])
+
+    def route_question(self, category):
+        routing = self.data['governance']['question_routing']
+        return routing.get(category) or routing.get('default') or 'operator'
+
+    def path(self, rel):
+        p = Path(rel)
+        return p if p.is_absolute() else self.root / p
+
+    def integration_branch_cfg(self, rid, branch):
+        return self.repo(rid).get('integration_branches', {}).get(branch)
+
+    def redacted(self):
+        """Configurazione da registrare all'avvio: nessun valore di variabili d'ambiente."""
+        d = copy.deepcopy(self.data)
+        d.get('env', {}).pop('set', None)
+        return d
+
+    # --- validazione
+    def validate(self):
+        d = self.data
+        errors = []
+        if d.get('schema_version') != 1:
+            errors.append('schema_version deve essere 1')
+        proj = d.get('project') or {}
+        if not _ID.match(str(proj.get('id', ''))):
+            errors.append('project.id mancante o non valido')
+        repos = d.get('repositories')
+        if not isinstance(repos, dict) or not repos:
+            errors.append('repositories: almeno un repository')
+            repos = {}
+        for rid, r in repos.items():
+            if not _ID.match(rid):
+                errors.append(f'repository id non valido: {rid}')
+            if not r.get('url'):
+                errors.append(f'repositories.{rid}.url obbligatorio')
+            ib = r.get('integration_branches')
+            if not isinstance(ib, dict) or not ib:
+                errors.append(f'repositories.{rid}.integration_branches: almeno un branch autorizzato')
+                ib = {}
+            protected = set(r.get('protected_branches', []))
+            for b, bc in ib.items():
+                if b in protected:
+                    errors.append(f'{rid}: {b} è protetto e non può essere un branch di integrazione automatica')
+                if not isinstance(bc, dict):
+                    errors.append(f'{rid}.integration_branches.{b} deve essere un oggetto')
+                    continue
+                rb = bc.get('reports_branch')
+                if rb and rb in protected:
+                    errors.append(f'{rid}: il branch dei report {rb} è protetto')
+                start = bc.get('start')
+                if start is not None and not re.fullmatch(r'[0-9a-f]{40}', str(start)):
+                    errors.append(f'{rid}.{b}.start deve essere uno SHA completo')
+        agents = self.agents
+        if not agents:
+            errors.append('agents: almeno un agente')
+        for aid, a in agents.items():
+            if not _ID.match(aid):
+                errors.append(f'agent id non valido: {aid}')
+            if not isinstance(a.get('command'), list) or not a['command']:
+                errors.append(f'agents.{aid}.command: lista non vuota')
+            if a.get('input') not in ('stdin', 'file', 'arg'):
+                errors.append(f'agents.{aid}.input: stdin, file o arg')
+            for k, v in (a.get('error_patterns') or {}).items():
+                for p in v:
+                    try:
+                        re.compile(p)
+                    except re.error as ex:
+                        errors.append(f'agents.{aid}.error_patterns.{k}: regex non valida ({ex})')
+            if int(a.get('max_sessions', 1)) < 1:
+                errors.append(f'agents.{aid}.max_sessions >= 1')
+        roles = d.get('roles') or {}
+        for r in ROLE_NAMES:
+            if r not in roles:
+                errors.append(f'roles.{r} obbligatorio')
+            elif roles[r] not in agents:
+                errors.append(f'roles.{r}: agente {roles[r]} non configurato')
+        if roles.get('coder') in agents and 'code' not in agents[roles['coder']]['capabilities']:
+            errors.append('il coder deve avere la capacità "code"')
+        if roles.get('reviewer') in agents and 'review' not in agents[roles['reviewer']]['capabilities']:
+            errors.append('il reviewer deve avere la capacità "review"')
+        if roles.get('coder') and roles.get('coder') == roles.get('reviewer'):
+            errors.append('coder e reviewer devono essere agenti distinti (review indipendente)')
+        w = d['workers']
+        if int(w.get('development', 1)) < 1 or int(w.get('validation', 1)) < 1:
+            errors.append('workers.development e workers.validation >= 1')
+        names = set()
+        for s in d['validation']['steps']:
+            if not s.get('name') or s['name'] in names:
+                errors.append('validation.steps: nome obbligatorio e univoco')
+            names.add(s.get('name'))
+            typ = s.get('type', 'command')
+            if typ not in ('command', 'http_smoke'):
+                errors.append(f"validation.steps.{s.get('name')}: tipo {typ} non supportato")
+            if not isinstance(s.get('command'), list) or not s['command']:
+                errors.append(f"validation.steps.{s.get('name')}: command obbligatorio")
+            if typ == 'http_smoke' and not s.get('url'):
+                errors.append(f"validation.steps.{s.get('name')}: url obbligatorio")
+        labels = d['review']['verdict_labels']
+        if set(labels) != set(VERDICTS) or len(set(labels.values())) != len(VERDICTS):
+            errors.append('review.verdict_labels: una etichetta distinta per ciascun verdetto')
+        humans = d['governance']['humans']
+        for hid in humans:
+            if not _ID.match(hid):
+                errors.append(f'governance.humans: id non valido {hid}')
+        for k, v in (d['env'].get('set') or {}).items():
+            if not isinstance(v, str) or not v.startswith('$'):
+                errors.append(f'env.set.{k}: solo riferimenti a variabili ($NOME), mai valori in chiaro')
+        if errors:
+            raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors))
+
+
+def load_config(instance_dir):
+    root = Path(instance_dir)
+    path = root / 'project.json'
+    try:
+        data = read_json(path)
+    except FileNotFoundError:
+        raise ConfigError(f'project.json assente in {root}')
+    except json.JSONDecodeError as ex:
+        raise ConfigError(f'project.json non è JSON valido: {ex}')
+    return ProjectConfig(data, root)

@@ -1,0 +1,133 @@
+"""Ambiente di prova: repository Git locali reali, agenti simulati, orologio simulato."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from orchestrator.core.service import Service  # noqa: E402
+from orchestrator.core.util import FakeClock, read_json, write_json  # noqa: E402
+
+FAKE = str(Path(__file__).resolve().parent / 'fake_agent.py')
+
+
+def git(cwd, *args):
+    return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', *args],
+                                   cwd=cwd, stderr=subprocess.STDOUT).decode().strip()
+
+
+def agent(mode_cmds=True, caps=('code', 'review'), name='Agent'):
+    py = sys.executable
+    return {'adapter': 'command', 'command': [py, FAKE, 'code'],
+            'commands': {'code': [py, FAKE, 'code'], 'review': [py, FAKE, 'review']},
+            'timeout_seconds': 60, 'capabilities': list(caps), 'max_sessions': 1,
+            'git_identity': {'name': name, 'email': f'{name.lower()}@example.invalid'},
+            'error_patterns': {'quota': ['usage limit'], 'credit': ['credit balance'], 'auth': ['not logged in'],
+                               'rate_limit': ['HTTP 429']},
+            'quota': {'backoff_seconds': [600, 1200], 'alarm_after_hours': 6}}
+
+
+class Env(unittest.TestCase):
+    """Base dei test: remoto bare, istanza con project.json e plan.json generici."""
+    branches = ('dev',)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.remote = self.root / 'remote.git'
+        git(self.root, 'init', '--bare', '-q', '-b', 'main', str(self.remote))
+        seed = self.root / 'seed'
+        seed.mkdir()
+        git(seed, 'init', '-q', '-b', 'main')
+        (seed / 'base.txt').write_text('base\n')
+        (seed / 'src').mkdir()
+        (seed / 'src' / 'keep.txt').write_text('keep\n')
+        git(seed, 'add', '.')
+        git(seed, 'commit', '-qm', 'base')
+        git(seed, 'remote', 'add', 'origin', str(self.remote))
+        git(seed, 'push', '-q', 'origin', 'main')
+        self.base = git(seed, 'rev-parse', 'HEAD')
+        self.seed = seed
+        self.instance = self.root / 'instance'
+        self.instance.mkdir()
+        self.scenario = self.root / 'scenario.json'
+        self.set_scenario({'code': [{'write': {'src/a.txt': 'A'}, 'status': 'DONE'}], 'review': [{'verdict': 'APPROVED'}]})
+        os.environ['FAKE_SCENARIO'] = str(self.scenario)
+        self.addCleanup(lambda: os.environ.pop('FAKE_SCENARIO', None))
+        self.clock = FakeClock()
+        os.environ['ORCH_KEY_DIR'] = str(self.root / 'keys')
+        write_json(self.instance / 'project.json', self.project())
+        write_json(self.instance / 'plan.json', self.plan())
+
+    def set_scenario(self, data):
+        self.scenario.write_text(json.dumps(data), encoding='utf-8')
+        Path(str(self.scenario) + '.state').unlink(missing_ok=True)
+
+    def prompts(self, mode):
+        p = Path(str(self.scenario) + f'.{mode}.prompts')
+        return [x for x in p.read_text(encoding='utf-8').split('\n=====\n') if x.strip()] if p.exists() else []
+
+    def project(self, **over):
+        d = {'schema_version': 1, 'project': {'id': 'demo', 'name': 'Demo generica'},
+             'repositories': {'app': {'url': str(self.remote), 'base_branch': 'main', 'push': True,
+                                      'protected_branches': ['main', 'production'],
+                                      'integration_branches': {b: {'start': self.base, 'reports_branch': f'review/{b}'} for b in self.branches},
+                                      'forbidden': {'parts': ['.git', '.github'], 'part_prefixes': ['.env'], 'suffixes': ['.key'], 'prefixes': ['docs/reviews/']}}},
+             'agents': {'alpha': agent(name='Alpha'), 'beta': agent(name='Beta')},
+             'roles': {'coder': 'alpha', 'reviewer': 'beta'},
+             'workers': {'development': 1, 'validation': 1, 'max_unreviewed_candidates': 2},
+             'validation': {'steps': [{'name': 'check', 'command': [sys.executable, '-c', 'import pathlib,sys; sys.exit(0 if pathlib.Path("base.txt").exists() else 1)']}]},
+             'governance': {'humans': {'op': {'roles': ['operator', 'technical_lead']}, 'po': {'roles': ['product_owner']},
+                                       'guest': {'roles': []}},
+                            'question_routing': {'technical': 'technical_lead', 'functional': 'product_owner', 'default': 'technical_lead'},
+                            'plan_approvers': ['technical_lead'], 'operator_roles': ['operator']},
+             'network': {'retry_delays_seconds': [], 'outage_backoff_seconds': [60]},
+             'monitoring': {'loop_seconds': 0, 'report_every_seconds': 0},
+             'notifications': {'events': ['question', 'service_requires_human', 'safe_mode', 'plan_complete', 'budget']}}
+        d.update(over)
+        return d
+
+    def task(self, tid, paths, deps=(), prio='P1', branch='dev', stream='a', **kw):
+        t = {'id': tid, 'title': f'Task {tid}', 'description': f'Mandato {tid}', 'objective': 'ok', 'stream': stream,
+             'priority': prio, 'depends_on': list(deps), 'repository': 'app', 'integration_branch': branch,
+             'development_branch': f'work/{tid.lower()}', 'allowed_paths': list(paths), 'acceptance_criteria': ['test verdi']}
+        t.update(kw)
+        return t
+
+    def plan(self):
+        return {'schema_version': 1, 'priorities': ['P0', 'P1', 'P2', 'P3'],
+                'tasks': [self.task('T1', ['src/*'])]}
+
+    def service(self, approve=True, **kw):
+        svc = Service(self.instance, clock=self.clock, inline=True, echo=False)
+        svc.start('op' if approve else None)
+        self.addCleanup(svc.release)
+        return svc
+
+    def run_ticks(self, svc, n=12, advance=0):
+        for _ in range(n):
+            svc.tick()
+            if advance:
+                self.clock.advance(advance)
+
+    def tstate(self, svc, tid):
+        return svc.store.task(tid)
+
+    def remote_sha(self, branch):
+        return git(self.root, '--git-dir', str(self.remote), 'rev-parse', branch)
+
+    def control(self, svc, cmd, who='op', **args):
+        inbox = self.instance / 'control' / 'inbox'
+        inbox.mkdir(parents=True, exist_ok=True)
+        rid = f'{len(list(inbox.parent.rglob("*.json"))):06d}-{cmd}'
+        from orchestrator.core import controlauth
+        write_json(inbox / f'{rid}.json', controlauth.sign(self.instance, {'id': rid, 'cmd': cmd, 'by': who, 'args': args}))
+        svc.process_control()
+        out = self.instance / 'control' / 'processed' / f'{rid}.json'
+        return read_json(out)['result'] if out.exists() else {'deferred': True}

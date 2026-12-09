@@ -1,5 +1,19 @@
 # Orchestrator
 
-Generic AI-assisted software development orchestration.
+Generic, persistent and configurable AI-assisted software development orchestrator.
 
-This default branch is reserved for approved releases. Release candidates are developed and reviewed on separate branches.
+Coordinates coding, validation, independent review, fixes and controlled Git integration. Python 3.10+ and Git; the engine uses only the Python standard library. Agent CLIs are configured separately.
+
+**Version: 3.0.0-rc2 — release candidate, not approved for deployment.**
+
+```sh
+python -m orchestrator --version
+python -m orchestrator --help
+python -m unittest discover -s tests -v
+```
+
+See `examples/generic/` and `schemas/` for the project and plan configuration, and `docs/ADAPTERS.md` for the adapter contract. Project-specific configuration, operational state, credentials and legacy project source are not included in this repository.
+
+Development candidates require independent review before promotion.
+
+The validation and agent commands run under the coordinator's OS identity; this version does not provide a security sandbox. Only run trusted workloads in an appropriate environment.

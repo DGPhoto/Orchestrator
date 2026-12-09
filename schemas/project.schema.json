@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "project.json (orchestratore v3)",
+  "description": "Documentazione strutturale; la validazione eseguibile è in orchestrator/core/config.py",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "project",
+    "repositories",
+    "agents",
+    "roles"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "project": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "repositories": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "url",
+          "integration_branches"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "push": {
+            "type": "boolean"
+          },
+          "protected_branches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "integration_branches": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "reports_branch": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                }
+              }
+            }
+          },
+          "development_branch_prefix": {
+            "type": "string"
+          },
+          "reports_dir": {
+            "type": "string"
+          },
+          "commit_trailer": {
+            "type": "string"
+          },
+          "forbidden": {
+            "type": "object",
+            "properties": {
+              "parts": {
+                "type": "array"
+              },
+              "part_prefixes": {
+                "type": "array"
+              },
+              "suffixes": {
+                "type": "array"
+              },
+              "prefixes": {
+                "type": "array"
+              }
+            }
+          },
+          "root_files_allowed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "adapter": {
+            "enum": [
+              "command",
+              "claude-code",
+              "codex"
+            ]
+          },
+          "command": {
+            "type": "array"
+          },
+          "commands": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "array"
+              },
+              "review": {
+                "type": "array"
+              }
+            }
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_args": {
+            "type": "array"
+          },
+          "timeout_seconds": {
+            "type": "number"
+          },
+          "max_sessions": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "code",
+                "review"
+              ]
+            }
+          },
+          "input": {
+            "enum": [
+              "stdin",
+              "file",
+              "arg"
+            ]
+          },
+          "git_identity": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "instructions": {
+            "type": "object"
+          },
+          "quota": {
+            "type": "object",
+            "properties": {
+              "backoff_seconds": {
+                "type": "array"
+              },
+              "alarm_after_hours": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            }
+          },
+          "error_patterns": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "roles": {
+      "type": "object",
+      "required": [
+        "coder",
+        "reviewer"
+      ]
+    },
+    "workers": {
+      "type": "object"
+    },
+    "develop": {
+      "type": "object"
+    },
+    "review": {
+      "type": "object"
+    },
+    "validation": {
+      "type": "object"
+    },
+    "limits": {
+      "type": "object"
+    },
+    "network": {
+      "type": "object"
+    },
+    "env": {
+      "type": "object",
+      "properties": {
+        "remove_prefixes": {
+          "type": "array"
+        },
+        "remove": {
+          "type": "array"
+        },
+        "agent_private": {
+          "type": "object"
+        },
+        "set": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^\\$"
+          }
+        }
+      }
+    },
+    "governance": {
+      "type": "object"
+    },
+    "logging": {
+      "type": "object"
+    },
+    "notifications": {
+      "type": "object"
+    },
+    "monitoring": {
+      "type": "object"
+    },
+    "scheduling": {
+      "type": "object"
+    }
+  }
+}

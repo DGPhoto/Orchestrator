@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "plan.json (orchestratore v3)",
+  "description": "Documentazione strutturale; la validazione eseguibile è in orchestrator/core/plan.py",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tasks"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "priorities": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "objective",
+          "stream",
+          "priority",
+          "repository",
+          "integration_branch",
+          "allowed_paths",
+          "acceptance_criteria"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "description_file": {
+            "type": "string"
+          },
+          "objective": {
+            "type": "string"
+          },
+          "stream": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "depends_on": {
+            "type": "array"
+          },
+          "independent_of": {
+            "type": "array"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "integration_branch": {
+            "type": "string"
+          },
+          "development_branch": {
+            "type": "string"
+          },
+          "allowed_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shared_resources": {
+            "type": "array"
+          },
+          "required_roles": {
+            "type": "array"
+          },
+          "required_services": {
+            "type": "array"
+          },
+          "acceptance_criteria": {
+            "type": "array"
+          },
+          "validation": {},
+          "approval_required": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "role"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                },
+                "stage": {
+                  "enum": [
+                    "start",
+                    "integrate"
+                  ]
+                }
+              }
+            }
+          },
+          "references": {
+            "type": "array"
+          },
+          "limits": {
+            "type": "object"
+          },
+          "status": {
+            "enum": [
+              "approved",
+              "proposed",
+              "manual",
+              "suspended"
+            ]
+          },
+          "commit_prefix": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,335 @@
+"""Interfaccia operativa.
+
+  python -m orchestrator --instance DIR start [--approve-plan --as ID]
+  python -m orchestrator --instance DIR supervise [--approve-plan --as ID]
+  python -m orchestrator --instance DIR status | progress | questions [--all] | services
+  python -m orchestrator --instance DIR logs [--follow] [--task T] [--agent A] [--level warning] [--lines N]
+  python -m orchestrator --instance DIR pause|resume|stop [--now] --as ID
+  python -m orchestrator --instance DIR answer Q-001 --as ID (--text TESTO | --file F)
+  python -m orchestrator --instance DIR approve APPROVAL_ID --as ID [--note TESTO]
+  python -m orchestrator --instance DIR plan validate [FILE] | plan apply FILE --as ID --reason TESTO | plan status
+  python -m orchestrator --instance DIR scope add TASK PATH... --as ID --reason TESTO
+  python -m orchestrator --instance DIR task suspend|reactivate TASK --as ID --reason TESTO
+  python -m orchestrator --instance DIR task priority TASK P2 --as ID --reason TESTO
+  python -m orchestrator --instance DIR task complete-manual TASK --as ID [--note TESTO]
+  python -m orchestrator --instance DIR budget set KEY VALUE --as ID
+  python -m orchestrator --instance DIR service enable|disable|retry SERVICE --as ID
+  python -m orchestrator --instance DIR integration accept REPO BRANCH --as ID
+  python -m orchestrator --instance DIR migrate-v2 --v2-home DIR [--apply --confirm-v2-stopped --as ID]
+
+I comandi di modifica non scrivono lo stato: depositano una richiesta in control/inbox che il servizio
+valida, applica al primo punto sicuro e registra. Se il servizio è fermo, la richiesta resta in coda.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from . import __version__
+from .core.config import ConfigError, load_config
+from .core.eventlog import format_event, match, read_events
+from .core.plan import plan_hash, validate_plan
+from .core import controlauth
+from .core.util import iso, is_locked, read_json, stamp, write_json
+
+
+def send(instance, cmd, who, args, wait=10.0):
+    inbox = instance / 'control' / 'inbox'
+    inbox.mkdir(parents=True, exist_ok=True)
+    rid = f'{stamp()}-{uuid.uuid4().hex[:8]}'
+    write_json(inbox / f'{rid}.json', controlauth.sign(instance, {'id': rid, 'cmd': cmd, 'by': who, 'args': args, 'ts': iso()}))
+    running = service_running(instance)
+    if not running:
+        print(f'Richiesta {rid} in coda: il servizio non è in esecuzione, sarà applicata al prossimo avvio.')
+        return 0
+    out = instance / 'control' / 'processed' / f'{rid}.json'
+    end = time.time() + wait
+    while time.time() < end:
+        if out.exists():
+            res = read_json(out)['result']
+            print(('OK' if res.get('ok') else 'RIFIUTATO') + (f": {res.get('error') or res.get('message')}" if res.get('error') or res.get('message') else ''))
+            for w in res.get('warnings', []) or []:
+                print('avviso:', w)
+            return 0 if res.get('ok') else 1
+        time.sleep(0.5)
+    print(f'Richiesta {rid} accodata: sarà applicata al prossimo punto sicuro (passi in corso).')
+    return 0
+
+
+def service_running(instance):
+    # Nessun tentativo di prendere il lock dell'istanza: si guarda l'heartbeat (review rc2).
+    hb = read_json(instance / 'state' / 'heartbeat.json', {})
+    return (instance / 'RUNNING.lock').exists() and time.time() - hb.get('epoch', 0) < 180
+
+
+def cmd_status(instance):
+    svc = read_json(instance / 'state' / 'service.json', {})
+    hb = read_json(instance / 'state' / 'heartbeat.json', {})
+    age = time.time() - hb.get('epoch', 0) if hb else None
+    running = service_running(instance)
+    print(f"Progetto: {svc.get('project_name', '-')} · piano rev. {(svc.get('plan') or {}).get('rev', '-')}")
+    print(f"Stato: {svc.get('status', '-')}" + (f" – {svc.get('status_reason')}" if svc.get('status_reason') else ''))
+    print(f"Processo: {'attivo' if running else 'non attivo'} (pid {svc.get('pid', '-')}), heartbeat " + (f'{int(age)} s fa' if age is not None else 'assente'))
+    if svc.get('paused'):
+        print(f"In pausa da {svc.get('paused_by')}")
+    if svc.get('safe_mode'):
+        print(f"MODALITÀ PROTETTA: {svc['safe_mode'].get('reason')}")
+    for k, v in (svc.get('quarantined') or {}).items():
+        print(f'Quarantena {k}: {v.get("reason")}')
+    print('In esecuzione: ' + (', '.join(hb.get('jobs') or []) or 'nessun passo'))
+    from .core.state import Store
+    tasks = Store(instance).tasks()
+    plan = read_json(instance / 'state' / 'plan' / 'current.json', {'tasks': []})
+    for t in plan.get('tasks', []):
+        s = tasks.get(t['id'], {})
+        st = s.get('status') or ('PENDING' if t.get('status', 'approved') == 'approved' else t.get('status', '').upper())
+        extra = ''
+        if s.get('blocked'):
+            extra = f" · {s['blocked'].get('question')}: {s['blocked'].get('reason', '')[:100]}"
+        elif s.get('waiting_reason'):
+            extra = f" · {s['waiting_reason']}"
+        print(f"  {t['id']:<8} {t.get('priority', ''):<3} {st:<20} {s.get('step') or '':<9} {(s.get('expected_head') or '')[:12]:<12} {t['title'][:50]}{extra}")
+    return 0
+
+
+def cmd_logs(instance, a):
+    def show():
+        rows = [r for r in read_events(instance / 'logs') if match(r, a.task, a.agent, a.level)]
+        return rows
+    rows = show()
+    for r in rows[-a.lines:]:
+        print(format_event(r))
+    if not a.follow:
+        return 0
+    seen = len(rows)
+    try:
+        while True:
+            time.sleep(1)
+            rows = show()
+            if len(rows) < seen:  # rotazione
+                seen = 0
+            for r in rows[seen:]:
+                print(format_event(r), flush=True)
+            seen = len(rows)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_questions(instance, show_all):
+    data = read_json(instance / 'questions' / 'questions.json', {'items': []})
+    items = data['items'] if show_all else [q for q in data['items'] if q['status'] == 'open']
+    if not items:
+        print('Nessuna domanda' + ('' if show_all else ' aperta'))
+    for q in items:
+        print(f"{q['id']} [{q['status']}] {q.get('task') or '-'} → {q['recipient']} ({q['created']})")
+        print('   ' + q['problem'][:800].replace('\n', '\n   '))
+        if q.get('recommendation'):
+            print('   Raccomandazione: ' + q['recommendation'][:400])
+        if q.get('answer'):
+            print(f"   Risposta di {q.get('answered_by')}: {q['answer'][:400]}")
+    return 0
+
+
+def cmd_services(instance):
+    data = read_json(instance / 'state' / 'services.json', {})
+    if not data:
+        print('Tutti i servizi disponibili (nessun evento registrato)')
+    for sid, s in sorted(data.items()):
+        nxt = f" · prossimo tentativo {iso(s['next_attempt'])}" if s.get('next_attempt') else ''
+        until = f" · ripristino dichiarato {iso(s['until'])}" if s.get('until') else ''
+        print(f"{sid:<24} {s['status']:<24}{nxt}{until}" + (f" · {s['reason'][:120]}" if s.get('reason') else ''))
+    return 0
+
+
+def cmd_plan(instance, a):
+    if a.plan_cmd == 'validate':
+        path = Path(a.file) if a.file else instance / 'plan.json'
+        cfg = load_config(instance)
+        plan = read_json(path)
+        errors, warnings = validate_plan(plan, cfg, cfg.data['workers']['development'])
+        for w in warnings:
+            print('avviso:', w)
+        for e in errors:
+            print('errore:', e)
+        print(f"{'NON VALIDO' if errors else 'VALIDO'} · {len(plan.get('tasks', []))} task · hash {plan_hash(plan)[:12]}")
+        return 1 if errors else 0
+    if a.plan_cmd == 'status':
+        svc = read_json(instance / 'state' / 'service.json', {})
+        p = svc.get('plan') or {}
+        print(f"Revisione installata: {p.get('rev', '-')} · {p.get('sha', '-')} · da {p.get('by', '-')} il {p.get('installed', '-')}")
+        disk = instance / 'plan.json'
+        if disk.exists():
+            h = plan_hash(read_json(disk))
+            print('plan.json su disco: ' + ('uguale alla revisione installata' if h == p.get('sha') else f'DIVERSO ({h[:12]}): usare "plan apply" per installarlo'))
+        return 0
+    if a.plan_cmd == 'apply':
+        plan = read_json(Path(a.file))
+        return send(instance, 'plan-apply', a.who, {'plan': plan, 'reason': a.reason, 'expected_sha': a.expected_sha})
+    return 2
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='orchestrator', description='Orchestratore generico per lo sviluppo assistito da agenti')
+    p.add_argument('--instance', default=os.environ.get('ORCH_INSTANCE', '.'), help='directory dell\'istanza (project.json, plan.json, stato)')
+    p.add_argument('--version', action='version', version=__version__)
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    def who(sp, required=True):
+        sp.add_argument('--as', dest='who', required=required, help='identità dell\'operatore (governance.humans)')
+
+    sp = sub.add_parser('start')
+    sp.add_argument('--approve-plan', action='store_true')
+    who(sp, False)
+    sp = sub.add_parser('supervise')
+    sp.add_argument('--approve-plan', action='store_true')
+    who(sp, False)
+    sub.add_parser('status')
+    sub.add_parser('progress')
+    sp = sub.add_parser('questions')
+    sp.add_argument('--all', action='store_true')
+    sub.add_parser('services')
+    sp = sub.add_parser('logs')
+    sp.add_argument('--follow', '-f', action='store_true')
+    sp.add_argument('--task')
+    sp.add_argument('--agent')
+    sp.add_argument('--level')
+    sp.add_argument('--lines', type=int, default=50)
+    for name in ('pause', 'resume'):
+        who(sub.add_parser(name))
+    sp = sub.add_parser('stop')
+    sp.add_argument('--now', action='store_true')
+    who(sp)
+    sp = sub.add_parser('answer')
+    sp.add_argument('question')
+    sp.add_argument('--text')
+    sp.add_argument('--file')
+    sp.add_argument('--lift-quarantine', action='store_true')
+    who(sp)
+    sp = sub.add_parser('approve')
+    sp.add_argument('approval')
+    sp.add_argument('--note', default='')
+    who(sp)
+    sp = sub.add_parser('plan')
+    sp.add_argument('plan_cmd', choices=['validate', 'apply', 'status'])
+    sp.add_argument('file', nargs='?')
+    sp.add_argument('--reason', default='')
+    sp.add_argument('--expected-sha')
+    who(sp, False)
+    sp = sub.add_parser('scope')
+    sp.add_argument('action', choices=['add'])
+    sp.add_argument('task')
+    sp.add_argument('paths', nargs='+')
+    sp.add_argument('--reason', required=True)
+    who(sp)
+    sp = sub.add_parser('task')
+    sp.add_argument('action', choices=['suspend', 'reactivate', 'priority', 'complete-manual'])
+    sp.add_argument('task')
+    sp.add_argument('value', nargs='?')
+    sp.add_argument('--reason', default='')
+    sp.add_argument('--note', default='')
+    who(sp)
+    sp = sub.add_parser('budget')
+    sp.add_argument('action', choices=['set'])
+    sp.add_argument('key')
+    sp.add_argument('value')
+    who(sp)
+    sp = sub.add_parser('service')
+    sp.add_argument('action', choices=['enable', 'disable', 'retry'])
+    sp.add_argument('service')
+    who(sp)
+    sp = sub.add_parser('integration')
+    sp.add_argument('action', choices=['accept'])
+    sp.add_argument('repo')
+    sp.add_argument('branch')
+    who(sp)
+    sp = sub.add_parser('migrate-v2')
+    sp.add_argument('--v2-home', required=True)
+    sp.add_argument('--v2-plan')
+    sp.add_argument('--apply', action='store_true')
+    sp.add_argument('--confirm-v2-stopped', action='store_true')
+    sp.add_argument('--offline', action='store_true', help='non verificare il remoto (solo prove)')
+    who(sp, False)
+    a = p.parse_args(argv)
+    instance = Path(a.instance).resolve()
+
+    try:
+        if a.cmd in ('start', 'supervise'):
+            if a.approve_plan and not a.who:
+                p.error('--approve-plan richiede --as')
+            if a.cmd == 'supervise':
+                from .supervisor import supervise
+                return supervise(instance, a.approve_plan and a.who)
+            from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, Service, StartupRefused
+            try:
+                svc = Service(instance)
+            except ConfigError as ex:
+                print(ex, file=sys.stderr)
+                return EXIT_CONFIG
+            try:
+                svc.start(a.who if a.approve_plan else None)
+            except InstanceBusy as ex:
+                print(ex, file=sys.stderr)
+                return EXIT_BUSY
+            except StartupRefused as ex:
+                svc.log.error('ORCHESTRATOR', f'Avvio rifiutato: {ex}', event='start_refused')
+                return EXIT_CONFIG
+            except Exception as ex:  # errori transitori (file bloccati, rete): il supervisore riprova
+                svc.log.error('ORCHESTRATOR', f'Avvio non riuscito: {type(ex).__name__}: {ex}', event='start_failed')
+                return EXIT_CRASH
+            return svc.run_forever()
+        if a.cmd == 'status':
+            return cmd_status(instance)
+        if a.cmd == 'progress':
+            path = instance / 'PROGRESS.md'
+            print(path.read_text(encoding='utf-8') if path.exists() else 'PROGRESS.md non ancora generato')
+            return 0
+        if a.cmd == 'questions':
+            return cmd_questions(instance, a.all)
+        if a.cmd == 'services':
+            return cmd_services(instance)
+        if a.cmd == 'logs':
+            return cmd_logs(instance, a)
+        if a.cmd in ('pause', 'resume'):
+            return send(instance, a.cmd, a.who, {})
+        if a.cmd == 'stop':
+            return send(instance, 'stop', a.who, {'now': a.now})
+        if a.cmd == 'answer':
+            text = a.text if a.text is not None else (Path(a.file).read_text(encoding='utf-8') if a.file else None)
+            if not text:
+                p.error('serve --text o --file')
+            return send(instance, 'answer', a.who, {'question': a.question, 'text': text, 'lift_quarantine': a.lift_quarantine})
+        if a.cmd == 'approve':
+            return send(instance, 'approve', a.who, {'id': a.approval, 'note': a.note})
+        if a.cmd == 'plan':
+            if a.plan_cmd == 'apply' and (not a.who or not a.reason or not a.file):
+                p.error('plan apply richiede FILE, --as e --reason')
+            return cmd_plan(instance, a)
+        if a.cmd == 'scope':
+            return send(instance, 'scope-add', a.who, {'task': a.task, 'paths': a.paths, 'reason': a.reason})
+        if a.cmd == 'task':
+            if a.action == 'complete-manual':
+                return send(instance, 'task-complete-manual', a.who, {'task': a.task, 'note': a.note})
+            if not a.reason:
+                p.error('serve --reason')
+            if a.action == 'priority':
+                return send(instance, 'priority-set', a.who, {'task': a.task, 'priority': a.value, 'reason': a.reason})
+            return send(instance, f'task-{a.action}', a.who, {'task': a.task, 'reason': a.reason})
+        if a.cmd == 'budget':
+            v = a.value
+            value = None if v.lower() in ('none', 'null', 'off') else float(v)
+            return send(instance, 'budget-set', a.who, {'key': a.key, 'value': value})
+        if a.cmd == 'service':
+            return send(instance, f'service-{a.action}', a.who, {'service': a.service})
+        if a.cmd == 'integration':
+            return send(instance, 'integration-accept', a.who, {'repo': a.repo, 'branch': a.branch})
+        if a.cmd == 'migrate-v2':
+            from .migrate_v2 import migrate
+            return migrate(instance, Path(a.v2_home), Path(a.v2_plan) if a.v2_plan else None, a.apply, a.confirm_v2_stopped, a.who, a.offline)
+    except ConfigError as ex:
+        print(ex, file=sys.stderr)
+        return 2
+    return 0

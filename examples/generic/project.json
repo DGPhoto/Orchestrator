@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "project": {
+    "id": "esempio",
+    "name": "Progetto di esempio"
+  },
+  "repositories": {
+    "app": {
+      "url": "https://example.invalid/app.git",
+      "base_branch": "main",
+      "push": true,
+      "protected_branches": [
+        "main"
+      ],
+      "integration_branches": {
+        "develop": {
+          "start": "0000000000000000000000000000000000000000"
+        }
+      }
+    }
+  },
+  "agents": {
+    "codex": {
+      "adapter": "codex",
+      "command": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "workspace-write",
+        "--output-last-message",
+        "{output_file}",
+        "-"
+      ],
+      "commands": {
+        "review": [
+          "codex",
+          "exec",
+          "--sandbox",
+          "read-only",
+          "--output-schema",
+          "{schema_file}",
+          "--output-last-message",
+          "{output_file}",
+          "-"
+        ]
+      },
+      "capabilities": [
+        "code",
+        "review"
+      ]
+    },
+    "claude": {
+      "adapter": "claude-code",
+      "command": [
+        "claude",
+        "-p",
+        "--output-format",
+        "json",
+        "Leggi le istruzioni su stdin."
+      ],
+      "capabilities": [
+        "code",
+        "review"
+      ]
+    }
+  },
+  "roles": {
+    "coder": "codex",
+    "reviewer": "claude"
+  },
+  "validation": {
+    "steps": [
+      {
+        "name": "test",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      }
+    ]
+  },
+  "governance": {
+    "humans": {
+      "ops": {
+        "roles": [
+          "operator"
+        ]
+      }
+    },
+    "plan_approvers": [
+      "operator"
+    ],
+    "question_routing": {
+      "default": "operator"
+    }
+  }
+}

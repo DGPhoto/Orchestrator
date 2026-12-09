@@ -1,0 +1,104 @@
+"""Validazione deterministica: sequenza di comandi configurata nel progetto.
+
+Porting di engine_v1.validate e smoke: ci si ferma al primo comando fallito; lo smoke HTTP
+avvia un server locale su una porta libera, interroga un URL e confronta il JSON atteso.
+"""
+import json
+import os
+import socket
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+from .procs import build_env, kill_tree, resolve_command, run_process
+from .util import stamp
+
+
+def _tail(text, n=4500):
+    return text[-n:] if text else ''
+
+
+def http_smoke(step, cwd, log_dir, env):
+    port = int(step.get('port', 0) or 0)
+    if port:
+        with socket.socket() as sock:
+            try:
+                sock.bind(('127.0.0.1', port))
+            except OSError:
+                return {'name': step['name'], 'command': ' '.join(step['command']), 'exit': 1, 'log': '',
+                        'tail': f'Porta {port} occupata'}
+    command = resolve_command(step['command'])
+    flags = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
+    logfile = Path(log_dir) / f"{stamp()}-{step['name']}.log"
+    result, rc = 'Smoke non riuscito', 1
+    expect = step.get('expect_json') or {}
+    timeout = float(step.get('timeout_seconds', 90))
+    with open(logfile, 'wb') as out:
+        proc = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env, **flags)
+        try:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if proc.poll() is not None:
+                    break
+                try:
+                    with urllib.request.urlopen(step['url'], timeout=3) as res:
+                        raw = res.read(65536)
+                        try:
+                            body = json.loads(raw)
+                        except ValueError:
+                            body = None
+                        result = f'HTTP {res.status} {raw[:300]!r}'
+                        if res.status == 200 and (not expect or (isinstance(body, dict) and all(body.get(k) == v for k, v in expect.items()))):
+                            rc = 0
+                            break
+                except (OSError, ValueError) as ex:
+                    result = str(ex)
+                time.sleep(float(step.get('poll_seconds', 2)))
+        finally:
+            kill_tree(proc)
+            proc.wait()
+    return {'name': step['name'], 'command': ' '.join(step['command']) + ' + ' + step['url'], 'exit': rc,
+            'log': str(logfile), 'tail': result}
+
+
+def run_pre_steps(cfg, cwd, changed_paths, log_dir, env_cfg):
+    """Passi preliminari condizionati (es. rigenerazione del lockfile se cambia il manifest)."""
+    results = []
+    for step in cfg.get('pre_steps', []):
+        if set(step.get('when_changed', [])) & set(changed_paths):
+            r = run_process(step['command'], cwd, log_dir, step.get('name', 'pre'), timeout=step.get('timeout_seconds', cfg.get('timeout_seconds', 900)),
+                            env=build_env(env_cfg))
+            results.append({'name': step.get('name', 'pre'), 'command': ' '.join(step['command']), 'exit': r.returncode,
+                            'log': str(r.stdout_path), 'tail': _tail(r.stdout + r.stderr)})
+            if r.returncode or r.timed_out:
+                break
+    return results
+
+
+def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None):
+    """Esegue i passi nell'ordine; si ferma al primo fallimento. names limita ai passi indicati."""
+    Path(log_dir).mkdir(parents=True, exist_ok=True)
+    env = build_env(env_cfg)
+    steps = [s for s in cfg.get('steps', []) if names is None or s['name'] in names]
+    results = []
+    for step in steps:
+        if cancel is not None and cancel.is_set():
+            results.append({'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'annullato'})
+            break
+        if step.get('type', 'command') == 'http_smoke':
+            res = http_smoke(step, cwd, log_dir, env)
+        else:
+            r = run_process(step['command'], cwd, log_dir, f"validate-{step['name']}",
+                            timeout=step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), env=env, cancel=cancel)
+            out = r.stdout + ('\n[stderr]\n' + r.stderr if r.stderr else '')
+            res = {'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1 if r.timed_out else r.returncode,
+                   'log': str(r.stdout_path), 'tail': _tail(out) + ('\n[timeout]' if r.timed_out else '')}
+        results.append(res)
+        if res['exit'] != 0:
+            break
+    return results, steps
+
+
+def validation_ok(results, steps):
+    return len(results) == len(steps) and all(r['exit'] == 0 for r in results)

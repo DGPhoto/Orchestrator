@@ -1,0 +1,1056 @@
+"""Servizio permanente: scheduler deterministico, esecuzione dei passi, comandi dell'operatore.
+
+Il ciclo non termina al completamento del piano, al blocco dei task, all'esaurimento delle
+quote o al raggiungimento dei limiti: cambia stato e attende. Termina solo con STOP.
+Nessuna chiamata a modelli IA per scegliere i task, valutare dipendenze, quote o risposte.
+"""
+import copy
+import json
+import os
+import queue
+import threading
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..adapters import make_adapter
+from .config import load_config
+from .eventlog import EventLog, read_events
+from .gitops import StopRequested
+from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
+                       resume_checks)
+from .plan import (ancestors, compare_revisions, delta, plan_hash, plan_text, priority_rank, task_conflicts,
+                   tasks_by_id, validate_plan, with_scope_added)
+from .questions import OPEN, Questions
+from .reports import dashboard_html, progress_md, write_tolerant
+from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
+                       TEMPORARILY_UNAVAILABLE, Services)
+from .state import (BLOCKED_DEPENDENCY, BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, PENDING, READY,
+                    RUNNING_STATUS, STEP_DEVELOP, STEP_INTEGRATE, STEP_PUBLISH, STEP_REVIEW, SUSPENDED,
+                    SVC_DEGRADED, SVC_IDLE, SVC_PAUSED, SVC_RUNNING, SVC_SAFE_MODE, SVC_STOPPED,
+                    SVC_WAITING_BUDGET, SVC_WAITING_HUMAN, SVC_WAITING_QUOTA, SVC_WAITING_TASKS,
+                    WAITING_BUDGET, WAITING_SERVICE, Store, new_task_state)
+from . import controlauth
+from .util import (Clock, LockBusy, OrchestratorError, ProcessLock, iso, pid_alive, read_json, sha256_bytes, stamp,
+                   write_json)
+
+EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
+AGENT_STEPS = {STEP_DEVELOP: 'coder', STEP_REVIEW: 'reviewer'}
+SECONDS_KEY = {STEP_DEVELOP: 'development_seconds', STEP_PUBLISH: 'validation_seconds',
+               STEP_REVIEW: 'review_seconds', STEP_INTEGRATE: 'integration_seconds'}
+
+
+class InstanceBusy(OrchestratorError):
+    pass
+
+
+class StartupRefused(OrchestratorError):
+    """Avvio rifiutato per configurazione o piano: nessun riavvio automatico ha senso."""
+
+
+@dataclass
+class Job:
+    tid: str
+    step: str
+    task: dict
+    state: dict
+    started: float
+    cancel: threading.Event
+    thread: threading.Thread = None
+    outcome: tuple = None
+    pid: int = 0
+    agent: str = None
+    extra: dict = field(default_factory=dict)
+
+
+class Service:
+    def __init__(self, instance, clock=None, inline=False, echo=True):
+        self.instance = Path(instance).resolve()
+        self.clock = clock or Clock()
+        self.config = load_config(self.instance)
+        lc = self.config.data['logging']
+        self.log = EventLog(self.instance / 'logs', self.config.project_id, self.clock, lc.get('max_bytes'),
+                            lc.get('keep_archives'), lc.get('level', 'INFO'), echo)
+        self.store = Store(self.instance)
+        self.services = Services(self.store, self.clock, self.log)
+        self.questions = Questions(self.instance, self.clock, self.config.project_id)
+        self.pipeline = Pipeline(self)
+        self.inline = inline
+        self.jobs = {}
+        self.lock = threading.RLock()
+        self.cancel_all = threading.Event()
+        self.svc = self.store.service()
+        self.svc['project_name'] = self.config.project_name
+        self.plan = self.store.get('plan/current.json', None)
+        self._adapters = {}
+        self._last_report = 0.0
+        self._last_tick = None
+        self.stopping = False
+        self._branch_cache = {}
+        self._held = set()  # task con una modifica del piano in attesa del punto sicuro
+        self._acct = queue.SimpleQueue()  # contatori dai thread dei passi: li applica solo il thread principale
+        self._plock = ProcessLock(self.instance / 'instance.lock')
+
+    def save_svc(self):
+        # Solo il thread principale modifica self.svc; i thread dei passi accodano i contatori (review rc2).
+        self.store.save_service(copy.deepcopy(self.svc))
+
+    def drain_accounting(self):
+        changed = False
+        while True:
+            try:
+                fn = self._acct.get_nowait()
+            except queue.Empty:
+                break
+            fn()
+            changed = True
+        if changed:
+            self.save_svc()
+
+    # ------------------------------------------------------------------ contesto per la pipeline
+    @property
+    def instance_dir(self):
+        return self.instance
+
+    def stop_requested(self):
+        return self.stopping or self.cancel_all.is_set()
+
+    def adapter(self, agent_id):
+        if agent_id not in self._adapters:
+            self._adapters[agent_id] = make_adapter(agent_id, self.config.agents[agent_id], self.config.data['env'], self.clock)
+        return self._adapters[agent_id]
+
+    def save_task(self, t):
+        self.store.save_task(t)
+
+    def job_pid(self, tid, pid):
+        # File dedicato al task: nessuno stato condiviso con il thread principale.
+        job = self.jobs.get(tid)
+        if job:
+            job.pid = pid
+        try:
+            write_json(self.store.state_dir / 'pids' / f'{tid}.json', {'pid': pid, 'utc': iso(self.clock.now())})
+        except OSError:
+            pass
+
+    def account(self, agent_id, role, res):
+        if res.kind in ('quota', 'rate_limit', 'auth', 'credit'):
+            return  # tentativo respinto dal servizio: non è una sessione di lavoro (review rc1, M4)
+        self._acct.put(lambda: self._account(agent_id, res))
+
+    def _account(self, agent_id, res):
+        if True:
+            c = self.svc.setdefault('counters', {})
+            c.setdefault('sessions', {})[agent_id] = c.get('sessions', {}).get(agent_id, 0) + 1
+            if res.cost_usd:
+                c['cost_usd'] = c.get('cost_usd', 0.0) + float(res.cost_usd)
+            w = self.window()
+            w['sessions'] = w.get('sessions', 0) + 1
+            if res.cost_usd:
+                w['cost_usd'] = w.get('cost_usd', 0.0) + float(res.cost_usd)
+            self.save_svc()
+
+    def count(self, name, n=1):
+        self._acct.put(lambda: self._count(name, n))
+
+    def _count(self, name, n):
+        if True:
+            c = self.svc.setdefault('counters', {})
+            c[name] = c.get(name, 0) + n
+            w = self.window()
+            w[name] = w.get(name, 0) + n
+            self.save_svc()
+
+    def window(self):
+        c = self.svc.setdefault('counters', {})
+        hours = self.limits().get('window_hours')
+        w = c.setdefault('window', {'start': self.clock.now()})
+        if hours and self.clock.now() - w.get('start', 0) >= hours * 3600:
+            self.log.info('BUDGET', 'Nuova finestra di budget: contatori della finestra azzerati (i cumulativi restano)', event='budget_window')
+            w.clear()
+            w['start'] = self.clock.now()
+        return w
+
+    def missing_approvals(self, task, stage):
+        got = self.store.get('approvals.json', {})
+        return [a['id'] for a in task.get('approval_required', []) if a.get('stage', 'start') == stage
+                and a['id'] not in got]
+
+    def record_progress(self, task, t):
+        self._last_report = 0.0
+
+    # ------------------------------------------------------------------ piano
+    def tasks(self):
+        return self.plan.get('tasks', []) if self.plan else []
+
+    def task(self, tid):
+        return tasks_by_id(self.plan or {'tasks': []}).get(tid)
+
+    def install_plan(self, new_plan, who, reason):
+        """Installazione con journal: revisione, hash, delta, autorizzazione; recuperabile."""
+        old = self.plan
+        old_rev = (self.svc.get('plan') or {}).get('rev', 0)
+        journal = {'old_rev': old_rev, 'new_rev': old_rev + 1, 'old_sha': plan_hash(old) if old else None,
+                   'new_sha': plan_hash(new_plan), 'by': who, 'reason': reason, 'utc': iso(self.clock.now()),
+                   'delta': delta(old, new_plan), 'text': plan_text(new_plan)}
+        self.store.put('plan/journal.json', journal)
+        self._complete_plan_journal(journal)
+
+    def _complete_plan_journal(self, j):
+        new_plan = json.loads(j['text'])
+        if plan_hash(new_plan) != j['new_sha']:
+            raise OrchestratorError('Journal del piano incoerente: hash diverso')
+        cur = self.store.get('plan/current.json', None)
+        cur_sha = plan_hash(cur) if cur else None
+        if cur_sha not in (j['old_sha'], j['new_sha']):
+            raise OrchestratorError('Piano installato diverso da quello atteso dal journal')
+        write_json(self.store.state_dir / 'plan' / 'revisions' / f"{j['new_rev']:04d}.json",
+                   {k: v for k, v in j.items() if k != 'text'} | {'plan': new_plan})
+        if cur_sha != j['new_sha']:
+            self.store.put('plan/current.json', new_plan)
+        self.plan = new_plan
+        self.svc['plan'] = {'rev': j['new_rev'], 'sha': j['new_sha'], 'installed': j['utc'], 'by': j['by']}
+        self.save_svc()
+        (self.store.state_dir / 'plan' / 'journal.json').unlink(missing_ok=True)
+        d = j['delta']
+        self.log.info('PLAN', f"Piano rev. {j['new_rev']} installato da {j['by']} ({(j['old_sha'] or '-')[:12]} -> {j['new_sha'][:12]}); "
+                      f"nuovi {d['added']}, modificati {list(d['changed'])}, rimossi {d['removed']}. Motivo: {j['reason'][:200]}",
+                      event='plan_installed', delta=d, old_sha=j['old_sha'], new_sha=j['new_sha'])
+        self._last_report = 0.0
+
+    def check_plan(self, new_plan):
+        errors, warnings = validate_plan(new_plan, self.config, self.config.data['workers']['development'])
+        if self.plan:
+            done = [tid for tid, s in self.store.tasks().items() if s.get('status') == DONE]
+            errors += compare_revisions(self.plan, new_plan, done)
+            # Un task avviato non può cambiare repository o branch: il lavoro parziale vive lì.
+            old = tasks_by_id(self.plan)
+            for tid, s in self.store.tasks().items():
+                if tid in old and s.get('started') and tid in tasks_by_id(new_plan):
+                    n = tasks_by_id(new_plan)[tid]
+                    for f in ('repository', 'integration_branch', 'development_branch'):
+                        if old[tid].get(f) != n.get(f):
+                            errors.append(f'{tid} è avviato: {f} non può cambiare')
+                    removed = set(old[tid].get('allowed_paths', [])) - set(n.get('allowed_paths', []))
+                    if removed and s.get('status') != DONE:
+                        errors.append(f"{tid} è avviato: il perimetro può solo estendersi (rimossi {sorted(removed)}): il lavoro parziale verrebbe scartato")
+        return errors, warnings
+
+    # ------------------------------------------------------------------ avvio e recupero
+    def acquire(self):
+        """Un solo processo per istanza: lock del sistema operativo, rilasciato da sé se il processo muore.
+
+        Con il lock in mano, un RUNNING.lock rimasto da un crash o da un riavvio è per definizione
+        residuo (niente controlli sui PID, che Windows riutilizza). I processi degli agenti ancora vivi
+        di una sessione precedente bloccano solo il loro task (recover)."""
+        if not self._plock.try_acquire():
+            raise InstanceBusy('Istanza già in esecuzione (lock del sistema operativo occupato)')
+        lock = self.instance / 'RUNNING.lock'
+        if lock.exists():
+            try:
+                info = json.loads(lock.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                info = {}
+            self.log.warn('ORCHESTRATOR', f"Lock residuo di una sessione terminata (pid {info.get('pid')}): sostituito", event='stale_lock')
+        write_json(lock, {'pid': os.getpid(), 'started': iso(self.clock.now())})
+
+    def release(self):
+        if self._plock.fd is not None:
+            (self.instance / 'RUNNING.lock').unlink(missing_ok=True)
+            self._plock.release()
+
+    def recover(self):
+        j = self.store.get('plan/journal.json', None)
+        if j:
+            self.log.warn('PLAN', 'Installazione del piano interrotta: completamento dal journal', event='plan_recover')
+            self._complete_plan_journal(j)
+        for tid, t in self.store.tasks().items():
+            pidf = self.store.state_dir / 'pids' / f'{tid}.json'
+            if t.get('job'):
+                pid = read_json(pidf, {}).get('pid') if pidf.exists() else t['job'].get('pid')
+                if pid and pid_alive(pid):
+                    self.block(t, 'technical', f"Processo dell'agente ancora attivo (pid {pid}) da una sessione interrotta: verificarlo", {})
+                    continue
+                step = t['job'].get('step')
+                t['job'] = None
+                t['counters']['interrupted'] = t['counters'].get('interrupted', 0) + 1
+                if t.get('status') not in (DONE, BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED):
+                    t['status'] = READY
+                self.store.save_task(t)
+                self.log.warn('TASK', f'{tid}: passo {step} interrotto da un arresto anomalo; si riprende dal punto sicuro (lavoro parziale conservato)',
+                              task=tid, event='recovered')
+
+    def start(self, approve_plan_by=None):
+        """Avvio del servizio. Il primo piano si installa solo con l'approvazione esplicita di un responsabile."""
+        self.acquire()
+        try:
+            self.svc.update(pid=os.getpid(), started=self.clock.now(), stop_requested=False, stopped_by_operator=False,
+                            status=SVC_IDLE)
+            self.svc.setdefault('counters', {})
+            self.save_svc()
+            self.log.info('ORCHESTRATOR', f'Avvio servizio, progetto {self.config.project_id}, pid {os.getpid()}', event='start',
+                          config=self.config.redacted())
+            controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
+            self.recover()
+            if self.plan is None:
+                source = self.instance / 'plan.json'
+                if not approve_plan_by:
+                    raise StartupRefused('Nessun piano installato: avviare con --approve-plan --as <responsabile>')
+                if not self.config.can_approve_plan(approve_plan_by):
+                    raise StartupRefused(f'{approve_plan_by} non è autorizzato ad approvare il piano')
+                new = read_json(source)
+                errors, warnings = self.check_plan(new)
+                for w in warnings:
+                    self.log.warn('PLAN', w, event='plan_warning')
+                if errors:
+                    raise StartupRefused('Piano non valido:\n- ' + '\n- '.join(errors))
+                self.install_plan(new, approve_plan_by, 'installazione iniziale')
+            else:
+                self.log.info('PLAN', f"Revisione {self.svc['plan']['rev']} verificata ({self.svc['plan']['sha'][:12]})", event='plan_verified')
+                disk = self.instance / 'plan.json'
+                if disk.exists():
+                    try:
+                        if plan_hash(read_json(disk)) != self.svc['plan']['sha']:
+                            self.log.warn('PLAN', 'plan.json su disco diverso dalla revisione installata: ignorato finché non viene applicato con "plan apply"',
+                                          event='plan_drift')
+                    except (ValueError, OSError):
+                        pass
+        except Exception:
+            self.release()
+            raise
+
+    # ------------------------------------------------------------------ ciclo principale
+    def run_forever(self):
+        loop = float(self.config.data['monitoring']['loop_seconds'])
+        try:
+            while True:
+                self.tick()
+                if self.stopping and not self.jobs:
+                    break
+                self.clock.sleep(loop)
+        except KeyboardInterrupt:
+            self.log.warn('ORCHESTRATOR', 'Interruzione da tastiera: arresto controllato', event='keyboard_stop')
+            self.request_stop('console', now=False)
+            for job in list(self.jobs.values()):
+                if job.thread:
+                    job.thread.join()
+            self.reap()
+        finally:
+            self.shutdown()
+        return EXIT_STOPPED
+
+    def shutdown(self):
+        self.drain_accounting()
+        self.svc.update(status=SVC_STOPPED, stopped_by_operator=bool(self.svc.get('stop_requested')), stopped_at=self.clock.now())
+        self.save_svc()
+        self.heartbeat()
+        self.reports(force=True)
+        self.log.info('ORCHESTRATOR', 'Servizio arrestato', event='stopped')
+        self.release()
+
+    def heartbeat(self):
+        try:
+            self.store.put('heartbeat.json', {'utc': iso(self.clock.now()), 'epoch': self.clock.now(), 'pid': os.getpid(),
+                                              'status': self.svc.get('status'), 'jobs': sorted(self.jobs)})
+        except OSError:
+            pass
+
+    def tick(self):
+        now = self.clock.now()
+        if self._last_tick is not None:
+            self.account_waits(now - self._last_tick)
+        self._last_tick = now
+        self.drain_accounting()
+        self.reap()  # prima gli esiti, poi i comandi: le modifiche del piano trovano il punto sicuro (review rc1, M1)
+        self.process_control()
+        self.store.tasks()  # aggiorna l'elenco dei file illeggibili prima di qualsiasi decisione
+        if self.store.corrupt:
+            self.enter_safe_mode('File di stato illeggibili: ' + ', '.join(sorted(self.store.corrupt))[:300])
+        if not self.log.audit_ok:
+            self.enter_safe_mode('Registro operativo non scrivibile: evidenze obbligatorie non garantite', automatic=True)
+        elif (self.svc.get('safe_mode') or {}).get('automatic') and self.svc['safe_mode'].get('audit'):
+            self.svc['safe_mode'] = None
+            self.log.info('ORCHESTRATOR', 'Registro di nuovo scrivibile: modalità protetta automatica terminata', event='safe_mode_cleared')
+        if not self.stopping and not self.svc.get('paused') and not self.svc.get('safe_mode'):
+            self.dispatch()
+        self.drain_accounting()
+        self.update_status()
+        self.heartbeat()
+        self.reports()
+        self.save_svc()
+
+    def account_waits(self, dt):
+        c = self.svc.setdefault('counters', {})
+        st = self.svc.get('status')
+        if st == SVC_WAITING_QUOTA:
+            c['wait_quota_seconds'] = c.get('wait_quota_seconds', 0.0) + dt
+        elif st == SVC_WAITING_HUMAN:
+            c['wait_human_seconds'] = c.get('wait_human_seconds', 0.0) + dt
+
+    # ------------------------------------------------------------------ scheduler
+    def limits(self):
+        lim = dict(self.config.data['limits'])
+        lim.update(self.svc.get('budget_overrides') or {})
+        return lim
+
+    def budget_reason(self, step):
+        """Limite raggiunto per un passo che consuma agenti (None se si può procedere)."""
+        if step not in AGENT_STEPS:
+            return None
+        lim = self.limits()
+        w = self.window()
+        c = self.svc.get('counters', {})
+        scope = w if lim.get('window_hours') else c
+        if lim.get('development_hours') is not None and step == STEP_DEVELOP and scope.get('development_seconds', 0) >= lim['development_hours'] * 3600:
+            return f"tempo di sviluppo {lim['development_hours']} h raggiunto"
+        if lim.get('reviews') is not None and step == STEP_REVIEW and scope.get('reviews', 0) >= lim['reviews']:
+            return f"limite di {lim['reviews']} review raggiunto"
+        sessions = scope.get('sessions', 0) if scope is w else sum((c.get('sessions') or {}).values())
+        if lim.get('agent_sessions') is not None and sessions >= lim['agent_sessions']:
+            return f"limite di {lim['agent_sessions']} sessioni raggiunto"
+        if lim.get('cost_usd') is not None and scope.get('cost_usd', 0.0) >= lim['cost_usd']:
+            return f"limite di spesa {lim['cost_usd']} USD raggiunto"
+        if lim.get('session_wall_hours') is not None and self.clock.now() - self.svc.get('started', self.clock.now()) >= lim['session_wall_hours'] * 3600:
+            return f"durata massima della sessione {lim['session_wall_hours']} h raggiunta"
+        return None
+
+    def quarantined(self, rid, branch):
+        return (self.svc.get('quarantined') or {}).get(f'{rid}:{branch}')
+
+    def deps_state(self, task, states):
+        """(soddisfatte, motivo). Il codice delle dipendenze deve essere nella base del task."""
+        reasons = []
+        for d in task.get('depends_on', []):
+            ds = states.get(d)
+            dt = self.task(d)
+            if dt and dt.get('status') == 'manual':
+                if not (ds and ds.get('status') == DONE):
+                    reasons.append(f'{d} (attività manuale) non completato')
+                continue
+            if not ds or ds.get('status') != DONE:
+                reasons.append(f'{d} non completato')
+                continue
+            sha = ds.get('integrated_sha')
+            if dt and (dt['repository'] != task['repository']):
+                continue
+            key = (task['repository'], task['integration_branch'], sha)
+            if key not in self._branch_cache:
+                try:
+                    self._branch_cache[key] = bool(sha) and self.pipeline.contains(task['repository'], task['integration_branch'], sha)
+                except Exception as ex:
+                    self.log.debug('SCHEDULER', f"{task['id']}: verifica della base non riuscita ({ex})", task=task['id'])
+                    return False, f'verifica della base di {d} non riuscita'
+            if not self._branch_cache[key]:
+                reasons.append(f"codice di {d} ({(sha or '-')[:12]}) assente da {task['integration_branch']}")
+        return (not reasons), '; '.join(reasons)
+
+    def display_status(self, task, states):
+        """Stato leggibile e motivo per ogni task, anche non avviato."""
+        s = states.get(task['id'])
+        st = task.get('status', 'approved')
+        if s and s.get('status') == DONE:
+            return DONE, f"integrato {(s.get('integrated_sha') or '')[:12]}"
+        if st == 'suspended' or (s and s.get('status') == SUSPENDED):
+            return SUSPENDED, (s or {}).get('suspended_reason') or 'sospeso nel piano'
+        if st == 'manual':
+            return PENDING, 'attività manuale, fuori dall\'orchestratore'
+        if st == 'proposed':
+            return PENDING, 'proposta non approvata: non eseguibile'
+        if s and s.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL):
+            b = s.get('blocked') or {}
+            return s['status'], f"{b.get('question') or ''} {b.get('reason', '')}".strip()
+        if task['id'] in self.jobs:
+            return RUNNING_STATUS[self.jobs[task['id']].step], 'in esecuzione'
+        if s and s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
+            return s['status'], s.get('waiting_reason', '')
+        ok, why = self.deps_state(task, states) if not (s and s.get('started')) else (True, '')
+        if not ok:
+            blocked_dep = any((states.get(d) or {}).get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED)
+                              for d in task.get('depends_on', []))
+            return (BLOCKED_DEPENDENCY if blocked_dep or 'assente' in why else PENDING), why
+        missing = self.missing_approvals(task, 'start')
+        if missing and not (s and s.get('started')):
+            return BLOCKED_HUMAN, 'approvazioni mancanti: ' + ', '.join(missing)
+        if s:
+            if s.get('step') == STEP_DEVELOP and (s.get('verdict') in ('CHANGES_REQUIRED', 'VERIFICATION_PENDING') or s['counters'].get('validation_failures')):
+                return FIXING, 'correzioni dopo gate o validazione'
+            return READY, f"prossimo passo: {s.get('step')}"
+        return READY, 'eseguibile'
+
+    def dispatch(self):
+        states = self.store.tasks()
+        self._branch_cache = {}
+        plan_tasks = [t for t in self.tasks() if t.get('status', 'approved') == 'approved']
+        anc = ancestors(self.plan) if self.plan else {}
+        order = self.config.data['scheduling']['step_order']
+        cands = []
+        for task in plan_tasks:
+            tid = task['id']
+            if tid in self.jobs or tid in self._held:
+                continue
+            s = states.get(tid)
+            if s and s.get('status') in (DONE, BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED):
+                continue
+            if any(q.get('task') == tid for q in self.questions.items(OPEN)) and s and s.get('status') != READY:
+                continue
+            step = s['step'] if s else STEP_DEVELOP
+            started = bool(s and s.get('started'))
+            cands.append((order.index(step) if step in order else 9, priority_rank(self.plan, task), 0 if started else 1, tid, task, s, step))
+        cands.sort(key=lambda x: x[:4])
+        workers = self.config.data['workers']
+        running_steps = [j.step for j in self.jobs.values()]
+        for _, _, _, tid, task, s, step in cands:
+            if self.stopping:
+                break
+            reason = self.blocking_reason(task, s, step, states, anc, running_steps, workers)
+            if reason:
+                kind, text = reason
+                if s and kind in (WAITING_SERVICE, WAITING_BUDGET) and (s.get('status') != kind or s.get('waiting_reason') != text):
+                    s.update(status=kind, waiting_reason=text)
+                    self.store.save_task(s)
+                continue
+            if s is None:
+                s = new_task_state(tid)
+                self.log.info('SCHEDULER', f"{tid}: selezionato ({task.get('priority')}, {task.get('stream')}): dipendenze soddisfatte, nessun conflitto",
+                              task=tid, event='selected')
+            elif s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
+                self.log.info('SCHEDULER', f'{tid}: ripresa automatica ({step})', task=tid, event='resumed')
+            self.launch(task, s, step)
+            running_steps.append(step)
+            states[tid] = s
+
+    def blocking_reason(self, task, s, step, states, anc, running_steps, workers):
+        tid = task['id']
+        rid, ib = task['repository'], task['integration_branch']
+        if self.quarantined(rid, ib):
+            return (WAITING_SERVICE, f'branch {ib} in quarantena')
+        if not (s and s.get('started')):
+            ok, why = self.deps_state(task, states)
+            if not ok:
+                return ('dep', why)
+            if self.missing_approvals(task, 'start'):
+                return ('approval', 'approvazioni mancanti')
+            if any(q.get('task') == tid for q in self.questions.items(OPEN)):
+                return ('question', 'domanda aperta')
+            # limite di candidati in attesa di review quando il reviewer non è disponibile
+            waiting_review = sum(1 for x in states.values() if x.get('step') == STEP_REVIEW and x.get('status') != DONE)
+            if waiting_review >= workers.get('max_unreviewed_candidates', 1) and not self.services.usable(self.config.role_agent('reviewer')):
+                return (WAITING_SERVICE, 'troppi candidati in attesa di review')
+        # conflitti con i task attivi (avviati e non completati), salvo dipendenza esplicita
+        for other_id, o in states.items():
+            if other_id == tid or not o.get('started') or o.get('status') == DONE:
+                continue
+            ot = self.task(other_id)
+            if not ot or other_id in anc.get(tid, set()) or tid in anc.get(other_id, set()):
+                continue
+            if not (s and s.get('started')) and task_conflicts(task, ot):
+                return ('conflict', f'conflitto con {other_id} attivo: ' + '; '.join(task_conflicts(task, ot)))
+        net = f'network:{rid}'
+        if not self.services.usable(net):
+            return (WAITING_SERVICE, f'rete verso {rid} non disponibile')
+        role = AGENT_STEPS.get(step)
+        if role:
+            agent = self.config.role_agent(role)
+            if not self.services.usable(agent):
+                st = self.services.status(agent)
+                return (WAITING_SERVICE, f'{agent} {st}')
+            busy = sum(1 for j in self.jobs.values() if j.agent == agent)
+            if busy >= int(self.config.agents[agent].get('max_sessions', 1)):
+                return ('busy', f'{agent} occupato')
+            why = self.budget_reason(step)
+            if why:
+                if not self.svc.get('budget_notified') == why:
+                    self.svc['budget_notified'] = why
+                    self.log.warn('BUDGET', f'Limite autorizzato raggiunto: {why}; operazioni sospese in attesa', event='budget_reached')
+                    self.notify('budget', f'budget:{why}', f'Limite raggiunto: {why}. Operazioni degli agenti sospese, servizio attivo.')
+                return (WAITING_BUDGET, why)
+        if step == STEP_DEVELOP and running_steps.count(STEP_DEVELOP) >= int(workers.get('development', 1)):
+            return ('busy', 'worker di sviluppo occupati')
+        if step == STEP_PUBLISH and running_steps.count(STEP_PUBLISH) >= int(workers.get('validation', 1)):
+            return ('busy', 'validazione occupata')
+        if step == STEP_INTEGRATE:
+            for j in self.jobs.values():
+                if j.step == STEP_INTEGRATE and j.task['repository'] == rid:
+                    return ('busy', 'integrazione seriale per repository')
+            if self.missing_approvals(task, 'integrate'):
+                return ('approval', 'approvazioni di integrazione mancanti')
+        return None
+
+    # ------------------------------------------------------------------ esecuzione
+    def launch(self, task, s, step):
+        tid = task['id']
+        role = AGENT_STEPS.get(step)
+        agent = self.config.role_agent(role) if role else None
+        if agent:
+            self.services.note_attempt(agent)
+        s['status'] = RUNNING_STATUS[step]
+        s['step'] = step
+        s.pop('waiting_reason', None)
+        s['job'] = {'step': step, 'started': self.clock.now(), 'pid': None}
+        self.store.save_task(s)
+        job = Job(tid, step, task, s, self.clock.monotonic(), threading.Event(), agent=agent)
+        self.jobs[tid] = job
+        self.log.info('SCHEDULER', f'{tid}: avvio passo {step}' + (f' con {agent}' if agent else ''), task=tid, agent=agent, event='step_start', step=step)
+        if self.inline:
+            self._run_job(job)
+        else:
+            job.thread = threading.Thread(target=self._run_job, args=(job,), name=f'job-{tid}', daemon=True)
+            job.thread.start()
+
+    def _run_job(self, job):
+        cancel = job.cancel
+        if self.cancel_all.is_set():
+            cancel.set()
+        try:
+            self.pipeline.run_step(job.task, job.state, job.step, cancel)
+            job.outcome = ('ok', None)
+        except (Interrupted, StopRequested) as ex:
+            job.outcome = ('interrupted', ex)
+        except (TaskBlocked, ServiceWait, ServiceHuman, BranchQuarantine) as ex:
+            job.outcome = (type(ex).__name__, ex)
+        except Exception as ex:  # nessun errore di un passo diventa un arresto del coordinatore
+            job.outcome = ('unexpected', ex)
+            job.extra['traceback'] = traceback.format_exc()
+
+    def reap(self):
+        for tid, job in list(self.jobs.items()):
+            if job.thread is not None and job.thread.is_alive():
+                if self.cancel_all.is_set():
+                    job.cancel.set()
+                continue
+            if job.outcome is None:
+                continue
+            del self.jobs[tid]
+            self.apply_outcome(job)
+
+    def apply_outcome(self, job):
+        t, task = job.state, job.task
+        tid = task['id']
+        kind, ex = job.outcome
+        dur = self.clock.monotonic() - job.started
+        key = SECONDS_KEY.get(job.step)
+        if key:
+            self.count(key, dur)
+        t['job'] = None
+        agent_ok = True
+        if kind == 'ok':
+            t['counters']['errors'] = 0
+            if t.get('status') != DONE:
+                t['status'] = READY
+        elif kind == 'interrupted':
+            t['status'] = READY
+            self.log.info('TASK', f'{tid}: {ex}', task=tid, event='interrupted')
+        elif kind == 'TaskBlocked':
+            self.block(t, ex.kind, ex.reason, ex.question, ex.category, save=False)
+        elif kind == 'ServiceWait':
+            agent_ok = ex.sid != job.agent
+            status = {'quota': WAITING_QUOTA, 'rate_limit': WAITING_RATE_LIMIT}.get(ex.kind, TEMPORARILY_UNAVAILABLE)
+            backoff = (self.config.agents.get(ex.sid, {}).get('quota') or {}).get('backoff_seconds') if ex.sid in self.config.agents \
+                else self.config.data.get('network', {}).get('outage_backoff_seconds', [600, 1200, 1800, 3600])
+            self.services.temporary(ex.sid, status, ex.reason, ex.reset_at, backoff, tid)
+            t.update(status=WAITING_SERVICE, waiting_reason=f'{ex.sid}: {ex.kind}')
+        elif kind == 'ServiceHuman':
+            agent_ok = ex.sid != job.agent
+            if self.services.requires_human(ex.sid, ex.reason, tid):
+                q, new = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='service',
+                                            problem=f'Il servizio {ex.sid} richiede un intervento umano: {ex.reason}',
+                                            recommendation='Ripristinare credenziali, credito o abbonamento senza cambiare account, poi rispondere per riprendere.',
+                                            consequences='Le attività che richiedono questo servizio sono sospese; le altre continuano.',
+                                            blocked=[tid], category='technical')
+                q['service'] = ex.sid
+                self.questions.save()
+                if new:
+                    self.notify('service_requires_human', f'svc:{ex.sid}', f'{q["id"]}: {ex.sid} richiede intervento ({ex.kind}). {ex.reason[:200]}')
+            t.update(status=WAITING_SERVICE, waiting_reason=f'{ex.sid}: intervento umano')
+        elif kind == 'BranchQuarantine':
+            qkey = f'{ex.repo}:{ex.branch}'
+            self.svc.setdefault('quarantined', {})[qkey] = {'reason': ex.reason, 'since': iso(self.clock.now())}
+            self.log.critical('INTEGRATOR', f'Branch {ex.branch} di {ex.repo} in quarantena: {ex.reason}. Nessuna scrittura finché non è risolto',
+                              task=tid, event='quarantine')
+            q, new = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='quarantine',
+                                        problem=f'Branch {ex.branch} ({ex.repo}) in quarantena: {ex.reason}',
+                                        recommendation='Verificare la storia del branch; se il nuovo stato è corretto usare "integration accept".',
+                                        consequences='Nessuna integrazione né nuovo task su questo branch; le altre aree continuano.',
+                                        blocked=[tid], category='technical')
+            q['quarantine'] = qkey
+            self.questions.save()
+            if new:
+                self.notify('safe_mode', f'quarantine:{qkey}', f'{q["id"]}: branch {ex.branch} in quarantena: {ex.reason[:200]}')
+            t['status'] = READY if t.get('status') != DONE else DONE
+        else:
+            t['counters']['errors'] = t['counters'].get('errors', 0) + 1
+            detail = job.extra.get('traceback') or str(ex)
+            self.log.error('TASK', f'{tid}: errore nel passo {job.step}: {ex}', task=tid, event='step_error', detail=detail[-4000:])
+            if kind == 'unexpected' or t['counters']['errors'] >= 3:
+                self.block(t, 'technical', f'Errore nel passo {job.step}: {type(ex).__name__}: {ex}', {'context': detail[-3000:]}, save=False)
+            else:
+                t['status'] = READY
+        if job.agent and agent_ok and kind not in ('interrupted',):
+            self.services.success(job.agent)
+        if kind not in ('ServiceWait',) or (ex and not ex.sid.startswith('network:')):
+            net = f"network:{task['repository']}"
+            if self.services.get(net)['status'] != AVAILABLE and kind == 'ok':
+                self.services.success(net)
+        self.store.save_task(t)
+        self._last_report = 0.0
+
+    def block(self, t, kind, reason, question=None, category='technical', save=True):
+        tid = t['id']
+        task = self.task(tid) or {}
+        question = question or {}
+        recipient = self.config.route_question(category if kind == 'human' else 'technical')
+        q, new = self.questions.ask(task=tid, recipient=recipient, kind=question.get('kind', 'decision' if kind == 'human' else 'technical_block'),
+                                    problem=reason, context=question.get('context', ''), alternatives=question.get('alternatives'),
+                                    recommendation=question.get('recommendation', ''), consequences=question.get('consequences', f'{tid} resta fermo; le attività indipendenti continuano.'),
+                                    phase=t.get('step'), branch=t.get('branch'), sha=t.get('expected_head'), category=category)
+        status = BLOCKED_HUMAN if kind == 'human' else BLOCKED_TECHNICAL
+        resume = t.get('step') or STEP_DEVELOP
+        if question.get('kind') in ('agent_stop', 'reviewer_stop', 'review_loop', 'regate_exhausted'):
+            resume = STEP_DEVELOP
+        t.update(status=status, blocked={'kind': kind, 'reason': reason[:2000], 'question': q['id'], 'since': iso(self.clock.now()), 'resume_step': resume})
+        self.log.warn('TASK', f'{tid}: {"decisione umana necessaria" if kind == "human" else "problema tecnico circoscritto"}; domanda {q["id"]} registrata per {recipient}. Lavoro parziale conservato',
+                      task=tid, event='blocked', question=q['id'])
+        if new:
+            self.notify('question', f"q:{q['id']}", f"{q['id']} ({tid}) per {recipient}: {reason[:300]}")
+        if save:
+            self.store.save_task(t)
+
+    # ------------------------------------------------------------------ stato generale
+    def update_status(self):
+        prev = self.svc.get('status')
+        degraded = any(s['status'] in (REQUIRES_HUMAN, DISABLED) for s in self.services.data.values()) or bool(self.svc.get('quarantined'))
+        reason = ''
+        if self.svc.get('safe_mode'):
+            st, reason = SVC_SAFE_MODE, self.svc['safe_mode'].get('reason', '')
+        elif self.stopping:
+            st, reason = SVC_STOPPED, 'arresto in corso: attesa dei passi in esecuzione'
+        elif self.svc.get('paused'):
+            st, reason = SVC_PAUSED, f"pausa richiesta da {self.svc.get('paused_by')}"
+        elif self.jobs:
+            st = SVC_DEGRADED if degraded else SVC_RUNNING
+            reason = ', '.join(f'{j.tid}:{j.step}' for j in self.jobs.values())
+        else:
+            states = self.store.tasks()
+            approved = [t for t in self.tasks() if t.get('status', 'approved') == 'approved']
+            remaining = [t for t in approved if (states.get(t['id']) or {}).get('status') != DONE]
+            if not remaining:
+                st, reason = SVC_WAITING_TASKS, 'tutte le attività autorizzate sono completate'
+                rev = (self.svc.get('plan') or {}).get('rev')
+                if self.svc.get('complete_notified') != rev and approved:
+                    self.svc['complete_notified'] = rev
+                    self.log.info('ORCHESTRATOR', 'Tutte le attività del piano sono completate: attesa di nuovi task', event='plan_complete')
+                    self.notify('plan_complete', f'complete:{rev}', 'Tutte le attività autorizzate del piano sono completate. Il servizio resta attivo in attesa di nuovi task.')
+            else:
+                st_list = [(states.get(t['id']) or {}).get('status') for t in remaining]
+                if any(x == WAITING_BUDGET for x in st_list):
+                    st, reason = SVC_WAITING_BUDGET, self.svc.get('budget_notified') or 'limite raggiunto'
+                elif any(x == WAITING_SERVICE for x in st_list) or any(s['status'] in WAITING for s in self.services.data.values()):
+                    st, reason = SVC_WAITING_QUOTA, 'attesa del ripristino dei servizi'
+                elif self.questions.items(OPEN):
+                    st, reason = SVC_WAITING_HUMAN, f'{len(self.questions.items(OPEN))} domande aperte'
+                else:
+                    st, reason = SVC_IDLE, 'nessuna attività eseguibile al momento'
+        self.svc['status'] = st
+        self.svc['status_reason'] = reason
+        self.svc['degraded'] = degraded
+        if st != prev:
+            lvl = 'WARN' if st in (SVC_SAFE_MODE, SVC_DEGRADED) else 'INFO'
+            self.log.emit(lvl, 'ORCHESTRATOR', f'Stato: {st}' + (f' ({reason})' if reason else ''), event='status', status=st)
+        for sid, s in self.services.data.items():
+            alarm_h = (self.config.agents.get(sid, {}).get('quota') or {}).get('alarm_after_hours')
+            if self.services.waiting_alarm(sid, alarm_h) and s.get('alarmed_since') != s.get('since'):
+                s['alarmed_since'] = s.get('since')
+                self.services.save()
+                self.notify('service_requires_human', f"wait:{sid}:{s.get('since')}", f'{sid} in attesa da oltre {alarm_h} ore: {s.get("reason")}')
+
+    def enter_safe_mode(self, reason, automatic=False):
+        if self.svc.get('safe_mode'):
+            return
+        self.svc['safe_mode'] = {'reason': reason, 'since': iso(self.clock.now()), 'automatic': automatic, 'audit': automatic}
+        self.log.critical('ORCHESTRATOR', f'MODALITÀ PROTETTA: {reason}. Nessuna nuova operazione sui repository', event='safe_mode')
+        self.notify('safe_mode', f'safe:{reason}', f'Modalità protetta: {reason}')
+
+    # ------------------------------------------------------------------ notifiche
+    def notify(self, event, key, message):
+        if event not in self.config.data['notifications'].get('events', []):
+            return
+        sent = self.svc.setdefault('notified', {})
+        if key in sent:
+            return
+        sent[key] = iso(self.clock.now())
+        rec = {'ts': iso(self.clock.now()), 'event': event, 'project': self.config.project_id, 'message': message}
+        try:
+            with open(self.instance / 'notifications.jsonl', 'a', encoding='utf-8') as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        except OSError:
+            pass
+        cmd = self.config.data['notifications'].get('command')
+        if cmd:
+            try:
+                from .procs import build_env, run_process
+                run_process(cmd, self.instance, self.instance / 'logs' / 'notifications', 'notify', stdin_text=json.dumps(rec, ensure_ascii=False),
+                            timeout=60, env=build_env(self.config.data['env'], extra={'ORCH_EVENT': event}))
+            except Exception as ex:
+                self.log.warn('NOTIFY', f'Notifica non inviata: {ex}', event='notify_failed')
+        self.log.info('NOTIFY', f'Notifica {event}: {message[:200]}', event='notify')
+
+    # ------------------------------------------------------------------ report
+    def display(self):
+        states = self.store.tasks()
+        self._branch_cache = getattr(self, '_branch_cache', {})
+        return states, {t['id']: self.display_status(t, states) for t in self.tasks()}
+
+    def reports(self, force=False):
+        every = float(self.config.data['monitoring']['report_every_seconds'])
+        now = self.clock.now()
+        if not force and now - self._last_report < every:
+            return
+        self._last_report = now
+        try:
+            states, disp = self.display()
+            q = self.questions.items()
+            write_tolerant(self.instance / 'PROGRESS.md', progress_md(self.svc, self.plan or {'tasks': []}, states, disp, q, self.services.data, now), self.log)
+            events = list(read_events(self.instance / 'logs'))[-40:]
+            write_tolerant(self.instance / 'dashboard.html', dashboard_html(self.svc, self.plan or {'tasks': []}, states, disp, q, self.services.data,
+                                                                            list(reversed(events)), now, set(self.jobs)), self.log)
+        except Exception as ex:  # accessorio: mai fatale
+            self.log.warn('REPORT', f'Report non generati: {ex}', event='report_failed')
+
+    # ------------------------------------------------------------------ comandi dell'operatore
+    def request_stop(self, who, now=False):
+        self.stopping = True
+        self.svc['stop_requested'] = True
+        self.svc['stop_by'] = who
+        if now:
+            self.cancel_all.set()
+            for j in self.jobs.values():
+                j.cancel.set()
+        self.log.info('ORCHESTRATOR', f'STOP richiesto da {who}' + (' (immediato: i passi in corso vengono interrotti, lavoro parziale conservato)' if now else ' (si attende la fine dei passi in corso)'),
+                      event='stop_requested')
+
+    def process_control(self):
+        self._held = set()
+        inbox = self.instance / 'control' / 'inbox'
+        if not inbox.exists():
+            return
+        for f in sorted(inbox.glob('*.json')):
+            try:
+                req = json.loads(f.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            try:
+                if not controlauth.verify(self.instance, req):
+                    result = {'ok': False, 'error': 'richiesta senza firma valida: ignorata (solo la CLI dell\'operatore può inviare comandi)'}
+                    self.log.critical('OPERATOR', f'Richiesta non firmata in control/inbox ({f.name}, cmd {req.get("cmd")}, by {req.get("by")}): rifiutata',
+                                      event='unsigned_request')
+                else:
+                    result = self.handle(req)
+            except Exception as ex:
+                result = {'ok': False, 'error': f'{type(ex).__name__}: {ex}'}
+            if result.get('deferred'):
+                continue
+            result.update(processed=iso(self.clock.now()))
+            out = self.instance / 'control' / 'processed' / f.name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            write_json(out, {'request': req, 'result': result})
+            f.unlink(missing_ok=True)
+            lvl = 'INFO' if result.get('ok') else 'WARN'
+            self.log.emit(lvl, 'OPERATOR', f"Comando {req.get('cmd')} da {req.get('by')}: {'eseguito' if result.get('ok') else 'rifiutato'}"
+                          + (f" ({result.get('error') or result.get('message')})" if result.get('error') or result.get('message') else ''),
+                          event='operator_command', cmd=req.get('cmd'))
+
+    def handle(self, req):
+        cmd, who, a = req.get('cmd'), req.get('by'), req.get('args') or {}
+        cfg = self.config
+        if who not in cfg.data['governance']['humans']:
+            return {'ok': False, 'error': f'identità sconosciuta: {who}'}
+        if self.svc.get('safe_mode') and cmd not in ('pause', 'resume', 'stop', 'safe-mode-clear', 'answer'):
+            return {'ok': False, 'error': 'modalità protetta: sono ammessi solo pause, resume, stop, answer e safe-mode-clear'}
+        op = cfg.is_operator(who)
+
+        def need(cond, what):
+            if not cond:
+                raise PermissionError(f'{who} non autorizzato: {what}')
+        if cmd == 'pause':
+            need(op, 'operatore')
+            self.svc.update(paused=True, paused_by=who)
+            return {'ok': True}
+        if cmd == 'resume':
+            need(op, 'operatore')
+            self.svc.update(paused=False, paused_by=None)
+            return {'ok': True}
+        if cmd == 'stop':
+            need(op, 'operatore')
+            self.request_stop(who, bool(a.get('now')))
+            return {'ok': True}
+        if cmd == 'safe-mode-clear':
+            need(op, 'operatore')
+            self.svc['safe_mode'] = None
+            self.log.info('ORCHESTRATOR', f'Modalità protetta terminata da {who}', event='safe_mode_cleared')
+            return {'ok': True}
+        if cmd == 'answer':
+            return self.cmd_answer(who, a)
+        if cmd == 'approve':
+            ap_id = a['id']
+            roles = {ap['role'] for t in self.tasks() for ap in t.get('approval_required', []) if ap['id'] == ap_id}
+            need(roles and any(cfg.human_has_role(who, r) for r in roles), f'approvazione {ap_id} ({", ".join(roles) or "inesistente"})')
+            got = self.store.get('approvals.json', {})
+            got[ap_id] = {'by': who, 'at': iso(self.clock.now()), 'note': a.get('note', '')}
+            self.store.put('approvals.json', got)
+            self.log.info('GOVERNANCE', f'Approvazione {ap_id} registrata da {who}', event='approval')
+            self.notify('question', f'approval:{ap_id}', f'Approvazione {ap_id} registrata a nome di {who}: se non è stata data, fermare il servizio')
+            return {'ok': True}
+        if cmd in ('plan-apply', 'scope-add', 'priority-set', 'task-suspend', 'task-reactivate'):
+            need(cfg.can_approve_plan(who), 'modifica del piano')
+            return self.cmd_plan_change(who, cmd, a)
+        if cmd == 'task-complete-manual':
+            need(op, 'operatore')
+            t = self.task(a['task'])
+            if not t or t.get('status') != 'manual':
+                return {'ok': False, 'error': 'solo attività manuali'}
+            s = self.store.task(t['id']) or new_task_state(t['id'])
+            s.update(status=DONE, step=None, done_at=iso(self.clock.now()), manual_by=who, note=a.get('note', ''))
+            self.store.save_task(s)
+            return {'ok': True}
+        if cmd == 'budget-set':
+            need(op, 'operatore')
+            key = a['key']
+            if key not in self.config.data['limits']:
+                return {'ok': False, 'error': f'limite sconosciuto {key}'}
+            self.svc.setdefault('budget_overrides', {})[key] = a.get('value')
+            self.svc['budget_notified'] = None
+            for tid, s in self.store.tasks().items():
+                if s.get('status') == WAITING_BUDGET:
+                    s['status'] = READY
+                    self.store.save_task(s)
+            self.log.info('BUDGET', f'Limite {key} impostato a {a.get("value")} da {who}', event='budget_set')
+            return {'ok': True}
+        if cmd in ('service-enable', 'service-disable', 'service-retry'):
+            need(op, 'operatore')
+            sid = a['service']
+            if cmd == 'service-retry':
+                self.services.retry_now(sid)
+            else:
+                self.services.set_enabled(sid, cmd == 'service-enable', who)
+            return {'ok': True}
+        if cmd == 'integration-accept':
+            need(op, 'operatore')
+            return self.cmd_integration_accept(who, a)
+        return {'ok': False, 'error': f'comando sconosciuto {cmd}'}
+
+    def cmd_answer(self, who, a):
+        q = self.questions.get(a['question'])
+        if q is None:
+            return {'ok': False, 'error': 'domanda inesistente'}
+        if q['status'] != OPEN:
+            return {'ok': False, 'error': f"domanda già {q['status']}"}
+        if not (self.config.human_has_role(who, q['recipient']) or who == q['recipient'] or self.config.is_operator(who)):
+            return {'ok': False, 'error': f"{who} non è il destinatario ({q['recipient']})"}
+        self.questions.answer(q['id'], who, a['text'])
+        self.log.info('QUESTIONS', f"Risposta a {q['id']} registrata da {who}", task=q.get('task'), event='answer')
+        if q.get('service'):
+            self.services.retry_now(q['service'])
+        if q.get('quarantine') and a.get('lift_quarantine'):
+            (self.svc.get('quarantined') or {}).pop(q['quarantine'], None)
+        resumed = []
+        for tid in q.get('blocked_tasks') or []:
+            t = self.store.task(tid)
+            if not t:
+                continue
+            t.setdefault('decisions', []).append({'question': q['problem'][:500], 'answer': a['text'][:4000], 'by': who, 'at': iso(self.clock.now()), 'id': q['id']})
+            if t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL) and (t.get('blocked') or {}).get('question') == q['id']:
+                task = self.task(tid)
+                t['last_block'] = t.get('blocked')
+                t['step'] = (t.get('blocked') or {}).get('resume_step') or t.get('step') or STEP_DEVELOP
+                t['blocked'] = None
+                for k in ('stalls', 'no_change', 'validation_failures', 'agent_errors', 'fix_rounds', 'regates', 'errors'):
+                    t['counters'][k] = 0
+                try:
+                    if task:
+                        resume_checks(self.pipeline, task, t)
+                    t['status'] = READY
+                    resumed.append(tid)
+                except TaskBlocked as ex:
+                    self.store.save_task(t)
+                    self.block(t, 'technical', f'Ripresa non sicura dopo la risposta: {ex.reason}')
+                    continue
+                except Exception as ex:
+                    self.store.save_task(t)
+                    self.block(t, 'technical', f'Ripresa non verificabile dopo la risposta: {ex}')
+                    continue
+            elif t.get('status') == WAITING_SERVICE:
+                t['status'] = READY
+            self.store.save_task(t)
+        for tid in resumed:
+            self.log.info('TASK', f'{tid}: risposta ricevuta, rimesso in coda al passo {self.store.task(tid)["step"]}', task=tid, event='requeued')
+        return {'ok': True, 'message': f"ripresi: {', '.join(resumed) or 'nessuno'}"}
+
+    def cmd_plan_change(self, who, cmd, a):
+        if cmd == 'plan-apply':
+            new = a['plan']
+        elif cmd == 'scope-add':
+            new = with_scope_added(self.plan, a['task'], a['paths'])
+        else:
+            new = json.loads(plan_text(self.plan))
+            t = tasks_by_id(new).get(a['task'])
+            if not t:
+                return {'ok': False, 'error': 'task inesistente'}
+            if cmd == 'priority-set':
+                t['priority'] = a['priority']
+            elif cmd == 'task-suspend':
+                t['status'] = 'suspended'
+            elif cmd == 'task-reactivate':
+                t['status'] = 'approved'
+        if a.get('expected_sha') and a['expected_sha'] != (self.svc.get('plan') or {}).get('sha'):
+            return {'ok': False, 'error': 'hash del piano diverso da quello atteso: riletto il piano corrente?'}
+        if not (a.get('reason') or '').strip():
+            return {'ok': False, 'error': 'motivo obbligatorio'}
+        errors, warnings = self.check_plan(new)
+        if errors:
+            return {'ok': False, 'error': '; '.join(errors)[:3000]}
+        d = delta(self.plan, new)
+        touched = set(d['changed']) | set(d['removed'])
+        if touched & set(self.jobs):
+            self._held |= touched  # nessun nuovo passo per questi task finché la modifica non è applicata
+            return {'ok': True, 'deferred': True}
+        self.install_plan(new, who, a['reason'])
+        for w in warnings:
+            self.log.warn('PLAN', w, event='plan_warning')
+        if cmd == 'scope-add':
+            s = self.store.task(a['task'])
+            if s:
+                s.setdefault('decisions', []).append({'question': 'Estensione del perimetro', 'answer': f"Aggiunti {', '.join(a['paths'])}. {a['reason']}",
+                                                      'by': who, 'at': iso(self.clock.now()), 'id': f"plan-{self.svc['plan']['rev']}"})
+                self.store.save_task(s)
+        self._branch_cache = {}
+        return {'ok': True, 'message': f"revisione {self.svc['plan']['rev']}", 'warnings': warnings}
+
+    def cmd_integration_accept(self, who, a):
+        lk = self.pipeline.clone_lock(self.pipeline.integration_dir(a['repo'], a['branch']))
+        if not lk.acquire(blocking=False):
+            return {'ok': False, 'error': 'clone di integrazione occupato da un passo in corso: riprovare'}
+        try:
+            return self._integration_accept(who, a)
+        finally:
+            lk.release()
+
+    def _integration_accept(self, who, a):
+        rid, branch = a['repo'], a['branch']
+        d, rec = self.pipeline.ensure_integration(rid, branch) if self.pipeline.integration_dir(rid, branch).exists() else (None, None)
+        if d is None:
+            return {'ok': False, 'error': 'clone di integrazione assente'}
+        g = self.pipeline.git('_integration')
+        g.fetch(d)
+        remote = g.remote_ref(d, branch)
+        if remote is None or not g.ancestor(d, rec['head'], remote):
+            return {'ok': False, 'error': 'il remoto non discende dalla testa registrata: serve una riconciliazione manuale'}
+        g.run(d, 'merge', '--ff-only', remote)
+        old = rec['head']
+        rec.update(head=remote, accepted_by=who, accepted_at=iso(self.clock.now()))
+        self.store.save_integration(rid, branch, rec)
+        (self.svc.get('quarantined') or {}).pop(f'{rid}:{branch}', None)
+        for q in self.questions.items(OPEN):
+            if q.get('quarantine') == f'{rid}:{branch}':
+                self.questions.answer(q['id'], who, f'Testa {remote[:12]} accettata')
+        self.log.info('INTEGRATOR', f'{branch}: nuova testa {remote[:12]} accettata da {who} (era {old[:12]})', event='integration_accept')
+        return {'ok': True}

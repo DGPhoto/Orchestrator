@@ -1,0 +1,232 @@
+"""Operazioni Git e perimetri. Porting diretto di engine_v1 (git, changed, discard, inside_root,
+sync_guard, push) e di orchestrator.py v2 (ancestor, diff_paths, remote_ref, operazioni incomplete),
+senza variabili globali: tutto passa da un oggetto Git legato a un repository configurato.
+"""
+import fnmatch
+import hashlib
+import re
+import shutil
+from pathlib import Path, PurePosixPath
+
+from .procs import run_process
+from .util import OrchestratorError
+
+
+class GitError(OrchestratorError):
+    pass
+
+
+class NetworkUnavailable(GitError):
+    """Rete non disponibile oltre i retry: servizio in attesa, non errore del task."""
+
+
+class StopRequested(OrchestratorError):
+    """STOP o PAUSE durante un'attesa di rete: pausa normale (v2: RequestedStop)."""
+
+
+class IntegrityError(OrchestratorError):
+    """Stato Git incoerente con lo stato registrato: niente riprese alla cieca."""
+
+
+NET = re.compile(r'(?i)(could not resolve host|failed to connect|couldn.t connect|connection (?:timed out|reset|refused|was reset)|operation timed out|timed out after|unable to access|early eof|rpc failed|the remote end hung up|ssl_|ssl connect|tls|schannel|gnutls|http/2 stream|returned error: 5\d\d|error: 5\d\d|temporary failure in name resolution|network is unreachable|unexpected disconnect)')
+NET_COMMANDS = ('fetch', 'push', 'clone', 'ls-remote', 'pull')
+INCOMPLETE_MARKERS = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer')
+
+
+class Perimeter:
+    """Regole di scrittura: divieti del repository più pattern del task (come engine_v1.allowed)."""
+
+    def __init__(self, repo_cfg, task_patterns=None):
+        f = repo_cfg.get('forbidden', {})
+        self.parts = {x.lower() for x in f.get('parts', ['.git'])} | {'.git'}
+        self.part_prefixes = tuple(x.lower() for x in f.get('part_prefixes', []))
+        self.suffixes = tuple(x.lower() for x in f.get('suffixes', []))
+        self.prefixes = tuple(x.lower() for x in f.get('prefixes', []))
+        self.root_files = repo_cfg.get('root_files_allowed')
+        self.patterns = task_patterns
+
+    def allowed(self, name):
+        if not name:
+            return False
+        parts = PurePosixPath(name.lower()).parts
+        if any(x in self.parts or (self.part_prefixes and x.startswith(self.part_prefixes))
+               or (self.suffixes and x.endswith(self.suffixes)) for x in parts):
+            return False
+        if self.prefixes and name.lower().startswith(self.prefixes):
+            return False
+        if self.patterns is not None and not any(fnmatch.fnmatchcase(name, p) for p in self.patterns):
+            return False
+        if self.root_files is not None and len(parts) == 1:
+            return name in self.root_files
+        return True
+
+
+def inside_root(cwd, name):
+    rel = Path(name)
+    if not name or rel.is_absolute() or rel.drive or '..' in rel.parts:
+        return False
+    root = Path(cwd).resolve()
+    parent = (Path(cwd) / rel).parent.resolve()
+    return parent == root or root in parent.parents
+
+
+def git_config_fingerprint(repo):
+    """Impronta della configurazione locale del clone: deve restare quella creata dall'orchestratore."""
+    h = hashlib.sha256()
+    for rel in ('config', 'info/attributes'):
+        p = Path(repo) / '.git' / rel
+        h.update(rel.encode())
+        h.update(p.read_bytes() if p.is_file() else b'-')
+    return h.hexdigest()
+
+
+def fingerprint(cwd, paths):
+    cwd = Path(cwd)
+    return {n: hashlib.sha256((cwd / n).read_bytes()).hexdigest() if (cwd / n).is_file() else None for n in paths}
+
+
+class Git:
+    def __init__(self, log_dir, env, network_delays=(), timeout=120, stop_check=None, sleeper=None, hooks_dir=None,
+                 discard_dir=None):
+        self.log_dir = Path(log_dir)
+        # Nessun hook del repository viene mai eseguito dall'orchestratore: un agente che scrive in
+        # .git/hooks non deve poter eseguire codice con i privilegi del motore (review rc1, C1).
+        self.safe = ['-c', 'core.fsmonitor=false']
+        if hooks_dir is not None:
+            Path(hooks_dir).mkdir(parents=True, exist_ok=True)
+            self.safe = ['-c', f'core.hooksPath={Path(hooks_dir).resolve()}', *self.safe]
+        self.discard_dir = Path(discard_dir) if discard_dir else None
+        self.env = env
+        self.delays = tuple(network_delays)
+        self.timeout = timeout
+        self.stop_check = stop_check
+        self.sleeper = sleeper
+        self.on_retry = None
+
+    def _wait(self, seconds):
+        import time
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.stop_check and self.stop_check():
+                raise StopRequested('STOP o PAUSA durante attesa di rete')
+            (self.sleeper or time.sleep)(min(5, max(0, end - time.monotonic())))
+
+    def run(self, cwd, *args, check=True, identity=None, timeout=None):
+        pre = []
+        if identity:
+            pre = ['-c', f"user.name={identity['name']}", '-c', f"user.email={identity['email']}"]
+        network = bool(args) and args[0] in NET_COMMANDS
+        delays = self.delays if network else ()
+        for attempt in range(len(delays) + 1):
+            r = run_process(['git', *self.safe, *pre, *args], cwd, self.log_dir, 'git', timeout=timeout or self.timeout, env=self.env)
+            transient = network and r.returncode != 0 and (r.timed_out or bool(NET.search(r.stderr)))
+            if r.returncode == 0 and not r.timed_out:
+                return r.stdout.strip()
+            if transient and attempt < len(delays):
+                if self.on_retry:
+                    self.on_retry(args[0], attempt + 1, len(delays) + 1, delays[attempt])
+                self._wait(delays[attempt])
+                continue
+            if transient:
+                raise NetworkUnavailable(f'git {args[0]}: rete non disponibile dopo {attempt + 1} tentativi; log {r.stderr_path}')
+            if check:
+                raise GitError(f"git {' '.join(args[:2])}: exit {r.returncode}; log {r.stdout_path} / {r.stderr_path}\n{r.stderr[-800:]}")
+            return r.stdout.strip()
+
+    def rc(self, cwd, *args):
+        r = run_process(['git', *self.safe, *args], cwd, self.log_dir, 'git', timeout=self.timeout, env=self.env)
+        return r.returncode
+
+    # --- interrogazioni
+    def sha(self, cwd, ref='HEAD'):
+        return self.run(cwd, 'rev-parse', ref)
+
+    def clean(self, cwd):
+        return not self.run(cwd, 'status', '--porcelain', '--untracked-files=all')
+
+    def branch(self, cwd):
+        return self.run(cwd, 'branch', '--show-current')
+
+    def require_branch(self, cwd, branch):
+        if self.branch(cwd) != branch:
+            raise IntegrityError(f'Branch inatteso in {cwd}: atteso {branch}')
+
+    def remote_url(self, cwd):
+        return self.run(cwd, 'remote', 'get-url', 'origin')
+
+    def remote_ref(self, cwd, br):
+        if not self.run(cwd, 'branch', '-r', '--list', f'origin/{br}'):
+            return None
+        return self.sha(cwd, f'origin/{br}')
+
+    def ancestor(self, cwd, a, b):
+        return self.rc(cwd, 'merge-base', '--is-ancestor', a, b) == 0
+
+    def diff_paths(self, cwd, base, head):
+        return [x for x in self.run(cwd, 'diff', '--name-only', '-z', '--no-renames', base, head, '--').split('\0') if x]
+
+    def incomplete_operation(self, cwd):
+        for marker in INCOMPLETE_MARKERS:
+            p = Path(self.run(cwd, 'rev-parse', '--git-path', marker))
+            p = p if p.is_absolute() else Path(cwd) / p
+            if p.exists():
+                return marker
+        return None
+
+    def working_changes(self, cwd):
+        tracked = [x for x in self.run(cwd, 'diff', '--name-only', '-z', '--no-renames', 'HEAD', '--').split('\0') if x]
+        untracked = [x for x in self.run(cwd, 'ls-files', '-z', '--others', '--exclude-standard').split('\0') if x]
+        return tracked, untracked
+
+    def changed(self, cwd, perimeter, prune=False):
+        """File modificati. Con prune, i file fuori perimetro si annullano (v1 2026-12-08)."""
+        tracked, untracked = self.working_changes(cwd)
+        paths = sorted(set(tracked + untracked))
+        bad = [x for x in paths if not inside_root(cwd, x) or not perimeter.allowed(x) or (Path(cwd) / x).is_symlink()]
+        if bad and not prune:
+            raise IntegrityError(f'File fuori perimetro: {bad}')
+        for x in bad:
+            self.discard(cwd, x, x in tracked)
+        return [x for x in paths if x not in bad], bad
+
+    def discard(self, cwd, name, tracked):
+        if not inside_root(cwd, name):
+            raise IntegrityError(f'Percorso oltre la radice del repo, non lo tocco: {name!r}')
+        full = Path(cwd) / name
+        if self.discard_dir is not None and (full.is_file() or full.is_dir()) and not full.is_symlink():
+            # Mai cancellare lavoro: una copia di ciò che si scarta resta fuori dal clone (review rc1, H1).
+            from .util import stamp
+            dest = self.discard_dir / stamp() / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if full.is_dir():
+                shutil.copytree(full, dest, symlinks=True)
+            else:
+                shutil.copy2(full, dest)
+        if tracked:
+            self.run(cwd, 'checkout', 'HEAD', '--', name)
+        elif full.is_symlink() or full.is_file():
+            full.unlink()
+        elif full.is_dir():
+            shutil.rmtree(full)
+
+    # --- scritture
+    def clone(self, parent, url, dest):
+        Path(parent).mkdir(parents=True, exist_ok=True)
+        self.run(parent, 'clone', url, str(dest))
+
+    def fetch(self, cwd):
+        self.run(cwd, 'fetch', 'origin', '--prune')
+
+    def sync_guard(self, cwd, branch):
+        """Il remoto del branch non deve essere avanzato né divergente: niente reset o force push."""
+        self.require_branch(cwd, branch)
+        self.fetch(cwd)
+        if self.run(cwd, 'branch', '-r', '--list', f'origin/{branch}'):
+            if not self.ancestor(cwd, f'origin/{branch}', 'HEAD'):
+                raise IntegrityError(f'{branch}: remoto avanzato o divergente; nessun reset o force push')
+
+    def push(self, cwd, branch, allowed_branches, protected):
+        self.require_branch(cwd, branch)
+        if branch in protected or branch not in allowed_branches:
+            raise IntegrityError(f'Push vietato su {branch}')
+        self.run(cwd, 'push', 'origin', f'HEAD:refs/heads/{branch}')

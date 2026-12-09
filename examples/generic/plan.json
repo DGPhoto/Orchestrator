@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "priorities": [
+    "P1",
+    "P2"
+  ],
+  "tasks": [
+    {
+      "id": "A1",
+      "title": "Esempio",
+      "description": "Aggiungere la funzione X",
+      "objective": "X disponibile",
+      "stream": "core",
+      "priority": "P1",
+      "repository": "app",
+      "integration_branch": "develop",
+      "allowed_paths": [
+        "src/*",
+        "tests/*"
+      ],
+      "acceptance_criteria": [
+        "test verdi"
+      ]
+    }
+  ]
+}
