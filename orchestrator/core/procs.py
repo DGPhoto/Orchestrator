@@ -379,15 +379,18 @@ def run_process(args, cwd, log_dir, label, *, stdin_text=None, timeout=900, env=
     log_dir.mkdir(parents=True, exist_ok=True)
     command = resolve_command(args)
     flags = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
-    out_path = log_dir / f'{stamp()}-{label}.log'
+    # Several Git calls share _integration/_reports log directories. A
+    # timestamp is not an identifier (especially on Windows). Never reuse
+    # another command's output, even when both clocks return the same tick.
+    out_path = log_dir / f'{stamp()}-{uuid.uuid4().hex}-{label}.log'
     err_path = out_path.with_name(out_path.stem + '.stderr.log')
     start = time.monotonic()
     timed_out = cancelled = False
     if cancel is not None and cancel.is_set():
-        out_path.touch()
-        err_path.touch()
+        out_path.touch(exist_ok=False)
+        err_path.touch(exist_ok=False)
         return ProcResult(-1, out_path, err_path, 0, cancelled=True)
-    with open(out_path, 'wb') as out, open(err_path, 'wb') as err, tracked_popen(
+    with open(out_path, 'xb') as out, open(err_path, 'xb') as err, tracked_popen(
             command, cwd=str(cwd), stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
             stdout=out, stderr=err, env=env, **flags) as proc:
         if on_start:

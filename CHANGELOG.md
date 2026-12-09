@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.0-rc5
+
+- R1: unique, exclusively created per-invocation process logs, including Git calls sharing a directory. On rc4 two overlapping calls at the same timestamp could return each other's output. Reproduced deterministically; the connection to the native Windows incident awaits independent confirmation.
+- R1: verify branch and exact HEAD after bootstrap switch; report the actual switch and failing query output, exit status and log paths. No retry that ignores integrity errors; different branches remain eligible for parallel bootstrap.
+- R2: write both adapter test scripts explicitly as UTF-8.
+- N1: preserve strict plan-revision/task/stage approval binding pending an explicit governance decision.
+- Independent native Windows full suite, actual agent CLIs and Task Scheduler nested Job checks remain release gates.
+
 ## 3.0.0-rc4
 
 - F1/F3: gate payload launch on durable registration; Windows named Job Objects track and terminate the complete process tree. Recover previous verified groups/Jobs automatically, hold ambiguous task-local records and add authenticated reconciliation.

@@ -172,7 +172,7 @@ class Adapters(unittest.TestCase):
                             'if mode=="ok": print(json.dumps({"type":"result","result":"fatto\\nSTATUS: DONE","is_error":False,"total_cost_usd":0.12,"session_id":"s1"}))\n'
                             'elif mode=="limit": print(json.dumps({"type":"result","result":"You\'ve hit your session limit · resets 5:20am","is_error":True})); sys.exit(1)\n'
                             'elif mode=="credit": sys.stderr.write("Credit balance is too low"); sys.exit(1)\n'
-                            'elif mode=="review": print(json.dumps({"type":"result","result":"Ecco ```json\\n{\\"sha\\":\\"abc\\",\\"verdict\\":\\"APPROVED\\",\\"report\\":\\"ok\\"}\\n```","is_error":False}))\n')
+                            'elif mode=="review": print(json.dumps({"type":"result","result":"Ecco ```json\\n{\\"sha\\":\\"abc\\",\\"verdict\\":\\"APPROVED\\",\\"report\\":\\"ok\\"}\\n```","is_error":False}))\n', encoding='utf-8')
             env = {'remove_prefixes': []}
             for mode, kind in (('ok', 'ok'), ('limit', 'quota'), ('credit', 'credit')):
                 a = make_adapter('c', {'adapter': 'claude-code', 'command': [sys.executable, str(stub), mode], 'input': 'stdin'}, env)
@@ -189,7 +189,7 @@ class Adapters(unittest.TestCase):
             # Codex: output nel file {output_file}, nessun costo dichiarato
             cx = d / 'cx.py'
             cx.write_text('import sys,json\nsys.stdin.read()\nout=sys.argv[sys.argv.index("--output-last-message")+1]\n'
-                          'open(out,"w").write(json.dumps({"sha":"abc","verdict":"CHANGES REQUIRED","report":"r"}))\n')
+                          'open(out,"w").write(json.dumps({"sha":"abc","verdict":"CHANGES REQUIRED","report":"r"}))\n', encoding='utf-8')
             a = make_adapter('x', {'adapter': 'codex', 'command': [sys.executable, str(cx), '--output-schema', '{schema_file}', '--output-last-message', '{output_file}', '-']}, env)
             r = a.run('review', 'p', d, d / 'job-cx')
             self.assertEqual(r.kind, 'ok')
