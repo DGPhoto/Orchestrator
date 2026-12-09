@@ -10,10 +10,104 @@ import shutil
 import signal
 import subprocess
 import time
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .util import OrchestratorError, stamp
+from .util import OrchestratorError, stamp, write_json, read_json
+
+
+# Every subprocess in a pipeline step (including Git and HTTP smoke) inherits
+# this registry. A write-ahead marker covers even a crash between spawn and PID
+# registration. Residual markers are deliberately fail-closed, not a PID lease.
+_process_scope = ContextVar('process_scope', default=None)
+
+
+@contextmanager
+def process_scope(registry, owner, cancel=None):
+    token = _process_scope.set((Path(registry), owner, cancel))
+    try:
+        yield
+    finally:
+        _process_scope.reset(token)
+
+
+def linux_identity(pid):
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return {'start_ticks': stat[19], 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
+    except (OSError, IndexError):
+        return None
+
+
+def linux_group_live(pid):
+    # Detect descendants even if the group leader has exited; zombies own no files.
+    if not Path('/proc/self/stat').exists():
+        return None
+    for p in Path('/proc').iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            stat = (p / 'stat').read_text().rsplit(')', 1)[1].split()
+            if int(stat[2]) == pid and stat[0] != 'Z':
+                return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
+
+
+def residual_processes(registry, active_owners=()):
+    """Clear only provably ended Linux groups. Unknown/pending/Windows markers
+    require operator reconciliation; never kill a PID from an old journal."""
+    unresolved = []
+    for path in sorted(Path(registry).glob('*.json')):
+        try:
+            rec = read_json(path)
+            if rec.get('owner') in active_owners:
+                continue
+            pid = rec.get('pid')
+            identity = rec.get('identity')
+            if pid and identity and os.name != 'nt':
+                boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                if boot != identity['boot_id'] or linux_group_live(pid) is False:
+                    path.unlink()
+                    continue
+            unresolved.append(f"{path.name}: {rec.get('owner')} pid={pid or 'non registrato'}")
+        except (OSError, ValueError, KeyError, TypeError):
+            unresolved.append(f'{path.name}: registro illeggibile')
+    return unresolved
+
+
+@contextmanager
+def tracked_popen(command, **kwargs):
+    scope = _process_scope.get()
+    marker = None
+    if scope:
+        registry, owner, _ = scope
+        marker = registry / f'{uuid.uuid4().hex}.json'
+        write_json(marker, {'owner': owner, 'command': str(command[0]), 'pid': None})
+    try:
+        proc = subprocess.Popen(command, **kwargs)
+    except Exception:
+        if marker:
+            marker.unlink(missing_ok=True)
+        raise
+    try:
+        if marker:
+            write_json(marker, {'owner': owner, 'command': str(command[0]), 'pid': proc.pid,
+                                'identity': linux_identity(proc.pid)})
+        yield proc
+    finally:
+        if proc.poll() is None:
+            kill_tree(proc)
+            proc.wait()
+        if marker:
+            if os.name != 'nt' and linux_group_live(proc.pid):
+                # A normal command may not leave background workers on a clone.
+                raise OrchestratorError(f'Processi residui nel gruppo {proc.pid}: registro conservato')
+            marker.unlink(missing_ok=True)
 
 
 class CommandNotFound(OrchestratorError):
@@ -88,6 +182,9 @@ def kill_tree(proc):
 def run_process(args, cwd, log_dir, label, *, stdin_text=None, timeout=900, env=None,
                 cancel=None, on_start=None, keep_output=True):
     """Esegue un comando. Non solleva per exit code: il chiamante classifica il risultato."""
+    scope = _process_scope.get()
+    if cancel is None and scope:
+        cancel = scope[2]
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     command = resolve_command(args)
@@ -96,9 +193,13 @@ def run_process(args, cwd, log_dir, label, *, stdin_text=None, timeout=900, env=
     err_path = out_path.with_name(out_path.stem + '.stderr.log')
     start = time.monotonic()
     timed_out = cancelled = False
-    with open(out_path, 'wb') as out, open(err_path, 'wb') as err:
-        proc = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                                stdout=out, stderr=err, env=env, **flags)
+    if cancel is not None and cancel.is_set():
+        out_path.touch()
+        err_path.touch()
+        return ProcResult(-1, out_path, err_path, 0, cancelled=True)
+    with open(out_path, 'wb') as out, open(err_path, 'wb') as err, tracked_popen(
+            command, cwd=str(cwd), stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=out, stderr=err, env=env, **flags) as proc:
         if on_start:
             try:
                 on_start(proc.pid)
@@ -109,7 +210,8 @@ def run_process(args, cwd, log_dir, label, *, stdin_text=None, timeout=900, env=
         first = True
         while True:
             try:
-                proc.communicate(data if first else None, timeout=1.0)
+                remaining = deadline - time.monotonic() if deadline is not None else 1.0
+                proc.communicate(data if first else None, timeout=max(0.001, min(1.0, remaining)))
                 break
             except subprocess.TimeoutExpired:
                 first = False
@@ -129,6 +231,8 @@ def run_process(args, cwd, log_dir, label, *, stdin_text=None, timeout=900, env=
                 # stdin chiuso dal figlio: si continua ad attendere senza reinviare dati
                 first = False
                 data = None
+    if cancel is not None and cancel.is_set():
+        cancelled = True
     result = ProcResult(proc.returncode if proc.returncode is not None else -1, out_path, err_path,
                         time.monotonic() - start, timed_out, cancelled, proc.pid)
     if keep_output:

@@ -14,3 +14,9 @@ Replace `ops` with an operator authorized by the configuration. Use `supervise` 
 The service stores its plan revision, task state, logs and questions inside the instance. Never edit persistent state while the service is running.
 
 The migration command is specifically a compatibility path for a legacy v2 instance, not a generic importer for arbitrary schedulers. Always run its preview first, and stop all legacy workers before applying migration.
+
+## rc3 recovery
+
+Subprocesses are registered before spawning. Startup refuses to proceed if a residual process cannot be reconciled. On Linux an ended process group can be cleared automatically; Windows and unknown/pending process records require manual reconciliation. Never remove a process record until all associated processes have ended, and retain a backup. This is a functional recovery mechanism, not a security sandbox.
+
+A material change to the task mandate invalidates prior validation and approval evidence. A priority-only change does not. Migration scope differences require explicit confirmation via `--confirm-scope-change`, and imported work must still be compatible with the new perimeter. Unintegrated candidates are revalidated and reviewed.

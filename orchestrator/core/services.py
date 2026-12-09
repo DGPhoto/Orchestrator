@@ -24,7 +24,7 @@ class Services:
     def get(self, sid):
         return self.data.setdefault(sid, {'status': AVAILABLE, 'reason': None, 'since': None, 'until': None,
                                           'next_attempt': None, 'last_attempt': None, 'attempts': 0,
-                                          'tasks': [], 'waited_seconds': 0.0})
+                                          'tasks': [], 'waited_seconds': 0.0, 'generation': 0})
 
     def status(self, sid):
         return self.get(sid)['status']
@@ -42,8 +42,12 @@ class Services:
         s['last_attempt'] = self.clock.now()
         self.save()
 
-    def success(self, sid):
+    def success(self, sid, expected_generation=None):
         s = self.get(sid)
+        if expected_generation is not None and s.get('generation', 0) != expected_generation:
+            return
+        if s['status'] in (DISABLED, REQUIRES_HUMAN) or (s['status'] in WAITING and not self.usable(sid)):
+            return
         if s['status'] != AVAILABLE:
             waited = self.clock.now() - (s.get('since') or self.clock.now())
             s['waited_seconds'] = s.get('waited_seconds', 0.0) + max(0.0, waited)
@@ -55,6 +59,8 @@ class Services:
     def temporary(self, sid, status, reason, reset_at, backoff, task=None):
         """Pausa automatica. reset_at dal provider se noto, altrimenti backoff crescente."""
         s = self.get(sid)
+        if s['status'] in (DISABLED, REQUIRES_HUMAN):
+            return False
         now = self.clock.now()
         first = s['status'] not in WAITING
         if first:
@@ -69,7 +75,9 @@ class Services:
             delays = backoff or [900]
             nxt = now + delays[min(s['attempts'] - 1, len(delays) - 1)]
             source = 'backoff'
-        s.update(status=status, reason=reason[:500], until=reset_at, next_attempt=nxt)
+        if s['status'] in WAITING:
+            nxt = max(nxt, s.get('next_attempt') or 0)
+        s.update(status=status, reason=reason[:500], until=reset_at, next_attempt=nxt, generation=s.get('generation', 0) + 1)
         if task and task not in s['tasks']:
             s['tasks'].append(task)
         self.save()
@@ -82,9 +90,11 @@ class Services:
 
     def requires_human(self, sid, reason, task=None):
         s = self.get(sid)
+        if s['status'] == DISABLED:
+            return False
         changed = s['status'] != REQUIRES_HUMAN
         s.update(status=REQUIRES_HUMAN, reason=reason[:500], since=s.get('since') or self.clock.now(),
-                 next_attempt=None, until=None)
+                 next_attempt=None, until=None, generation=s.get('generation', 0) + 1)
         if task and task not in s['tasks']:
             s['tasks'].append(task)
         self.save()
@@ -95,6 +105,7 @@ class Services:
 
     def set_enabled(self, sid, enabled, who):
         s = self.get(sid)
+        s['generation'] = s.get('generation', 0) + 1
         if enabled:
             s.update(status=AVAILABLE, reason=None, since=None, until=None, next_attempt=None, attempts=0)
         else:
@@ -106,6 +117,7 @@ class Services:
         if s['status'] in WAITING or s['status'] == REQUIRES_HUMAN:
             s['status'] = WAITING_QUOTA if s['status'] == REQUIRES_HUMAN else s['status']
             s['next_attempt'] = self.clock.now()
+            s['generation'] = s.get('generation', 0) + 1
             self.save()
 
     def waiting_alarm(self, sid, hours):

@@ -22,6 +22,7 @@ from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, Se
 from .plan import (ancestors, compare_revisions, delta, plan_hash, plan_text, priority_rank, task_conflicts,
                    tasks_by_id, validate_plan, with_scope_added)
 from .questions import OPEN, Questions
+from .procs import process_scope, residual_processes
 from .reports import dashboard_html, progress_md, write_tolerant
 from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
                        TEMPORARILY_UNAVAILABLE, Services)
@@ -90,6 +91,7 @@ class Service:
         self._held = set()  # task con una modifica del piano in attesa del punto sicuro
         self._acct = queue.SimpleQueue()  # contatori dai thread dei passi: li applica solo il thread principale
         self._plock = ProcessLock(self.instance / 'instance.lock')
+        self.process_registry = self.store.state_dir / 'processes'
 
     def save_svc(self):
         # Solo il thread principale modifica self.svc; i thread dei passi accodano i contatori (review rc2).
@@ -198,6 +200,21 @@ class Service:
 
     def _complete_plan_journal(self, j):
         new_plan = json.loads(j['text'])
+        meta = self.svc.get('plan') or {'rev': 0, 'sha': None}
+        if j['new_rev'] != j['old_rev'] + 1 or (meta.get('rev'), meta.get('sha')) not in ((j['old_rev'], j['old_sha']), (j['new_rev'], j['new_sha'])):
+            raise OrchestratorError('Revisione del journal del piano incoerente')
+        errors, _ = validate_plan(new_plan, self.config)
+        if errors:
+            raise OrchestratorError('Piano nel journal non valido: ' + '; '.join(errors))
+        if j['old_rev']:
+            old = self.store.get(f"plan/revisions/{j['old_rev']:04d}.json", None)
+            if not old or old.get('new_sha') != j['old_sha'] or plan_hash(old.get('plan')) != j['old_sha']:
+                raise OrchestratorError('Revisione precedente del journal incoerente')
+            previous = old['plan']
+        else:
+            previous = None
+        if delta(previous, new_plan) != j['delta']:
+            raise OrchestratorError('Delta del journal incoerente')
         if plan_hash(new_plan) != j['new_sha']:
             raise OrchestratorError('Journal del piano incoerente: hash diverso')
         cur = self.store.get('plan/current.json', None)
@@ -208,6 +225,20 @@ class Service:
                    {k: v for k, v in j.items() if k != 'text'} | {'plan': new_plan})
         if cur_sha != j['new_sha']:
             self.store.put('plan/current.json', new_plan)
+        # Replay is idempotent: invalidate evidence before committing the new revision.
+        for tid, fields in j['delta']['changed'].items():
+            if set(fields) <= {'priority', 'status', 'stream'}:
+                continue
+            t = self.store.task(tid)
+            if t and t.get('started') and t.get('status') != DONE:
+                if t.get('integration_journal'):
+                    raise OrchestratorError(f'{tid}: journal di integrazione da riconciliare prima di modificare il mandato')
+                t.update(verdict=None, last_review=None, validation=[], validation_ok=False,
+                         gate_mandate=None, validation_mandate=None, agent_status=None,
+                         step=STEP_DEVELOP, mandate_changed=True, feedback='Mandato modificato: rivalutare il lavoro esistente secondo i nuovi requisiti.')
+                if t.get('blocked'):
+                    t['blocked']['resume_step'] = STEP_DEVELOP
+                self.store.save_task(t)
         self.plan = new_plan
         self.svc['plan'] = {'rev': j['new_rev'], 'sha': j['new_sha'], 'installed': j['utc'], 'by': j['by']}
         self.save_svc()
@@ -234,7 +265,24 @@ class Service:
                     removed = set(old[tid].get('allowed_paths', [])) - set(n.get('allowed_paths', []))
                     if removed and s.get('status') != DONE:
                         errors.append(f"{tid} è avviato: il perimetro può solo estendersi (rimossi {sorted(removed)}): il lavoro parziale verrebbe scartato")
+            for tid, fields in delta(self.plan, new_plan)['changed'].items():
+                if set(fields) - {'priority', 'status', 'stream'} and (self.store.task(tid) or {}).get('integration_journal'):
+                    errors.append(f'{tid}: journal di integrazione da riconciliare prima di modificare il mandato')
         return errors, warnings
+
+    def verify_installed_plan(self):
+        meta = self.svc.get('plan')
+        disk = self.store.get('plan/current.json', None)
+        if not meta or not isinstance(meta.get('rev'), int) or meta['rev'] < 1 or disk is None:
+            raise StartupRefused('Metadati del piano installato mancanti o invalidi')
+        rev = self.store.get(f"plan/revisions/{meta['rev']:04d}.json", None)
+        if (self.store.service().get('plan') != meta or plan_hash(disk) != meta.get('sha') or plan_hash(self.plan) != meta.get('sha')
+                or not rev or rev.get('new_rev') != meta['rev'] or rev.get('new_sha') != meta['sha']
+                or plan_hash(rev.get('plan')) != meta['sha']):
+            raise StartupRefused('Hash o revisione del piano installato incoerente')
+        errors, _ = validate_plan(disk, self.config)
+        if errors:
+            raise StartupRefused('Piano installato non valido: ' + '; '.join(errors))
 
     # ------------------------------------------------------------------ avvio e recupero
     def acquire(self):
@@ -268,7 +316,7 @@ class Service:
             pidf = self.store.state_dir / 'pids' / f'{tid}.json'
             if t.get('job'):
                 pid = read_json(pidf, {}).get('pid') if pidf.exists() else t['job'].get('pid')
-                if pid and pid_alive(pid):
+                if not t['job'].get('process_registry') and pid and pid_alive(pid):
                     self.block(t, 'technical', f"Processo dell'agente ancora attivo (pid {pid}) da una sessione interrotta: verificarlo", {})
                     continue
                 step = t['job'].get('step')
@@ -291,7 +339,19 @@ class Service:
             self.log.info('ORCHESTRATOR', f'Avvio servizio, progetto {self.config.project_id}, pid {os.getpid()}', event='start',
                           config=self.config.redacted())
             controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
-            self.recover()
+            unresolved = residual_processes(self.process_registry)
+            if unresolved:
+                raise StartupRefused('Processi precedenti non riconciliati: ' + '; '.join(unresolved))
+            with process_scope(self.process_registry, '_recovery'):
+                self.recover()
+            if self.plan is not None:
+                self.verify_installed_plan()
+            elif self.svc.get('plan'):
+                raise StartupRefused('Piano installato mancante: ripristinare lo stato, non reinstallare')
+            pending_answer = self.store.get('answer-journal.json', None)
+            if pending_answer:
+                with process_scope(self.process_registry, '_answer'):
+                    self._complete_answer(pending_answer['who'], pending_answer['args'])
             if self.plan is None:
                 source = self.instance / 'plan.json'
                 if not approve_plan_by:
@@ -306,6 +366,7 @@ class Service:
                     raise StartupRefused('Piano non valido:\n- ' + '\n- '.join(errors))
                 self.install_plan(new, approve_plan_by, 'installazione iniziale')
             else:
+                self.verify_installed_plan()
                 self.log.info('PLAN', f"Revisione {self.svc['plan']['rev']} verificata ({self.svc['plan']['sha'][:12]})", event='plan_verified')
                 disk = self.instance / 'plan.json'
                 if disk.exists():
@@ -340,6 +401,12 @@ class Service:
         return EXIT_STOPPED
 
     def shutdown(self):
+        # Do not release the instance lock while worker threads still own clones.
+        for job in list(self.jobs.values()):
+            job.cancel.set()
+            if job.thread:
+                job.thread.join()
+        self.reap()
         self.drain_accounting()
         self.svc.update(status=SVC_STOPPED, stopped_by_operator=bool(self.svc.get('stop_requested')), stopped_at=self.clock.now())
         self.save_svc()
@@ -356,23 +423,41 @@ class Service:
             pass
 
     def tick(self):
+        with process_scope(self.process_registry, '_coordinator', self.cancel_all):
+            return self._tick()
+
+    def _tick(self):
         now = self.clock.now()
         if self._last_tick is not None:
             self.account_waits(now - self._last_tick)
         self._last_tick = now
         self.drain_accounting()
         self.reap()  # prima gli esiti, poi i comandi: le modifiche del piano trovano il punto sicuro (review rc1, M1)
+        self.drain_accounting()
+        pending_answer = self.store.get('answer-journal.json', None)
+        if pending_answer:
+            self._complete_answer(pending_answer['who'], pending_answer['args'])
         self.process_control()
         self.store.tasks()  # aggiorna l'elenco dei file illeggibili prima di qualsiasi decisione
         if self.store.corrupt:
             self.enter_safe_mode('File di stato illeggibili: ' + ', '.join(sorted(self.store.corrupt))[:300])
         if not self.log.audit_ok:
             self.enter_safe_mode('Registro operativo non scrivibile: evidenze obbligatorie non garantite', automatic=True)
+            for job in self.jobs.values():
+                job.cancel.set()
         elif (self.svc.get('safe_mode') or {}).get('automatic') and self.svc['safe_mode'].get('audit'):
             self.svc['safe_mode'] = None
             self.log.info('ORCHESTRATOR', 'Registro di nuovo scrivibile: modalità protetta automatica terminata', event='safe_mode_cleared')
+        unresolved = residual_processes(self.process_registry, set(self.jobs))
+        if unresolved:
+            self.enter_safe_mode('Processi non riconciliati: ' + '; '.join(unresolved))
         if not self.stopping and not self.svc.get('paused') and not self.svc.get('safe_mode'):
-            self.dispatch()
+            try:
+                self.verify_installed_plan()
+            except (OrchestratorError, OSError, ValueError, TypeError) as ex:
+                self.enter_safe_mode(str(ex))
+            else:
+                self.dispatch()
         self.drain_accounting()
         self.update_status()
         self.heartbeat()
@@ -403,10 +488,10 @@ class Service:
         scope = w if lim.get('window_hours') else c
         if lim.get('development_hours') is not None and step == STEP_DEVELOP and scope.get('development_seconds', 0) >= lim['development_hours'] * 3600:
             return f"tempo di sviluppo {lim['development_hours']} h raggiunto"
-        if lim.get('reviews') is not None and step == STEP_REVIEW and scope.get('reviews', 0) >= lim['reviews']:
+        if lim.get('reviews') is not None and step == STEP_REVIEW and scope.get('reviews', 0) + sum(j.step == STEP_REVIEW for j in self.jobs.values()) >= lim['reviews']:
             return f"limite di {lim['reviews']} review raggiunto"
         sessions = scope.get('sessions', 0) if scope is w else sum((c.get('sessions') or {}).values())
-        if lim.get('agent_sessions') is not None and sessions >= lim['agent_sessions']:
+        if lim.get('agent_sessions') is not None and sessions + sum(j.step in AGENT_STEPS for j in self.jobs.values()) >= lim['agent_sessions']:
             return f"limite di {lim['agent_sessions']} sessioni raggiunto"
         if lim.get('cost_usd') is not None and scope.get('cost_usd', 0.0) >= lim['cost_usd']:
             return f"limite di spesa {lim['cost_usd']} USD raggiunto"
@@ -417,7 +502,7 @@ class Service:
     def quarantined(self, rid, branch):
         return (self.svc.get('quarantined') or {}).get(f'{rid}:{branch}')
 
-    def deps_state(self, task, states):
+    def deps_state(self, task, states, probe=True):
         """(soddisfatte, motivo). Il codice delle dipendenze deve essere nella base del task."""
         reasons = []
         for d in task.get('depends_on', []):
@@ -435,6 +520,8 @@ class Service:
                 continue
             key = (task['repository'], task['integration_branch'], sha)
             if key not in self._branch_cache:
+                if not probe:
+                    return False, f'verifica della base di {d} in attesa dello scheduler'
                 try:
                     self._branch_cache[key] = bool(sha) and self.pipeline.contains(task['repository'], task['integration_branch'], sha)
                 except Exception as ex:
@@ -463,13 +550,13 @@ class Service:
             return RUNNING_STATUS[self.jobs[task['id']].step], 'in esecuzione'
         if s and s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
             return s['status'], s.get('waiting_reason', '')
-        ok, why = self.deps_state(task, states) if not (s and s.get('started')) else (True, '')
+        ok, why = self.deps_state(task, states, probe=False)
         if not ok:
             blocked_dep = any((states.get(d) or {}).get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED)
                               for d in task.get('depends_on', []))
             return (BLOCKED_DEPENDENCY if blocked_dep or 'assente' in why else PENDING), why
         missing = self.missing_approvals(task, 'start')
-        if missing and not (s and s.get('started')):
+        if missing:
             return BLOCKED_HUMAN, 'approvazioni mancanti: ' + ', '.join(missing)
         if s:
             if s.get('step') == STEP_DEVELOP and (s.get('verdict') in ('CHANGES_REQUIRED', 'VERIFICATION_PENDING') or s['counters'].get('validation_failures')):
@@ -505,7 +592,8 @@ class Service:
             reason = self.blocking_reason(task, s, step, states, anc, running_steps, workers)
             if reason:
                 kind, text = reason
-                if s and kind in (WAITING_SERVICE, WAITING_BUDGET) and (s.get('status') != kind or s.get('waiting_reason') != text):
+                if kind in (WAITING_SERVICE, WAITING_BUDGET) and (not s or s.get('status') != kind or s.get('waiting_reason') != text):
+                    s = s or new_task_state(tid)
                     s.update(status=kind, waiting_reason=text)
                     self.store.save_task(s)
                 continue
@@ -524,26 +612,31 @@ class Service:
         rid, ib = task['repository'], task['integration_branch']
         if self.quarantined(rid, ib):
             return (WAITING_SERVICE, f'branch {ib} in quarantena')
-        if not (s and s.get('started')):
+        if not (s and s.get('integration_journal')):
             ok, why = self.deps_state(task, states)
             if not ok:
                 return ('dep', why)
             if self.missing_approvals(task, 'start'):
                 return ('approval', 'approvazioni mancanti')
+        if not (s and s.get('started')):
             if any(q.get('task') == tid for q in self.questions.items(OPEN)):
                 return ('question', 'domanda aperta')
             # limite di candidati in attesa di review quando il reviewer non è disponibile
-            waiting_review = sum(1 for x in states.values() if x.get('step') == STEP_REVIEW and x.get('status') != DONE)
+            pending_review = {x['id'] for x in states.values() if x.get('step') in (STEP_PUBLISH, STEP_REVIEW) and x.get('status') != DONE}
+            pending_review.update(j.tid for j in self.jobs.values() if j.step in (STEP_DEVELOP, STEP_PUBLISH, STEP_REVIEW))
+            waiting_review = len(pending_review)
             if waiting_review >= workers.get('max_unreviewed_candidates', 1) and not self.services.usable(self.config.role_agent('reviewer')):
                 return (WAITING_SERVICE, 'troppi candidati in attesa di review')
         # conflitti con i task attivi (avviati e non completati), salvo dipendenza esplicita
         for other_id, o in states.items():
-            if other_id == tid or not o.get('started') or o.get('status') == DONE:
+            if other_id == tid or (not o.get('started') and other_id not in self.jobs) or o.get('status') == DONE:
                 continue
             ot = self.task(other_id)
             if not ot or other_id in anc.get(tid, set()) or tid in anc.get(other_id, set()):
                 continue
-            if not (s and s.get('started')) and task_conflicts(task, ot):
+            # Running jobs always reserve their scope. Between previously started idle
+            # tasks, choose the scheduler's first candidate, not a mutual deadlock.
+            if (other_id in self.jobs or not (s and s.get('started'))) and task_conflicts(task, ot):
                 return ('conflict', f'conflitto con {other_id} attivo: ' + '; '.join(task_conflicts(task, ot)))
         net = f'network:{rid}'
         if not self.services.usable(net):
@@ -586,9 +679,11 @@ class Service:
         s['status'] = RUNNING_STATUS[step]
         s['step'] = step
         s.pop('waiting_reason', None)
-        s['job'] = {'step': step, 'started': self.clock.now(), 'pid': None}
+        s['job'] = {'step': step, 'started': self.clock.now(), 'pid': None, 'process_registry': True}
         self.store.save_task(s)
         job = Job(tid, step, task, s, self.clock.monotonic(), threading.Event(), agent=agent)
+        job.extra['service_generations'] = {sid: self.services.get(sid).get('generation', 0)
+                                            for sid in (agent, f"network:{task['repository']}") if sid}
         self.jobs[tid] = job
         self.log.info('SCHEDULER', f'{tid}: avvio passo {step}' + (f' con {agent}' if agent else ''), task=tid, agent=agent, event='step_start', step=step)
         if self.inline:
@@ -602,7 +697,8 @@ class Service:
         if self.cancel_all.is_set():
             cancel.set()
         try:
-            self.pipeline.run_step(job.task, job.state, job.step, cancel)
+            with process_scope(self.process_registry, job.tid, cancel):
+                self.pipeline.run_step(job.task, job.state, job.step, cancel)
             job.outcome = ('ok', None)
         except (Interrupted, StopRequested) as ex:
             job.outcome = ('interrupted', ex)
@@ -686,11 +782,11 @@ class Service:
             else:
                 t['status'] = READY
         if job.agent and agent_ok and kind not in ('interrupted',):
-            self.services.success(job.agent)
+            self.services.success(job.agent, job.extra.get('service_generations', {}).get(job.agent))
         if kind not in ('ServiceWait',) or (ex and not ex.sid.startswith('network:')):
             net = f"network:{task['repository']}"
             if self.services.get(net)['status'] != AVAILABLE and kind == 'ok':
-                self.services.success(net)
+                self.services.success(net, job.extra.get('service_generations', {}).get(net))
         self.store.save_task(t)
         self._last_report = 0.0
 
@@ -746,8 +842,8 @@ class Service:
                     st, reason = SVC_WAITING_BUDGET, self.svc.get('budget_notified') or 'limite raggiunto'
                 elif any(x == WAITING_SERVICE for x in st_list) or any(s['status'] in WAITING for s in self.services.data.values()):
                     st, reason = SVC_WAITING_QUOTA, 'attesa del ripristino dei servizi'
-                elif self.questions.items(OPEN):
-                    st, reason = SVC_WAITING_HUMAN, f'{len(self.questions.items(OPEN))} domande aperte'
+                elif self.questions.items(OPEN) or any(self.missing_approvals(t, 'start') or ((states.get(t['id']) or {}).get('step') == STEP_INTEGRATE and self.missing_approvals(t, 'integrate')) for t in remaining):
+                    st, reason = SVC_WAITING_HUMAN, f'{len(self.questions.items(OPEN))} domande aperte o approvazioni mancanti'
                 else:
                     st, reason = SVC_IDLE, 'nessuna attività eseguibile al momento'
         self.svc['status'] = st
@@ -766,6 +862,8 @@ class Service:
     def enter_safe_mode(self, reason, automatic=False):
         if self.svc.get('safe_mode'):
             return
+        for job in self.jobs.values():
+            job.cancel.set()
         self.svc['safe_mode'] = {'reason': reason, 'since': iso(self.clock.now()), 'automatic': automatic, 'audit': automatic}
         self.log.critical('ORCHESTRATOR', f'MODALITÀ PROTETTA: {reason}. Nessuna nuova operazione sui repository', event='safe_mode')
         self.notify('safe_mode', f'safe:{reason}', f'Modalità protetta: {reason}')
@@ -821,6 +919,7 @@ class Service:
         self.stopping = True
         self.svc['stop_requested'] = True
         self.svc['stop_by'] = who
+        self.save_svc()
         if now:
             self.cancel_all.set()
             for j in self.jobs.values():
@@ -885,6 +984,8 @@ class Service:
             return {'ok': True}
         if cmd == 'safe-mode-clear':
             need(op, 'operatore')
+            if self.jobs or residual_processes(self.process_registry):
+                return {'ok': False, 'error': 'Processi in corso o da riconciliare'}
             self.svc['safe_mode'] = None
             self.log.info('ORCHESTRATOR', f'Modalità protetta terminata da {who}', event='safe_mode_cleared')
             return {'ok': True}
@@ -943,10 +1044,24 @@ class Service:
         if q is None:
             return {'ok': False, 'error': 'domanda inesistente'}
         if q['status'] != OPEN:
+            if q.get('answered_by') == who and q.get('answer') == a['text'] and not self.store.get('answer-journal.json', None):
+                return {'ok': True, 'message': 'Risposta già registrata'}
             return {'ok': False, 'error': f"domanda già {q['status']}"}
         if not (self.config.human_has_role(who, q['recipient']) or who == q['recipient'] or self.config.is_operator(who)):
             return {'ok': False, 'error': f"{who} non è il destinatario ({q['recipient']})"}
-        self.questions.answer(q['id'], who, a['text'])
+        affected = set(q.get('blocked_tasks') or [])
+        if affected & set(self.jobs):
+            self._held |= affected
+            return {'ok': True, 'deferred': True}
+        if self.store.get('answer-journal.json', None):
+            return {'ok': False, 'error': 'Risposta precedente da riconciliare con riavvio'}
+        self.store.put('answer-journal.json', {'who': who, 'args': a})
+        return self._complete_answer(who, a)
+
+    def _complete_answer(self, who, a):
+        q = self.questions.get(a['question'])
+        if q['status'] == OPEN:
+            self.questions.answer(q['id'], who, a['text'])
         self.log.info('QUESTIONS', f"Risposta a {q['id']} registrata da {who}", task=q.get('task'), event='answer')
         if q.get('service'):
             self.services.retry_now(q['service'])
@@ -957,7 +1072,8 @@ class Service:
             t = self.store.task(tid)
             if not t:
                 continue
-            t.setdefault('decisions', []).append({'question': q['problem'][:500], 'answer': a['text'][:4000], 'by': who, 'at': iso(self.clock.now()), 'id': q['id']})
+            if not any(d.get('id') == q['id'] for d in t.get('decisions', [])):
+                t.setdefault('decisions', []).append({'question': q['problem'][:500], 'answer': a['text'][:4000], 'by': who, 'at': q['answered_at'], 'id': q['id']})
             if t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL) and (t.get('blocked') or {}).get('question') == q['id']:
                 task = self.task(tid)
                 t['last_block'] = t.get('blocked')
@@ -971,11 +1087,9 @@ class Service:
                     t['status'] = READY
                     resumed.append(tid)
                 except TaskBlocked as ex:
-                    self.store.save_task(t)
                     self.block(t, 'technical', f'Ripresa non sicura dopo la risposta: {ex.reason}')
                     continue
                 except Exception as ex:
-                    self.store.save_task(t)
                     self.block(t, 'technical', f'Ripresa non verificabile dopo la risposta: {ex}')
                     continue
             elif t.get('status') == WAITING_SERVICE:
@@ -983,6 +1097,8 @@ class Service:
             self.store.save_task(t)
         for tid in resumed:
             self.log.info('TASK', f'{tid}: risposta ricevuta, rimesso in coda al passo {self.store.task(tid)["step"]}', task=tid, event='requeued')
+        self.save_svc()
+        (self.store.state_dir / 'answer-journal.json').unlink(missing_ok=True)
         return {'ok': True, 'message': f"ripresi: {', '.join(resumed) or 'nessuno'}"}
 
     def cmd_plan_change(self, who, cmd, a):

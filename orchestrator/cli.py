@@ -251,6 +251,7 @@ def main(argv=None):
     sp.add_argument('--v2-plan')
     sp.add_argument('--apply', action='store_true')
     sp.add_argument('--confirm-v2-stopped', action='store_true')
+    sp.add_argument('--confirm-scope-change', action='store_true', help='accetta differenze di perimetro compatibili con il lavoro v2')
     sp.add_argument('--offline', action='store_true', help='non verificare il remoto (solo prove)')
     who(sp, False)
     a = p.parse_args(argv)
@@ -266,8 +267,8 @@ def main(argv=None):
             from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, Service, StartupRefused
             try:
                 svc = Service(instance)
-            except ConfigError as ex:
-                print(ex, file=sys.stderr)
+            except (ConfigError, ValueError, TypeError, KeyError) as ex:
+                print(f'Configurazione o stato non leggibile: {ex}', file=sys.stderr)
                 return EXIT_CONFIG
             try:
                 svc.start(a.who if a.approve_plan else None)
@@ -328,7 +329,7 @@ def main(argv=None):
             return send(instance, 'integration-accept', a.who, {'repo': a.repo, 'branch': a.branch})
         if a.cmd == 'migrate-v2':
             from .migrate_v2 import migrate
-            return migrate(instance, Path(a.v2_home), Path(a.v2_plan) if a.v2_plan else None, a.apply, a.confirm_v2_stopped, a.who, a.offline)
+            return migrate(instance, Path(a.v2_home), Path(a.v2_plan) if a.v2_plan else None, a.apply, a.confirm_v2_stopped, a.who, a.offline, a.confirm_scope_change)
     except ConfigError as ex:
         print(ex, file=sys.stderr)
         return 2

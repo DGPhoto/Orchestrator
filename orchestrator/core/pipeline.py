@@ -217,6 +217,7 @@ class Pipeline:
                         raise BranchQuarantine(rid, branch, f'Il branch di integrazione {branch} non esiste e manca lo SHA di partenza autorizzato (integration_branches.{branch}.start)')
                     g.run(pre, 'switch', '-c', branch, start)
                     if repo_cfg.get('push', True):
+                        self.promotion_guard(None)
                         g.push(pre, branch, list(repo_cfg['integration_branches']), repo_cfg.get('protected_branches', []))
                     head = start
                 else:
@@ -248,8 +249,10 @@ class Pipeline:
         d, rec = self.ensure_integration(rid, branch)
         g = self.git('_integration')
         if fetch:
-            g.fetch(d)
-            remote = g.remote_ref(d, branch)
+            push = self.cfg.repo(rid).get('push', True)
+            if push:
+                g.fetch(d)
+            remote = g.remote_ref(d, branch) if push else None
             local = g.sha(d)
             journal = any(x.get('integration_journal') for x in self.ctx.store.tasks().values()
                           if x.get('integration_journal', {}).get('branch') == branch)
@@ -280,12 +283,20 @@ class Pipeline:
         br = self.dev_branch(task)
         with tempfile.TemporaryDirectory(prefix='init-', dir=th) as tmp:
             pre = Path(tmp) / 'repo'
-            g.clone(tmp, repo_cfg['url'], pre)
-            g.fetch(pre)
-            if g.remote_ref(pre, br):
+            push = repo_cfg.get('push', True)
+            source = repo_cfg['url'] if push else str(self.integration_dir(task['repository'], task['integration_branch']))
+            g.clone(tmp, source, pre)
+            if push:
+                g.fetch(pre)
+            else:
+                g.run(pre, 'remote', 'set-url', 'origin', repo_cfg['url'])
+            if push and g.remote_ref(pre, br):
                 raise TaskBlocked('human', f'Il branch di sviluppo {br} esiste già sul remoto: serve una riconciliazione',
                                   {'recommendation': 'Verificare il contenuto del branch; adottarlo con una migrazione o scegliere un altro development_branch nel piano.'})
-            if g.sha(pre, f'origin/{task["integration_branch"]}') != head:
+            if not repo_cfg.get('push', True):
+                g.run(pre, 'fetch', str(self.integration_dir(task['repository'], task['integration_branch'])), task['integration_branch'])
+            base_ref = f'origin/{task["integration_branch"]}' if repo_cfg.get('push', True) else 'FETCH_HEAD'
+            if g.sha(pre, base_ref) != head:
                 raise OrchestratorError('Branch di integrazione avanzato durante l\'inizializzazione; riprovo')
             g.run(pre, 'switch', '-c', br, head)
             pre.rename(self.repo_dir(tid))
@@ -311,7 +322,8 @@ class Pipeline:
             op = g.incomplete_operation(repo)
             if op:
                 raise IntegrityError(f'Operazione Git incompleta: {op}')
-            g.sync_guard(repo, br)
+            if self.repo_cfg(task).get('push', True):
+                g.sync_guard(repo, br)
             rj = t.get('refresh_journal')
             if rj and g.sha(repo) != t['expected_head']:
                 head = g.sha(repo)
@@ -440,7 +452,6 @@ class Pipeline:
             self.agent_failure(agent_id, res, t, 'Sviluppo')
             return
         t['counters']['stalls'] = 0
-        t['counters']['agent_errors'] = 0
         if git_config_fingerprint(repo) != t.get('git_config_fp'):
             raise TaskBlocked('technical', 'L\'agente ha modificato la configurazione Git del clone: nessun comando Git eseguito su quel clone')
         if g.sha(repo) != t['expected_head']:
@@ -455,9 +466,8 @@ class Pipeline:
             t['feedback'] = 'NOTA: la risposta precedente non conteneva la riga STATUS obbligatoria.'
             if t['counters']['agent_errors'] >= self.cfg.data['develop'].get('agent_error_limit', 3):
                 raise TaskBlocked('technical', f'Risposte senza STATUS ripetute; log {res.log_path}')
-            if not paths:
-                return
-            statuses = ['CANDIDATE']
+            return  # preserve partial work; never promote a malformed response
+        t['counters']['agent_errors'] = 0
         status = statuses[-1]
         if status == 'STOP':
             text = res.text or ''
@@ -472,6 +482,9 @@ class Pipeline:
         t['agent_status'] = status
         head = t['expected_head']
         if status == 'DONE' and not paths:
+            if t.get('mandate_changed') and g.diff_paths(repo, t['base'], head):
+                t.update(step=STEP_PUBLISH, regate=True, mandate_changed=False)
+                return
             if t.get('last_review') == head and t.get('candidate') == head and t.get('verdict') in ('APPROVED', 'VERIFICATION_PENDING'):
                 if t.get('regate_sha') != head:
                     t['regate_sha'] = head
@@ -491,6 +504,7 @@ class Pipeline:
             self.no_change(t, 'Nessuna modifica prodotta')
             return
         t['counters']['no_change'] = 0
+        t['mandate_changed'] = False
         t['step'] = STEP_PUBLISH
         self.ctx.log.info('TASK', f'{tid}: {len(paths)} file modificati, STATUS {status}; validazione in coda', task=tid, event='develop_done')
 
@@ -503,6 +517,17 @@ class Pipeline:
         self.ctx.log.warn('TASK', f"{t['id']}: {reason}; nuovo giro con avviso all'agente", task=t['id'], event='no_change')
 
     # --- validazione e pubblicazione
+    def mandate(self, task):
+        from .plan import plan_hash
+        return plan_hash({'task': {k: v for k, v in task.items() if k not in ('priority', 'status', 'stream')},
+                          'description': self.task_description(task), 'validation': self.cfg.data['validation'],
+                          'coder': self.template(self.cfg.agents[self.cfg.role_agent('coder')], 'code', DEFAULT_CODER_TEMPLATE),
+                          'reviewer': self.template(self.cfg.agents[self.cfg.role_agent('reviewer')], 'review', DEFAULT_REVIEWER_TEMPLATE)})
+
+    def promotion_guard(self, cancel):
+        if (cancel is not None and cancel.is_set()) or self.ctx.log.failures or self.ctx.svc.get('safe_mode'):
+            raise Interrupted('Promozione sospesa: STOP o registro operativo non disponibile')
+
     def publish(self, task, t, cancel):
         tid = task['id']
         repo, g, br = self.check_repo(task, t, require_head=False)
@@ -518,9 +543,12 @@ class Pipeline:
         paths, bad = g.changed(repo, perim, prune=True)
         if bad:
             t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
+        mandate = self.mandate(task)
         vcfg = self.cfg.data['validation']
         vlog = self.log_dir(tid, 'validation')
-        pre = run_pre_steps(vcfg, repo, paths, vlog, self.cfg.data['env']) if paths else []
+        pre = run_pre_steps(vcfg, repo, paths, vlog, self.cfg.data['env'], cancel=cancel) if paths else []
+        if cancel is not None and cancel.is_set():
+            raise Interrupted(f'{tid}: passo preliminare interrotto da STOP')
         if pre and pre[-1]['exit'] != 0:
             t['validation'] = pre
             raise TaskBlocked('technical', f"Passo preliminare fallito: {pre[-1]['command']} (log {pre[-1]['log']})")
@@ -528,12 +556,13 @@ class Pipeline:
             paths, _ = g.changed(repo, perim, prune=False)
         before = fingerprint(repo, paths)
         self.ctx.log.info('VALIDATOR', f'{tid}: validazione avviata su {len(paths)} file', task=tid, event='validation_start')
-        results, steps = run_validation(vcfg, repo, vlog, self.cfg.data['env'], task.get('validation') if isinstance(task.get('validation'), list) else None, cancel)
+        results, steps = run_validation(vcfg, repo, vlog, self.cfg.data['env'], task.get('validation'), cancel)
         if cancel is not None and cancel.is_set():
             raise Interrupted(f'{tid}: validazione interrotta da STOP')
         t['validation'] = pre + results
         ok = validation_ok(results, steps)
         t['validation_ok'] = ok
+        t['validation_mandate'] = mandate if ok else None
         if not ok:
             failed = results[-1] if results else {'command': '-', 'log': ''}
             t['counters']['validation_failures'] += 1
@@ -550,6 +579,9 @@ class Pipeline:
         if now != paths or fingerprint(repo, paths) != before:
             raise TaskBlocked('technical', 'La validazione ha modificato i file candidati: controllare il clone')
         self.ctx.log.info('VALIDATOR', f'{tid}: validazione superata ({len(results)} passi)', task=tid, event='validation_ok')
+        self.promotion_guard(cancel)
+        if self.mandate(task) != mandate:
+            raise TaskBlocked('technical', 'Mandato modificato durante la validazione')
         if paths:
             t['publish_journal'] = {'prev': t['expected_head'], 'paths': sorted(paths)}
             self.ctx.save_task(t)
@@ -570,6 +602,7 @@ class Pipeline:
         if not g.clean(repo):
             raise TaskBlocked('technical', 'Working tree non pulita dopo il commit')
         rc = self.repo_cfg(task)
+        self.promotion_guard(cancel)
         if rc.get('push', True):
             g.push(repo, br, [br], rc.get('protected_branches', []))
         t.update(candidate=candidate, expected_head=candidate, step=STEP_REVIEW, regate=False)
@@ -581,6 +614,10 @@ class Pipeline:
         tid = task['id']
         repo, g, br = self.check_repo(task, t)
         candidate = t['candidate']
+        mandate = self.mandate(task)
+        if t.get('validation_mandate') != mandate:
+            t.update(step=STEP_DEVELOP, mandate_changed=True, validation_ok=False, verdict=None, last_review=None, agent_status=None)
+            return
         rc = self.repo_cfg(task)
         if g.sha(repo) != candidate or not g.clean(repo) or (rc.get('push', True) and g.remote_ref(repo, br) != candidate):
             raise TaskBlocked('technical', 'Candidato modificato: review interrotta')
@@ -608,16 +645,20 @@ class Pipeline:
             self.agent_failure(agent_id, res, t, 'Review')
             return
         t['counters']['agent_errors'] = 0
-        g.fetch(repo)
+        if rc.get('push', True):
+            g.fetch(repo)
         if g.sha(repo) != candidate or not g.clean(repo) or (rc.get('push', True) and g.remote_ref(repo, br) != candidate):
             raise TaskBlocked('technical', 'SHA cambiato durante la review')
         label = self.labels()[verdict]
         report = (f'# Gate automatico ({agent_id})\n\n- Task: {tid}\n- SHA: `{candidate}`\n- UTC: {iso(self.ctx.clock.now())}\n'
-                  f'- Verdetto: **{label}**\n- Non è approvazione umana né autorizzazione al merge.\n\n' + data['report'] + '\n')
+                  f'- Mandato: `{mandate}`\n- Verdetto: **{label}**\n- Non è approvazione umana né autorizzazione al merge.\n\n' + data['report'] + '\n')
         gate_dir = self.root / 'reports' / 'gates' / safe_name(tid)
         gate_path = gate_dir / f'{candidate[:12]}-{stamp(self.ctx.clock.now())}.md'
         write_text_atomic(gate_path, report)
-        t.update(report=report, verdict=verdict, last_review=candidate, gate_file=str(gate_path))
+        self.promotion_guard(cancel)
+        if self.mandate(task) != mandate:
+            raise TaskBlocked('technical', 'Mandato modificato durante la review')
+        t.update(report=report, verdict=verdict, last_review=candidate, gate_file=str(gate_path), gate_mandate=mandate)
         self.ctx.save_task(t)
         try:
             self.publish_gate(task, candidate, report)
@@ -645,7 +686,7 @@ class Pipeline:
 
     def publish_gate(self, task, candidate, report):
         rc = self.repo_cfg(task)
-        if not self.cfg.data['review'].get('publish_reports'):
+        if not rc.get('push', True) or not self.cfg.data['review'].get('publish_reports'):
             return
         rb = rc['integration_branches'][task['integration_branch']].get('reports_branch')
         if not rb:
@@ -680,6 +721,7 @@ class Pipeline:
         ident = self.cfg.agents[self.cfg.role_agent('reviewer')].get('git_identity')
         g.run(d, 'commit', '-m', f'docs(review): gate {candidate[:12]}', identity=ident)
         if rc.get('push', True):
+            self.promotion_guard(None)
             g.push(d, rb, [rb], rc.get('protected_branches', []))
 
     # --- integrazione
@@ -701,6 +743,10 @@ class Pipeline:
         rid, ib = task['repository'], task['integration_branch']
         rc = self.repo_cfg(task)
         journal = t.get('integration_journal')
+        self.promotion_guard(cancel)
+        if not journal and (t.get('gate_mandate') != self.mandate(task) or t.get('validation_mandate') != self.mandate(task)):
+            t.update(step=STEP_DEVELOP, mandate_changed=True, verdict=None, last_review=None, validation_ok=False, agent_status=None)
+            return
         if t.get('verdict') != 'APPROVED' or t.get('last_review') != t.get('candidate') or t.get('agent_status') != 'DONE' or not t.get('validation_ok'):
             raise TaskBlocked('technical', 'Gate del task non valido per l\'integrazione')
         missing = self.ctx.missing_approvals(task, 'integrate')
@@ -709,19 +755,27 @@ class Pipeline:
         if ib in rc.get('protected_branches', []) or ib not in rc.get('integration_branches', {}):
             raise BranchQuarantine(rid, ib, f'Integrazione non autorizzata su {ib}')
         repo, g, br = self.audit_candidate(task, t)
+        if t.get('step') != STEP_INTEGRATE:
+            # check_repo may have recovered a completed refresh merge. Its new
+            # SHA must go through validation/review, not the old integration gate.
+            return
         candidate, base = t['candidate'], t['base']
+        if journal and (journal.get('branch'), journal.get('base'), journal.get('candidate')) != (ib, base, candidate):
+            raise TaskBlocked('technical', 'Journal di integrazione non corrispondente al candidato')
         if rc.get('push', True) and g.remote_ref(repo, br) != candidate:
             raise TaskBlocked('technical', 'Branch candidato remoto cambiato')
         with self.clone_lock(self.integration_dir(rid, ib)):
-            return self._integrate_locked(task, t, repo, g, br, rc, rid, ib, journal, candidate, base)
+            self.promotion_guard(cancel)
+            return self._integrate_locked(task, t, repo, g, br, rc, rid, ib, journal, candidate, base, cancel)
 
-    def _integrate_locked(self, task, t, repo, g, br, rc, rid, ib, journal, candidate, base):
+    def _integrate_locked(self, task, t, repo, g, br, rc, rid, ib, journal, candidate, base, cancel=None):
         tid = task['id']
         d, rec = self.ensure_integration(rid, ib)
         gi = self.git('_integration')
         gi.require_branch(d, ib)
-        gi.fetch(d)
-        current, remote = gi.sha(d), gi.remote_ref(d, ib)
+        if rc.get('push', True):
+            gi.fetch(d)
+        current, remote = gi.sha(d), gi.remote_ref(d, ib) if rc.get('push', True) else None
         if not gi.clean(d):
             raise BranchQuarantine(rid, ib, 'Clone di integrazione non pulito')
         if journal:
@@ -731,8 +785,13 @@ class Pipeline:
             raise BranchQuarantine(rid, ib, f'{ib} cambiato esternamente')
         if not journal and current != base:
             # La base è avanzata: merge della nuova base nel branch del task, mai rebase o force push.
-            g.fetch(repo)
-            if g.remote_ref(repo, ib) != current:
+            if rc.get('push', True):
+                g.fetch(repo)
+                fetched = g.remote_ref(repo, ib)
+            else:
+                g.run(repo, 'fetch', str(d), ib)
+                fetched = g.sha(repo, 'FETCH_HEAD')
+            if fetched != current:
                 raise OrchestratorError('Integrazione avanzata durante il refresh; riprovo')
             ident = self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity')
             pre = ['-c', f"user.name={ident['name']}", '-c', f"user.email={ident['email']}"] if ident else []
@@ -741,6 +800,8 @@ class Pipeline:
             self.ctx.save_task(t)
             r = run_process(['git', *g.safe, *pre, 'merge', '--no-edit', '--no-ff', current], repo, self.log_dir(tid, 'git'), 'refresh-merge',
                             env=build_env(self.cfg.data['env']))
+            if r.cancelled or r.timed_out:
+                raise Interrupted('Refresh interrotto: journal conservato')
             if r.returncode:
                 g.run(repo, 'merge', '--abort', check=False)
                 t.pop('refresh_journal', None)
@@ -753,15 +814,19 @@ class Pipeline:
             self.ctx.log.info('INTEGRATOR', f'{tid}: base aggiornata a {current[:12]} con merge; nuova validazione e nuovo gate sullo SHA effettivo',
                               task=tid, event='refresh')
             return
+        self.promotion_guard(cancel)
         if not journal:
             t['integration_journal'] = {'branch': ib, 'base': base, 'candidate': candidate, 'started': iso(self.ctx.clock.now())}
             self.ctx.save_task(t)
         if current != candidate:
-            if current != base or not gi.ancestor(d, current, candidate):
+            if current != base:
                 raise BranchQuarantine(rid, ib, 'Integrazione non fast-forward')
             if gi.rc(d, 'cat-file', '-e', candidate + '^{commit}') != 0:
                 gi.run(d, 'fetch', str(repo), br)
+            if not gi.ancestor(d, current, candidate):
+                raise BranchQuarantine(rid, ib, 'Integrazione non fast-forward')
             gi.run(d, 'merge', '--ff-only', candidate)
+        self.promotion_guard(cancel)
         if remote != candidate and rc.get('push', True):
             if remote is not None and remote != base:
                 raise BranchQuarantine(rid, ib, 'Remoto del branch di integrazione non atteso')

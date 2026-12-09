@@ -121,8 +121,11 @@ def validate_plan(plan, config=None, workers=1):
     dup = sorted({i for i in ids if ids.count(i) > 1})
     if dup:
         errors.append('ID duplicati: ' + ', '.join(map(str, dup)))
+    if len({str(i).casefold() for i in ids}) != len(ids):
+        errors.append('ID in conflitto su filesystem case-insensitive')
     idset = set(ids)
     prios = plan.get('priorities') or []
+    branches = set()
     for t in tasks:
         tid = t.get('id')
         for f in REQUIRED:
@@ -159,11 +162,21 @@ def validate_plan(plan, config=None, workers=1):
                 repo = config.repo(t['repository'])
                 if t.get('integration_branch') not in repo.get('integration_branches', {}):
                     errors.append(f"{tid}: branch di integrazione non autorizzato {t.get('integration_branch')}")
-                dev = t.get('development_branch')
-                if dev and (dev in repo.get('protected_branches', []) or dev in repo.get('integration_branches', {})):
+                dev = t.get('development_branch') or (repo.get('development_branch_prefix', 'orchestrator/') + str(tid).lower())
+                key = (t['repository'], dev.casefold())
+                if key in branches:
+                    errors.append(f'{tid}: development_branch duplicato {dev}')
+                branches.add(key)
+                report_branches = {b.get('reports_branch') for b in repo.get('integration_branches', {}).values()}
+                if dev and (dev in repo.get('protected_branches', []) or dev in repo.get('integration_branches', {}) or dev in report_branches):
                     errors.append(f'{tid}: branch di sviluppo {dev} non ammesso')
             except OrchestratorError as ex:
                 errors.append(f'{tid}: {ex}')
+            if t.get('status', 'approved') == 'approved':
+                names = t.get('validation')
+                known = {s['name'] for s in config.data['validation']['steps']}
+                if not known or (names not in (None, 'default') and (not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in known for n in names) or len(set(names)) != len(names))):
+                    errors.append(f'{tid}: selezione di validazione vuota o non valida')
             for svc in t.get('required_roles', []):
                 if svc not in config.data.get('roles', {}):
                     errors.append(f'{tid}: ruolo non configurato {svc}')
@@ -209,7 +222,7 @@ def compare_revisions(old, new, done_ids):
         if tid not in new_t:
             errors.append(f'{tid} è completato: non si può rimuovere dal piano')
             continue
-        for f in WORK_FIELDS:
+        for f in sorted((set(old_t[tid]) | set(new_t[tid])) - {'priority', 'status', 'stream'}):
             if canonical_json(old_t[tid].get(f)) != canonical_json(new_t[tid].get(f)):
                 errors.append(f'{tid} è completato: il campo {f} non può cambiare (serve un nuovo task o una riapertura autorizzata)')
     return errors
