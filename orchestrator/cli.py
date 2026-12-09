@@ -211,6 +211,8 @@ def main(argv=None):
     who(sp)
     sp = sub.add_parser('approve')
     sp.add_argument('approval')
+    sp.add_argument('--task')
+    sp.add_argument('--stage', choices=['start', 'integrate'])
     sp.add_argument('--note', default='')
     who(sp)
     sp = sub.add_parser('plan')
@@ -245,6 +247,16 @@ def main(argv=None):
     sp.add_argument('action', choices=['accept'])
     sp.add_argument('repo')
     sp.add_argument('branch')
+    who(sp)
+    who(sub.add_parser('safe-mode-clear'))
+    sp = sub.add_parser('processes')
+    sp.add_argument('action', choices=['list', 'reconcile'])
+    sp.add_argument('--confirm-ended', dest='marker')
+    sp.add_argument('--reason', default='')
+    who(sp, False)
+    sp = sub.add_parser('answer-journal')
+    sp.add_argument('action', choices=['retry', 'archive'])
+    sp.add_argument('--reason', required=True)
     who(sp)
     sp = sub.add_parser('migrate-v2')
     sp.add_argument('--v2-home', required=True)
@@ -304,7 +316,7 @@ def main(argv=None):
                 p.error('serve --text o --file')
             return send(instance, 'answer', a.who, {'question': a.question, 'text': text, 'lift_quarantine': a.lift_quarantine})
         if a.cmd == 'approve':
-            return send(instance, 'approve', a.who, {'id': a.approval, 'note': a.note})
+            return send(instance, 'approve', a.who, {'id': a.approval, 'note': a.note, 'task': a.task, 'stage': a.stage})
         if a.cmd == 'plan':
             if a.plan_cmd == 'apply' and (not a.who or not a.reason or not a.file):
                 p.error('plan apply richiede FILE, --as e --reason')
@@ -327,6 +339,18 @@ def main(argv=None):
             return send(instance, f'service-{a.action}', a.who, {'service': a.service})
         if a.cmd == 'integration':
             return send(instance, 'integration-accept', a.who, {'repo': a.repo, 'branch': a.branch})
+        if a.cmd == 'safe-mode-clear':
+            return send(instance, 'safe-mode-clear', a.who, {})
+        if a.cmd == 'processes':
+            if a.action == 'list':
+                for rec in read_json(instance / 'state' / 'service.json', {}).get('process_holds', []):
+                    print(f"{rec['marker']} · {rec.get('owner') or '?'} · {rec['reason']}")
+                return 0
+            if not a.who or (a.marker and not a.reason.strip()):
+                p.error('reconcile richiede --as; --confirm-ended richiede --reason')
+            return send(instance, 'processes-reconcile', a.who, {'marker': a.marker, 'reason': a.reason})
+        if a.cmd == 'answer-journal':
+            return send(instance, 'answer-journal-reconcile', a.who, {'action': a.action, 'reason': a.reason})
         if a.cmd == 'migrate-v2':
             from .migrate_v2 import migrate
             return migrate(instance, Path(a.v2_home), Path(a.v2_plan) if a.v2_plan else None, a.apply, a.confirm_v2_stopped, a.who, a.offline, a.confirm_scope_change)

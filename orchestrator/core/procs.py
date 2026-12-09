@@ -1,7 +1,7 @@
 """Esecuzione di processi esterni con timeout, gruppo di processi separato e log su file.
 
 Ripreso da engine_v1.run: shim .cmd di Windows via cmd.exe, CREATE_NEW_PROCESS_GROUP o
-start_new_session, terminazione dell'albero (taskkill /T /F o killpg), stdout e stderr su file.
+start_new_session, terminazione dell'albero (Windows Job Object o killpg), stdout e stderr su file.
 Nuovo: annullamento cooperativo (STOP immediato), filtro dell'ambiente configurabile,
 registrazione del PID per il recupero dopo un crash.
 """
@@ -10,6 +10,9 @@ import shutil
 import signal
 import subprocess
 import time
+import sys
+import threading
+import re
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -58,66 +61,241 @@ def linux_group_live(pid):
     return False
 
 
-def residual_processes(registry, active_owners=()):
-    """Clear only provably ended Linux groups. Unknown/pending/Windows markers
-    require operator reconciliation; never kill a PID from an old journal."""
+# Serialise marker I/O within the coordinator. External sharing violations
+# (indexer/antivirus/diagnostics) are retried too. Do not scan live markers.
+_registry_lock = threading.RLock()
+_live_markers = set()
+_JOB_NAME = re.compile(r'^Global\\Orchestrator-[a-f0-9]{32}$')
+
+
+class ProcessRegistryError(OrchestratorError):
+    """Recoverable process containment/registry problem, not an agent failure."""
+
+
+def _retry_io(fn):
+    for i in range(8):
+        try:
+            return fn()
+        except PermissionError:
+            if i == 7:
+                raise
+            time.sleep(.025 * (i + 1))
+
+
+def _marker_write(path, data):
+    with _registry_lock:
+        _retry_io(lambda: write_json(path, data))
+
+
+def _marker_remove(path):
+    with _registry_lock:
+        _retry_io(lambda: path.unlink(missing_ok=True))
+
+
+def _drain_group(pid, identity, *, grace=.15, timeout=3):
+    """Only called for a group we created, or a recovered matching leader."""
+    end = time.monotonic() + grace
+    while linux_group_live(pid) is True and time.monotonic() < end:
+        time.sleep(.025)
+    live = linux_group_live(pid)
+    if live is not True:
+        return live is False
+    current = linux_identity(pid)
+    if current and current != identity:
+        return False  # possible reuse: never signal an unrelated group
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return False
+    end = time.monotonic() + timeout
+    while linux_group_live(pid) is True and time.monotonic() < end:
+        time.sleep(.025)
+    return linux_group_live(pid) is False
+
+
+def _ended(rec, recover=False):
+    """True only with positive evidence; unknown/legacy records stay visible."""
+    pid, identity = rec.get('pid'), rec.get('identity')
+    kind = rec.get('containment')
+    if kind == 'windows-job':
+        name = rec.get('job_name', '')
+        if os.name != 'nt' or not isinstance(name, str) or not _JOB_NAME.fullmatch(name):
+            return False
+        from .windows_job import WindowsJob
+        job = WindowsJob.open(name)
+        if job is None:
+            return True
+        try:
+            return job.drain() if recover else job.active() == 0
+        finally:
+            job.close()
+    if kind == 'linux-gated' and not pid:
+        # The launcher cannot execute the command before durable registration.
+        return os.name != 'nt'
+    if os.name != 'nt' and isinstance(pid, int) and pid > 0 and identity:
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        if boot != identity['boot_id']:
+            return True
+        if linux_group_live(pid) is False:
+            return True
+        if recover and linux_identity(pid) == identity:
+            return _drain_group(pid, identity, grace=0)
+    return False
+
+
+def scan_processes(registry, active_owners=(), recover=False):
+    """Return unresolved records, including owner and cwd for scoped scheduling.
+
+    Never remove a record merely because a PID is gone on Windows. The named
+    Job is the evidence for the entire tree. Legacy/unknown records are retained.
+    """
     unresolved = []
-    for path in sorted(Path(registry).glob('*.json')):
-        try:
-            rec = read_json(path)
-        except FileNotFoundError:
-            # A running worker can finish and unlink its marker between glob
-            # and read. The absence of that marker is not a residual process.
-            continue
-        except (OSError, ValueError, TypeError):
-            unresolved.append(f'{path.name}: registro illeggibile')
-            continue
-        try:
-            if not isinstance(rec, dict):
-                raise TypeError('registro non è un oggetto')
-            if rec.get('owner') in active_owners:
+    with _registry_lock:
+        for path in sorted(Path(registry).glob('*.json')):
+            if path in _live_markers:
                 continue
-            pid = rec.get('pid')
-            identity = rec.get('identity')
-            if pid and identity and os.name != 'nt':
-                boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-                if boot != identity['boot_id'] or linux_group_live(pid) is False:
-                    path.unlink(missing_ok=True)
+            rec = {}
+            try:
+                rec = _retry_io(lambda: read_json(path))
+                if not isinstance(rec, dict):
+                    raise TypeError('registro non è un oggetto')
+                if rec.get('owner') in active_owners:
                     continue
-            unresolved.append(f"{path.name}: {rec.get('owner')} pid={pid or 'non registrato'}")
-        except (OSError, ValueError, KeyError, TypeError):
-            unresolved.append(f'{path.name}: registro illeggibile')
+                if _ended(rec, recover):
+                    _marker_remove(path)
+                    continue
+                reason = f"pid={rec.get('pid') or 'non registrato'}"
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError) as ex:
+                reason = f'registro non riconciliato: {ex}'
+            unresolved.append({'marker': path.name, 'owner': rec.get('owner') if isinstance(rec, dict) else None,
+                               'cwd': rec.get('cwd') if isinstance(rec, dict) else None, 'reason': reason})
     return unresolved
+
+
+def residual_processes(registry, active_owners=()):
+    return [f"{r['marker']}: {r['owner']} {r['reason']}" for r in scan_processes(registry, active_owners)]
+
+
+def confirm_ended(registry, marker, archive, who, reason):
+    """Operator attestation for old/unknown records only. Archive, never erase.
+    Refuse when OS evidence still shows a live group, PID or named Job.
+    """
+    if not isinstance(marker, str) or Path(marker).name != marker or not marker.endswith('.json') or not reason.strip():
+        raise ProcessRegistryError('Nome marker e motivo obbligatori')
+    path = Path(registry) / marker
+    with _registry_lock:
+        if path in _live_markers:
+            raise ProcessRegistryError('Processo ancora registrato dal coordinatore')
+        rec = _retry_io(lambda: read_json(path))
+        if not isinstance(rec, dict):
+            raise ProcessRegistryError('Registro non valido: serve ripristinare il file originale')
+        if rec.get('containment') in ('windows-job', 'linux-gated') and not _ended(rec, False):
+            raise ProcessRegistryError('Processo non dimostrato terminato: riconciliare il gruppo, non forzare')
+        pid = rec.get('pid')
+        if isinstance(pid, int) and pid > 0 and not _ended(rec):
+            from .util import pid_alive
+            if pid_alive(pid) or (os.name != 'nt' and linux_group_live(pid) is not False):
+                raise ProcessRegistryError('PID o gruppo ancora presente')
+        dst = Path(archive) / f'{stamp()}-{marker}'
+        # Archive the original record and attestation before removing it.
+        write_json(dst, {'record': rec, 'confirmed_by': who, 'reason': reason})
+        _marker_remove(path)
 
 
 @contextmanager
 def tracked_popen(command, **kwargs):
     scope = _process_scope.get()
     marker = None
-    if scope:
-        registry, owner, _ = scope
-        marker = registry / f'{uuid.uuid4().hex}.json'
-        write_json(marker, {'owner': owner, 'command': str(command[0]), 'pid': None})
+    job = None
+    proc = None
+    identity = None
+    registered = False
+    authorized = False
+    gated = bool(scope) or os.name == 'nt'
+    ident = uuid.uuid4().hex
+    rec = {'owner': scope[1] if scope else None, 'command': str(command[0]),
+           'cwd': str(kwargs.get('cwd') or Path.cwd()), 'pid': None,
+           'containment': 'windows-job' if os.name == 'nt' else 'linux-gated'}
+    if os.name == 'nt':
+        rec['job_name'] = 'Global\\Orchestrator-' + ident
     try:
+        if scope:
+            marker = scope[0] / (ident + '.json')
+            with _registry_lock:
+                _live_markers.add(marker)
+                _marker_write(marker, rec)
+        if os.name == 'nt':
+            from .windows_job import WindowsJob
+            job = WindowsJob.create(rec['job_name'])
+        null_input = kwargs.get('stdin') == subprocess.DEVNULL
+        if gated:
+            kwargs['stdin'] = subprocess.PIPE
+            launcher = str(Path(__file__).with_name('process_launcher.py').resolve())
+            command = [sys.executable, '-I', '-S', launcher, 'null' if null_input else 'pipe', *command]
         proc = subprocess.Popen(command, **kwargs)
-    except Exception:
+        if job:
+            job.assign(proc)
+            proc._orch_job = job
+        elif scope:
+            identity = linux_identity(proc.pid)
+            if identity is None:
+                raise ProcessRegistryError('Identità del processo non verificabile prima del lancio')
         if marker:
-            marker.unlink(missing_ok=True)
-        raise
-    try:
-        if marker:
-            write_json(marker, {'owner': owner, 'command': str(command[0]), 'pid': proc.pid,
-                                'identity': linux_identity(proc.pid)})
+            rec.update(pid=proc.pid, identity=identity)
+            _marker_write(marker, rec)
+        registered = True
+        if gated:
+            # Set the flag before writing: an exception after a partial write
+            # must be treated as potentially authorised, not as a pending spawn.
+            authorized = True
+            proc.stdin.write(b'\x01')
+            proc.stdin.flush()
+            if null_input:
+                proc.stdin.close()
+                proc.stdin = None
         yield proc
+    except OSError as ex:
+        if not registered:
+            raise ProcessRegistryError(f'Preparazione registro/processo: {ex}') from ex
+        raise
     finally:
-        if proc.poll() is None:
-            kill_tree(proc)
-            proc.wait()
-        if marker:
-            if os.name != 'nt' and linux_group_live(proc.pid):
-                # A normal command may not leave background workers on a clone.
-                raise OrchestratorError(f'Processi residui nel gruppo {proc.pid}: registro conservato')
-            marker.unlink(missing_ok=True)
+        ended = proc is None
+        cleanup_error = None
+        try:
+            if proc is not None:
+                if not authorized and gated and proc.stdin:
+                    proc.stdin.close()  # EOF without permit, trusted launcher exits
+                if proc.poll() is None:
+                    kill_tree(proc)
+                    proc.wait(timeout=5)
+                if job:
+                    ended = job.drain()
+                elif scope:
+                    ended = _drain_group(proc.pid, identity)
+                else:
+                    ended = True
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            cleanup_error = ex
+        finally:
+            if job:
+                job.close()
+            if marker:
+                with _registry_lock:
+                    try:
+                        if ended:
+                            _marker_remove(marker)
+                    except OSError:
+                        # Process has ended. Next scan can retry removing evidence;
+                        # don't replace the command's successful/timeout result.
+                        pass
+                    finally:
+                        _live_markers.discard(marker)
+        if not ended:
+            raise ProcessRegistryError(f'Processo/gruppo non terminato: {rec.get("pid")} ({cleanup_error or "attesa scaduta"}); registro conservato')
 
 
 class CommandNotFound(OrchestratorError):
@@ -175,18 +353,20 @@ def resolve_command(args):
 
 
 def kill_tree(proc):
-    if proc.poll() is not None:
+    job = getattr(proc, '_orch_job', None)
+    if job is not None:
+        job.terminate()
         return
     if os.name == 'nt':
-        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if proc.poll() is None:
+            # Only fallback for a gated launcher which has not received permit.
+            proc.kill()
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
-            try:
+            if proc.poll() is None:
                 proc.kill()
-            except ProcessLookupError:
-                pass
 
 
 def run_process(args, cwd, log_dir, label, *, stdin_text=None, timeout=900, env=None,
