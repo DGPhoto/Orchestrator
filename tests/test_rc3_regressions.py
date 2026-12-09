@@ -62,7 +62,7 @@ class ReviewRegressions(Env):
         self.assertEqual(svc.store.task('T1')['status'], 'DONE')
         self.assertEqual(len(self.prompts('review')), 1)
 
-    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux process group crash test')
+    @unittest.skipUnless(os.name == 'nt' or sys.platform.startswith('linux'), 'Linux/Windows process containment')
     def test_h02_real_crash_during_validation(self):
         marker = self.root / 'validator.pid'
         cfg = self.project()
@@ -74,40 +74,53 @@ class ReviewRegressions(Env):
                                  'start', '--approve-plan', '--as', 'op'], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         pid = None
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 90
             while not marker.exists() and time.monotonic() < deadline:
+                self.assertIsNone(proc.poll(), 'coordinator died before validation')
                 time.sleep(.05)
             self.assertTrue(marker.exists(), 'validation was not reached')
+            deadline = time.monotonic() + 5
+            while not marker.read_text().strip() and time.monotonic() < deadline:
+                time.sleep(.025)
             pid = int(marker.read_text())
             proc.kill()
-            proc.wait()
-            with self.assertRaisesRegex(StartupRefused, 'Processi precedenti non riconciliati'):
-                Service(self.instance, clock=self.clock, inline=True, echo=False).start()
-            os.killpg(pid, signal.SIGKILL)
-            from orchestrator.core.procs import linux_group_live
-            deadline = time.monotonic() + 5
-            while linux_group_live(pid) and time.monotonic() < deadline:
-                time.sleep(.05)
+            proc.wait(timeout=10)
             svc = self.service(approve=False)
+            self.assertFalse(svc.svc.get('process_holds'))
+            self.assertFalse(svc.svc.get('safe_mode'))
             self.assertEqual(svc.store.task('T1')['step'], 'publish')
             self.assertEqual(svc.store.task('T1')['status'], 'READY')
             self.assertFalse(svc.store.task('T1')['validation_ok'])
+            from orchestrator.core.procs import linux_group_live
+            from orchestrator.core.util import pid_alive
+            self.assertFalse(pid_alive(pid) if os.name == 'nt' else linux_group_live(pid))
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait()
-            if pid:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                proc.wait(timeout=10)
+            if pid and os.name != 'nt':
+                from orchestrator.core.procs import linux_group_live
+                if linux_group_live(pid):
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_h02_pending_spawn_marker_fails_closed(self):
+        # Legacy pending records did not use a launch gate: they cannot be
+        # discarded automatically. Hold the task, not the whole service.
         svc = self.service()
         svc.release()
         write_json(svc.process_registry/'pending.json', {'owner': 'T1', 'pid': None})
-        with self.assertRaisesRegex(StartupRefused, 'Processi precedenti non riconciliati'):
-            self.service(approve=False)
+        svc = self.service(approve=False)
+        self.assertIn('T1', svc._process_holds)
+        self.assertFalse(svc.svc.get('safe_mode'))
+        self.run_ticks(svc, 2)
+        self.assertFalse(self.prompts('code'))
+        result = self.control(svc, 'processes-reconcile', marker='pending.json', reason='test: no payload spawned')
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(svc._process_holds)
+        self.assertTrue(list((svc.store.state_dir / 'processes-reconciled').glob('*.json')))
 
     def test_h02_residual_marker_not_hidden_by_unrelated_active_job(self):
         from orchestrator.core.procs import residual_processes

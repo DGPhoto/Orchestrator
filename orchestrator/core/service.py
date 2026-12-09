@@ -22,7 +22,7 @@ from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, Se
 from .plan import (ancestors, compare_revisions, delta, plan_hash, plan_text, priority_rank, task_conflicts,
                    tasks_by_id, validate_plan, with_scope_added)
 from .questions import OPEN, Questions
-from .procs import process_scope, residual_processes
+from .procs import (ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
 from .reports import dashboard_html, progress_md, write_tolerant
 from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
                        TEMPORARILY_UNAVAILABLE, Services)
@@ -92,6 +92,8 @@ class Service:
         self._acct = queue.SimpleQueue()  # contatori dai thread dei passi: li applica solo il thread principale
         self._plock = ProcessLock(self.instance / 'instance.lock')
         self.process_registry = self.store.state_dir / 'processes'
+        self._process_holds = {}
+        self._unknown_processes = []
 
     def save_svc(self):
         # Solo il thread principale modifica self.svc; i thread dei passi accodano i contatori (review rc2).
@@ -173,10 +175,14 @@ class Service:
             w['start'] = self.clock.now()
         return w
 
+    def approval_key(self, task, approval):
+        rev = (self.svc.get('plan') or {}).get('rev')
+        return json.dumps([rev, task['id'], approval['id'], approval.get('stage', 'start')], separators=(',', ':'))
+
     def missing_approvals(self, task, stage):
         got = self.store.get('approvals.json', {})
         return [a['id'] for a in task.get('approval_required', []) if a.get('stage', 'start') == stage
-                and a['id'] not in got]
+                and self.approval_key(task, a) not in got]
 
     def record_progress(self, task, t):
         self._last_report = 0.0
@@ -312,11 +318,18 @@ class Service:
         if j:
             self.log.warn('PLAN', 'Installazione del piano interrotta: completamento dal journal', event='plan_recover')
             self._complete_plan_journal(j)
+        self.recover_tasks()
+
+    def recover_tasks(self, only=None):
         for tid, t in self.store.tasks().items():
+            if tid in self.jobs or tid in self._process_holds or self._unknown_processes or (only is not None and tid not in only):
+                continue
             pidf = self.store.state_dir / 'pids' / f'{tid}.json'
             if t.get('job'):
-                pid = read_json(pidf, {}).get('pid') if pidf.exists() else t['job'].get('pid')
-                if not t['job'].get('process_registry') and pid and pid_alive(pid):
+                pid = None
+                if not t['job'].get('process_registry'):
+                    pid = read_json(pidf, {}).get('pid') if pidf.exists() else t['job'].get('pid')
+                if pid and pid_alive(pid):
                     self.block(t, 'technical', f"Processo dell'agente ancora attivo (pid {pid}) da una sessione interrotta: verificarlo", {})
                     continue
                 step = t['job'].get('step')
@@ -327,6 +340,76 @@ class Service:
                 self.store.save_task(t)
                 self.log.warn('TASK', f'{tid}: passo {step} interrotto da un arresto anomalo; si riprende dal punto sicuro (lavoro parziale conservato)',
                               task=tid, event='recovered')
+
+    def refresh_process_holds(self, recover=False):
+        old = set(self._process_holds)
+        previous = self.svc.get('process_holds')
+        had_unknown = bool(self._unknown_processes)
+        records = scan_processes(self.process_registry, set(self.jobs), recover=recover)
+        holds, unknown = {}, []
+        for rec in records:
+            if rec['owner'] and self.task(rec['owner']):
+                holds.setdefault(rec['owner'], []).append(rec)
+            else:
+                unknown.append(rec)
+        self._process_holds, self._unknown_processes = holds, unknown
+        self.svc['process_holds'] = records
+        for tid, recs in holds.items():
+            if not any(q.get('kind') == 'process_recovery' for q in self.questions.open_for(tid)):
+                q, new = self.questions.ask(task=tid, recipient=self.config.route_question('technical'),
+                    kind='process_recovery', problem=f'{tid}: processi precedenti non riconciliati',
+                    context='; '.join(r['marker'] + ': ' + r['reason'] for r in recs),
+                    recommendation='Attendere la terminazione o usare processes reconcile; non modificare i file di stato.',
+                    consequences='Il task e le attività in conflitto restano sospesi; ripresa automatica quando il registro è pulito.')
+                if new:
+                    self.log.warn('PROCESS', f'{tid}: attesa riconciliazione ({q["id"]})', task=tid, event='process_hold')
+        for q in self.questions.items(OPEN):
+            if q.get('kind') == 'process_recovery' and q.get('task') not in holds:
+                self.questions.withdraw(q['id'], 'Processi riconciliati automaticamente')
+        if unknown:
+            self.enter_safe_mode('Processi non riconciliati (proprietario o clone sconosciuto): ' + '; '.join(r['marker'] for r in unknown), cause='processes')
+        mode = self.svc.get('safe_mode') or {}
+        if not unknown and mode.get('cause') == 'processes':
+            self.svc['safe_mode'] = None
+            self.log.info('PROCESS', 'Registro riconciliato: modalità protetta terminata', event='safe_mode_cleared')
+        if not unknown and (old - set(holds) or had_unknown):
+            self.recover_tasks(None if had_unknown else old - set(holds))
+        # Never clear unrelated audit/plan/answer failures as a side effect.
+        if records != previous or old != set(holds) or had_unknown != bool(unknown):
+            self.save_svc()
+
+    def process_conflict(self, task):
+        if task['id'] in self._process_holds:
+            return True
+        for tid, recs in self._process_holds.items():
+            other = self.task(tid)
+            if not other or other['repository'] != task['repository']:
+                continue
+            if task_conflicts(task, other):
+                return True
+            # A residual on an integration/reports clone can affect all tasks
+            # in the repository. Unknown legacy cwd is treated conservatively.
+            root = self.pipeline.task_dir(tid).resolve()
+            for rec in recs:
+                if not rec.get('cwd') or not Path(rec['cwd']).resolve().is_relative_to(root):
+                    return True
+        return False
+
+    def replay_answer(self):
+        if self.svc.get('answer_journal_error') or self._unknown_processes:
+            return None
+        try:
+            pending = self.store.get('answer-journal.json', None)
+            if not pending:
+                return
+            q = self.questions.get(pending['args']['question'])
+            if q and any(self.task(tid) and self.process_conflict(self.task(tid)) for tid in q.get('blocked_tasks') or []):
+                return
+            return self._complete_answer(pending['who'], pending['args'])
+        except Exception as ex:
+            self.svc['answer_journal_error'] = str(ex) or type(ex).__name__
+            self.enter_safe_mode('Journal risposta da riconciliare: ' + self.svc['answer_journal_error'], cause='answer')
+            self.save_svc()
 
     def start(self, approve_plan_by=None):
         """Avvio del servizio. Il primo piano si installa solo con l'approvazione esplicita di un responsabile."""
@@ -339,19 +422,15 @@ class Service:
             self.log.info('ORCHESTRATOR', f'Avvio servizio, progetto {self.config.project_id}, pid {os.getpid()}', event='start',
                           config=self.config.redacted())
             controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
-            unresolved = residual_processes(self.process_registry)
-            if unresolved:
-                raise StartupRefused('Processi precedenti non riconciliati: ' + '; '.join(unresolved))
+            self.refresh_process_holds(recover=True)
             with process_scope(self.process_registry, '_recovery'):
                 self.recover()
             if self.plan is not None:
                 self.verify_installed_plan()
             elif self.svc.get('plan'):
                 raise StartupRefused('Piano installato mancante: ripristinare lo stato, non reinstallare')
-            pending_answer = self.store.get('answer-journal.json', None)
-            if pending_answer:
-                with process_scope(self.process_registry, '_answer'):
-                    self._complete_answer(pending_answer['who'], pending_answer['args'])
+            with process_scope(self.process_registry, '_answer'):
+                self.replay_answer()
             if self.plan is None:
                 source = self.instance / 'plan.json'
                 if not approve_plan_by:
@@ -434,10 +513,10 @@ class Service:
         self.drain_accounting()
         self.reap()  # prima gli esiti, poi i comandi: le modifiche del piano trovano il punto sicuro (review rc1, M1)
         self.drain_accounting()
-        pending_answer = self.store.get('answer-journal.json', None)
-        if pending_answer:
-            self._complete_answer(pending_answer['who'], pending_answer['args'])
+        self.refresh_process_holds()
+        self.replay_answer()
         self.process_control()
+        self.refresh_process_holds()
         self.store.tasks()  # aggiorna l'elenco dei file illeggibili prima di qualsiasi decisione
         if self.store.corrupt:
             self.enter_safe_mode('File di stato illeggibili: ' + ', '.join(sorted(self.store.corrupt))[:300])
@@ -448,10 +527,7 @@ class Service:
         elif (self.svc.get('safe_mode') or {}).get('automatic') and self.svc['safe_mode'].get('audit'):
             self.svc['safe_mode'] = None
             self.log.info('ORCHESTRATOR', 'Registro di nuovo scrivibile: modalità protetta automatica terminata', event='safe_mode_cleared')
-        unresolved = residual_processes(self.process_registry, set(self.jobs))
-        if unresolved:
-            self.enter_safe_mode('Processi non riconciliati: ' + '; '.join(unresolved))
-        if not self.stopping and not self.svc.get('paused') and not self.svc.get('safe_mode'):
+        if not self.stopping and not self.svc.get('paused') and not self.svc.get('safe_mode') and not self.svc.get('answer_journal_error') and not self._unknown_processes:
             try:
                 self.verify_installed_plan()
             except (OrchestratorError, OSError, ValueError, TypeError) as ex:
@@ -506,6 +582,9 @@ class Service:
         """(soddisfatte, motivo). Il codice delle dipendenze deve essere nella base del task."""
         reasons = []
         for d in task.get('depends_on', []):
+            if d in self._process_holds:
+                reasons.append(f'{d}: processi da riconciliare')
+                continue
             ds = states.get(d)
             dt = self.task(d)
             if dt and dt.get('status') == 'manual':
@@ -535,6 +614,8 @@ class Service:
         """Stato leggibile e motivo per ogni task, anche non avviato."""
         s = states.get(task['id'])
         st = task.get('status', 'approved')
+        if task['id'] in self._process_holds:
+            return BLOCKED_TECHNICAL, 'Processi da riconciliare (ripresa automatica)'
         if s and s.get('status') == DONE:
             return DONE, f"integrato {(s.get('integrated_sha') or '')[:12]}"
         if st == 'suspended' or (s and s.get('status') == SUSPENDED):
@@ -610,6 +691,8 @@ class Service:
     def blocking_reason(self, task, s, step, states, anc, running_steps, workers):
         tid = task['id']
         rid, ib = task['repository'], task['integration_branch']
+        if self.process_conflict(task):
+            return ('conflict', 'Processi residui da riconciliare')
         if self.quarantined(rid, ib):
             return (WAITING_SERVICE, f'branch {ib} in quarantena')
         if not (s and s.get('integration_journal')):
@@ -702,6 +785,8 @@ class Service:
             job.outcome = ('ok', None)
         except (Interrupted, StopRequested) as ex:
             job.outcome = ('interrupted', ex)
+        except ProcessRegistryError as ex:
+            job.outcome = ('process_registry', ex)
         except (TaskBlocked, ServiceWait, ServiceHuman, BranchQuarantine) as ex:
             job.outcome = (type(ex).__name__, ex)
         except Exception as ex:  # nessun errore di un passo diventa un arresto del coordinatore
@@ -736,6 +821,16 @@ class Service:
         elif kind == 'interrupted':
             t['status'] = READY
             self.log.info('TASK', f'{tid}: {ex}', task=tid, event='interrupted')
+        elif kind == 'process_registry':
+            # Residual records hold the affected clone; if no record remains,
+            # repeated registry setup failures have a finite retry budget.
+            agent_ok = False
+            t['counters']['errors'] = t['counters'].get('errors', 0) + 1
+            self.log.warn('PROCESS', f'{tid}: {ex}', task=tid, event='process_registry_error')
+            if t['counters']['errors'] >= 3:
+                self.block(t, 'technical', str(ex), save=False)
+            else:
+                t['status'] = READY
         elif kind == 'TaskBlocked':
             self.block(t, ex.kind, ex.reason, ex.question, ex.category, save=False)
         elif kind == 'ServiceWait':
@@ -814,7 +909,7 @@ class Service:
     # ------------------------------------------------------------------ stato generale
     def update_status(self):
         prev = self.svc.get('status')
-        degraded = any(s['status'] in (REQUIRES_HUMAN, DISABLED) for s in self.services.data.values()) or bool(self.svc.get('quarantined'))
+        degraded = bool(self._process_holds) or any(s['status'] in (REQUIRES_HUMAN, DISABLED) for s in self.services.data.values()) or bool(self.svc.get('quarantined'))
         reason = ''
         if self.svc.get('safe_mode'):
             st, reason = SVC_SAFE_MODE, self.svc['safe_mode'].get('reason', '')
@@ -828,7 +923,7 @@ class Service:
         else:
             states = self.store.tasks()
             approved = [t for t in self.tasks() if t.get('status', 'approved') == 'approved']
-            remaining = [t for t in approved if (states.get(t['id']) or {}).get('status') != DONE]
+            remaining = [t for t in approved if t['id'] in self._process_holds or (states.get(t['id']) or {}).get('status') != DONE]
             if not remaining:
                 st, reason = SVC_WAITING_TASKS, 'tutte le attività autorizzate sono completate'
                 rev = (self.svc.get('plan') or {}).get('rev')
@@ -859,12 +954,12 @@ class Service:
                 self.services.save()
                 self.notify('service_requires_human', f"wait:{sid}:{s.get('since')}", f'{sid} in attesa da oltre {alarm_h} ore: {s.get("reason")}')
 
-    def enter_safe_mode(self, reason, automatic=False):
+    def enter_safe_mode(self, reason, automatic=False, cause=None):
         if self.svc.get('safe_mode'):
             return
         for job in self.jobs.values():
             job.cancel.set()
-        self.svc['safe_mode'] = {'reason': reason, 'since': iso(self.clock.now()), 'automatic': automatic, 'audit': automatic}
+        self.svc['safe_mode'] = {'reason': reason, 'since': iso(self.clock.now()), 'automatic': automatic, 'audit': automatic, 'cause': cause}
         self.log.critical('ORCHESTRATOR', f'MODALITÀ PROTETTA: {reason}. Nessuna nuova operazione sui repository', event='safe_mode')
         self.notify('safe_mode', f'safe:{reason}', f'Modalità protetta: {reason}')
 
@@ -963,8 +1058,8 @@ class Service:
         cfg = self.config
         if who not in cfg.data['governance']['humans']:
             return {'ok': False, 'error': f'identità sconosciuta: {who}'}
-        if self.svc.get('safe_mode') and cmd not in ('pause', 'resume', 'stop', 'safe-mode-clear', 'answer'):
-            return {'ok': False, 'error': 'modalità protetta: sono ammessi solo pause, resume, stop, answer e safe-mode-clear'}
+        if (self.svc.get('safe_mode') or self._unknown_processes or self.svc.get('answer_journal_error')) and cmd not in ('pause', 'resume', 'stop', 'safe-mode-clear', 'answer', 'processes-reconcile', 'answer-journal-reconcile'):
+            return {'ok': False, 'error': 'modalità protetta: sono ammessi i comandi di arresto e riconciliazione'}
         op = cfg.is_operator(who)
 
         def need(cond, what):
@@ -982,9 +1077,40 @@ class Service:
             need(op, 'operatore')
             self.request_stop(who, bool(a.get('now')))
             return {'ok': True}
+        if cmd == 'processes-reconcile':
+            need(op, 'operatore')
+            # Reconciliation never scans/terminates active worker trees.
+            if self.jobs:
+                return {'ok': False, 'error': 'Attendere la fine dei passi in corso'}
+            if a.get('marker'):
+                confirm_ended(self.process_registry, a['marker'], self.store.state_dir / 'processes-reconciled', who, a.get('reason', ''))
+            self.refresh_process_holds(recover=True)
+            return {'ok': True, 'message': f"{len(self.svc.get('process_holds', []))} registri ancora da riconciliare"}
+        if cmd == 'answer-journal-reconcile':
+            need(op, 'operatore')
+            if not self.svc.get('answer_journal_error') or self.jobs or self._unknown_processes:
+                return {'ok': False, 'error': 'Nessun journal in errore o processi ancora in corso'}
+            if not (a.get('reason') or '').strip():
+                return {'ok': False, 'error': 'motivo obbligatorio'}
+            path = self.store.state_dir / 'answer-journal.json'
+            if a.get('action') == 'archive':
+                dst = self.store.state_dir / 'answer-journal-reconciled' / f'{stamp()}.json'
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if path.exists():
+                    os.replace(path, dst)
+            elif a.get('action') != 'retry':
+                return {'ok': False, 'error': 'azione non valida'}
+            self.svc.pop('answer_journal_error', None)
+            if (self.svc.get('safe_mode') or {}).get('cause') == 'answer':
+                self.svc['safe_mode'] = None
+            self.log.warn('QUESTIONS', f"Riconciliazione journal da {who}: {a['action']} ({a['reason']})", event='answer_reconcile')
+            self.save_svc()
+            if a.get('action') == 'retry':
+                self.replay_answer()
+            return {'ok': not bool(self.svc.get('answer_journal_error')), 'message': 'Journal riconciliato' if not self.svc.get('answer_journal_error') else 'Journal ancora in errore'}
         if cmd == 'safe-mode-clear':
             need(op, 'operatore')
-            if self.jobs or residual_processes(self.process_registry):
+            if self.jobs or residual_processes(self.process_registry) or self.svc.get('answer_journal_error'):
                 return {'ok': False, 'error': 'Processi in corso o da riconciliare'}
             self.svc['safe_mode'] = None
             self.log.info('ORCHESTRATOR', f'Modalità protetta terminata da {who}', event='safe_mode_cleared')
@@ -993,13 +1119,20 @@ class Service:
             return self.cmd_answer(who, a)
         if cmd == 'approve':
             ap_id = a['id']
-            roles = {ap['role'] for t in self.tasks() for ap in t.get('approval_required', []) if ap['id'] == ap_id}
-            need(roles and any(cfg.human_has_role(who, r) for r in roles), f'approvazione {ap_id} ({", ".join(roles) or "inesistente"})')
+            matches = [(t, ap) for t in self.tasks() for ap in t.get('approval_required', [])
+                       if ap['id'] == ap_id and (not a.get('task') or t['id'] == a['task'])
+                       and (not a.get('stage') or ap.get('stage', 'start') == a['stage'])]
+            if len(matches) != 1:
+                return {'ok': False, 'error': 'Approvazione inesistente o ambigua: specificare --task e --stage'}
+            t, ap = matches[0]
+            need(cfg.human_has_role(who, ap['role']), f"approvazione {ap_id} ({ap['role']})")
             got = self.store.get('approvals.json', {})
-            got[ap_id] = {'by': who, 'at': iso(self.clock.now()), 'note': a.get('note', '')}
+            key = self.approval_key(t, ap)
+            got[key] = {'by': who, 'at': iso(self.clock.now()), 'note': a.get('note', ''),
+                        'task': t['id'], 'stage': ap.get('stage', 'start'), 'revision': self.svc['plan']['rev']}
             self.store.put('approvals.json', got)
-            self.log.info('GOVERNANCE', f'Approvazione {ap_id} registrata da {who}', event='approval')
-            self.notify('question', f'approval:{ap_id}', f'Approvazione {ap_id} registrata a nome di {who}: se non è stata data, fermare il servizio')
+            self.log.info('GOVERNANCE', f'Approvazione {ap_id} per {t["id"]} registrata da {who}', event='approval')
+            self.notify('question', f'approval:{key}', f'Approvazione {ap_id} per {t["id"]} registrata a nome di {who}')
             return {'ok': True}
         if cmd in ('plan-apply', 'scope-add', 'priority-set', 'task-suspend', 'task-reactivate'):
             need(cfg.can_approve_plan(who), 'modifica del piano')
@@ -1050,16 +1183,23 @@ class Service:
         if not (self.config.human_has_role(who, q['recipient']) or who == q['recipient'] or self.config.is_operator(who)):
             return {'ok': False, 'error': f"{who} non è il destinatario ({q['recipient']})"}
         affected = set(q.get('blocked_tasks') or [])
+        if q.get('kind') == 'process_recovery' or self._unknown_processes or any(self.task(tid) and self.process_conflict(self.task(tid)) for tid in affected):
+            return {'ok': False, 'error': 'Processi da riconciliare prima della risposta'}
         if affected & set(self.jobs):
             self._held |= affected
             return {'ok': True, 'deferred': True}
         if self.store.get('answer-journal.json', None):
             return {'ok': False, 'error': 'Risposta precedente da riconciliare con riavvio'}
         self.store.put('answer-journal.json', {'who': who, 'args': a})
-        return self._complete_answer(who, a)
+        result = self.replay_answer()
+        if self.svc.get('answer_journal_error'):
+            return {'ok': False, 'error': self.svc['answer_journal_error']}
+        return result or {'ok': True, 'message': 'Risposta in attesa di riconciliazione'}
 
     def _complete_answer(self, who, a):
         q = self.questions.get(a['question'])
+        if q is None:
+            raise OrchestratorError(f'Domanda del journal inesistente: {a["question"]}')
         if q['status'] == OPEN:
             self.questions.answer(q['id'], who, a['text'])
         self.log.info('QUESTIONS', f"Risposta a {q['id']} registrata da {who}", task=q.get('task'), event='answer')
@@ -1126,6 +1266,8 @@ class Service:
             return {'ok': False, 'error': '; '.join(errors)[:3000]}
         d = delta(self.plan, new)
         touched = set(d['changed']) | set(d['removed'])
+        if touched & set(self._process_holds):
+            return {'ok': False, 'error': 'Riconciliare i processi prima di modificare i task coinvolti'}
         if touched & set(self.jobs):
             self._held |= touched  # nessun nuovo passo per questi task finché la modifica non è applicata
             return {'ok': True, 'deferred': True}
@@ -1142,6 +1284,8 @@ class Service:
         return {'ok': True, 'message': f"revisione {self.svc['plan']['rev']}", 'warnings': warnings}
 
     def cmd_integration_accept(self, who, a):
+        if any(self.task(tid)['repository'] == a['repo'] for tid in self._process_holds):
+            return {'ok': False, 'error': 'Processi del repository da riconciliare'}
         lk = self.pipeline.clone_lock(self.pipeline.integration_dir(a['repo'], a['branch']))
         if not lk.acquire(blocking=False):
             return {'ok': False, 'error': 'clone di integrazione occupato da un passo in corso: riprovare'}

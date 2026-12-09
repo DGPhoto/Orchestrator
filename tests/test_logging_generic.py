@@ -177,7 +177,7 @@ class Adapters(unittest.TestCase):
             for mode, kind in (('ok', 'ok'), ('limit', 'quota'), ('credit', 'credit')):
                 a = make_adapter('c', {'adapter': 'claude-code', 'command': [sys.executable, str(stub), mode], 'input': 'stdin'}, env)
                 r = a.run('code', 'p', d, d / f'job-{mode}')
-                self.assertEqual(r.kind, kind)
+                self.assertEqual(r.kind, kind, f"exit={r.exit_code}; detail={r.detail!r}; stderr={Path(r.stderr_path).read_text(encoding='utf-8', errors='replace') if r.stderr_path else ''}")
                 if mode == 'ok':
                     self.assertEqual(r.cost_usd, 0.12)
                     self.assertEqual(r.session_id, 's1')

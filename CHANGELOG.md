@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.0-rc4
+
+- F1/F3: gate payload launch on durable registration; Windows named Job Objects track and terminate the complete process tree. Recover previous verified groups/Jobs automatically, hold ambiguous task-local records and add authenticated reconciliation.
+- F2: drain Linux process groups with a bounded grace period before cleanup; keep successful and timeout outcomes intact when cleanup succeeds. Clear process-caused safe mode once reconciled.
+- F6: serialize process-marker I/O, skip in-memory live markers and retry transient sharing violations.
+- F4: persist answer-journal replay failures without entering a supervisor restart loop; provide explicit retry/archive commands.
+- F5: bind human approvals to task, stage and installed revision.
+- F7: expose detailed adapter-test failure diagnostics; original Windows-only intermittent failure remains to be reproduced.
+- Extend the real coordinator-crash test to Windows and add process lifecycle and recovery regressions. Native Windows and real agent CLI validation remain pending.
+
 ## 3.0.0-rc3
 
 - Bind validation and review to the task mandate as well as candidate SHA.
