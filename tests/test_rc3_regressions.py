@@ -118,6 +118,17 @@ class ReviewRegressions(Env):
         self.assertEqual(len(unresolved), 1)
         self.assertIn('T1', unresolved[0])
 
+    def test_h02_worker_marker_removed_during_scan_is_not_residual(self):
+        from orchestrator.core.procs import residual_processes
+        svc = self.service()
+        marker = svc.process_registry/'finishing.json'
+        write_json(marker, {'owner': 'T1', 'pid': None})
+        def finish(path):
+            path.unlink()
+            return read_json(path)
+        with patch('orchestrator.core.procs.read_json', side_effect=finish):
+            self.assertEqual(residual_processes(svc.process_registry, {'T1'}), [])
+
     def dispatch_with_held_workers(self, overlap, budget):
         cfg = self.project()
         cfg['workers']['development'] = 2

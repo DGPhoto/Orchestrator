@@ -65,6 +65,16 @@ def residual_processes(registry, active_owners=()):
     for path in sorted(Path(registry).glob('*.json')):
         try:
             rec = read_json(path)
+        except FileNotFoundError:
+            # A running worker can finish and unlink its marker between glob
+            # and read. The absence of that marker is not a residual process.
+            continue
+        except (OSError, ValueError, TypeError):
+            unresolved.append(f'{path.name}: registro illeggibile')
+            continue
+        try:
+            if not isinstance(rec, dict):
+                raise TypeError('registro non è un oggetto')
             if rec.get('owner') in active_owners:
                 continue
             pid = rec.get('pid')
@@ -72,7 +82,7 @@ def residual_processes(registry, active_owners=()):
             if pid and identity and os.name != 'nt':
                 boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
                 if boot != identity['boot_id'] or linux_group_live(pid) is False:
-                    path.unlink()
+                    path.unlink(missing_ok=True)
                     continue
             unresolved.append(f"{path.name}: {rec.get('owner')} pid={pid or 'non registrato'}")
         except (OSError, ValueError, KeyError, TypeError):

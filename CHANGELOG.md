@@ -9,8 +9,10 @@
 - Preserve service disable and quota state, expose budget waits, reject duplicate branches.
 - Confirm migration scope changes and preserve relevant quota state; revalidate unintegrated candidates.
 - Propagate cancellation and timeouts, guard promotions in safe mode.
-- Add 23 regression tests.
+- Add 24 regression tests.
 
 ## 3.0.0-rc2
 
 Generic engine and adapters imported from the original release candidate for comparison. Not an approved release.
+
+- Handle worker process markers disappearing normally during a concurrent registry scan.
