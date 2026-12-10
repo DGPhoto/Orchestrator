@@ -416,10 +416,15 @@ class Service:
             self.enter_safe_mode('Journal risposta da riconciliare: ' + self.svc['answer_journal_error'], cause='answer')
             self.save_svc()
 
-    def start(self, approve_plan_by=None):
+    def start(self, approve_plan_by=None, recover_only=False):
         """Avvio del servizio. Il primo piano si installa solo con l'approvazione esplicita di un responsabile."""
         self.acquire()
         try:
+            if recover_only:
+                from .recovery import recovery_denial
+                denial = recovery_denial(self.instance)
+                if denial:
+                    raise StartupRefused('Automatic restart refused: ' + denial)
             self.svc.update(pid=os.getpid(), started=self.clock.now(), stop_requested=False, stopped_by_operator=False,
                             status=SVC_IDLE)
             self.svc.setdefault('counters', {})

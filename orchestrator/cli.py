@@ -182,6 +182,7 @@ def main(argv=None):
         sp.add_argument('--as', dest='who', required=required, help='identità dell\'operatore (governance.humans)')
 
     sp = sub.add_parser('start')
+    sp.add_argument('--recover-only', action='store_true')
     sp.add_argument('--approve-plan', action='store_true')
     who(sp, False)
     sp = sub.add_parser('supervise')
@@ -283,7 +284,9 @@ def main(argv=None):
                 print(f'Configurazione o stato non leggibile: {ex}', file=sys.stderr)
                 return EXIT_CONFIG
             try:
-                svc.start(a.who if a.approve_plan else None)
+                if a.recover_only and a.approve_plan:
+                    p.error('--recover-only cannot install a plan')
+                svc.start(a.who if a.approve_plan else None, recover_only=a.recover_only)
             except InstanceBusy as ex:
                 print(ex, file=sys.stderr)
                 return EXIT_BUSY
