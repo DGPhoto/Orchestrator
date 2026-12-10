@@ -242,6 +242,11 @@ class Service:
                 t.update(verdict=None, last_review=None, validation=[], validation_ok=False,
                          gate_mandate=None, validation_mandate=None, agent_status=None,
                          step=STEP_DEVELOP, mandate_changed=True, feedback='Mandato modificato: rivalutare il lavoro esistente secondo i nuovi requisiti.')
+                # A genuinely changed, operator-approved mandate requires new
+                # work, not reinterpretation of an old answer. Evidence and
+                # partial files remain on disk.
+                t.pop('protocol_recovery', None)
+                t['counters']['protocol_errors'] = 0
                 if t.get('blocked'):
                     t['blocked']['resume_step'] = STEP_DEVELOP
                 self.store.save_task(t)
@@ -462,6 +467,7 @@ class Service:
     # ------------------------------------------------------------------ ciclo principale
     def run_forever(self):
         loop = float(self.config.data['monitoring']['loop_seconds'])
+        interrupted = False
         try:
             while True:
                 self.tick()
@@ -469,15 +475,13 @@ class Service:
                     break
                 self.clock.sleep(loop)
         except KeyboardInterrupt:
-            self.log.warn('ORCHESTRATOR', 'Interruzione da tastiera: arresto controllato', event='keyboard_stop')
-            self.request_stop('console', now=False)
-            for job in list(self.jobs.values()):
-                if job.thread:
-                    job.thread.join()
-            self.reap()
+            # An OS/console interrupt is not an authenticated operator STOP.
+            # Cancel safely and preserve work; allow the supervisor to recover.
+            interrupted = not self.stopping
+            self.log.warn('ORCHESTRATOR', 'Interruzione esterna da tastiera, non STOP autorizzato', event='keyboard_interrupt')
         finally:
             self.shutdown()
-        return EXIT_STOPPED
+        return EXIT_CRASH if interrupted else EXIT_STOPPED
 
     def shutdown(self):
         # Do not release the instance lock while worker threads still own clones.
@@ -1219,7 +1223,7 @@ class Service:
                 t['last_block'] = t.get('blocked')
                 t['step'] = (t.get('blocked') or {}).get('resume_step') or t.get('step') or STEP_DEVELOP
                 t['blocked'] = None
-                for k in ('stalls', 'no_change', 'validation_failures', 'agent_errors', 'fix_rounds', 'regates', 'errors'):
+                for k in ('stalls', 'no_change', 'validation_failures', 'agent_errors', 'protocol_errors', 'fix_rounds', 'regates', 'errors'):
                     t['counters'][k] = 0
                 try:
                     if task:

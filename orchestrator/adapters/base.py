@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..core.procs import build_env, run_process
 from ..core.util import write_json
+from .protocol import (ProtocolError, normalize_code, normalize_review, schema_for, REVIEW_SCHEMA)
 
 # Esiti normalizzati
 OK, TIMEOUT, CANCELLED, QUOTA, RATE_LIMIT, TRANSIENT, AUTH, CREDIT, INVALID_OUTPUT, ERROR = (
@@ -18,15 +19,13 @@ OK, TIMEOUT, CANCELLED, QUOTA, RATE_LIMIT, TRANSIENT, AUTH, CREDIT, INVALID_OUTP
 TEMPORARY = (QUOTA, RATE_LIMIT, TRANSIENT)
 PERMANENT = (AUTH, CREDIT)
 
-REVIEW_SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['sha', 'verdict', 'report'],
-                 'properties': {'sha': {'type': 'string'}, 'verdict': {'type': 'string'}, 'report': {'type': 'string'}}}
-
 
 @dataclass
 class AgentResult:
     kind: str
     text: str = ''
     structured: dict = None
+    raw_structured: object = None
     exit_code: int = 0
     reset_at: float = None
     cost_usd: float = None
@@ -94,26 +93,6 @@ def parse_reset(text, now):
     return None
 
 
-def extract_json_object(text):
-    """Ultimo oggetto JSON valido presente nel testo (anche dentro un blocco ```json)."""
-    if not text:
-        return None
-    dec = json.JSONDecoder()
-    found = None
-    i = 0
-    while True:
-        i = text.find('{', i)
-        if i < 0:
-            break
-        try:
-            obj, end = dec.raw_decode(text, i)
-            if isinstance(obj, dict):
-                found = obj
-            i = end
-        except ValueError:
-            i += 1
-    return found
-
 
 class Adapter:
     """Adapter generico: comando configurato, prompt su stdin/file/argomento, testo su stdout.
@@ -136,7 +115,9 @@ class Adapter:
     def command(self, mode, files):
         args = []
         model = self.cfg.get('model')
-        cmd = self.cfg.get('commands', {}).get(mode) or self.cfg['command']
+        cmd = (self.cfg.get('commands', {}).get(mode)
+               or self.cfg.get('commands', {}).get(mode.removeprefix('recover_'))
+               or self.cfg['command'])
         for a in cmd:
             if a == '{model_args}':
                 if model:
@@ -159,26 +140,34 @@ class Adapter:
                 return kind
         return ERROR
 
+    def prepare_command(self, mode, files):
+        return self.command(mode, files)
+
     def parse_output(self, mode, stdout, files):
         """Testo dell'agente, oggetto strutturato (review), metadati."""
         text = stdout
         out = files.get('output_file')
         if out and Path(out).exists():
             text = Path(out).read_text(encoding='utf-8', errors='replace')
-        structured = extract_json_object(text) if mode == 'review' else None
-        return text, structured, {}
+        elif files.get('output_required'):
+            return text, None, {'invalid': 'File della risposta finale assente'}
+        return text, None, {}
 
     def run(self, mode, prompt, workdir, job_dir, timeout=None, cancel=None, on_start=None):
         job_dir = Path(job_dir)
         job_dir.mkdir(parents=True, exist_ok=True)
         now = self.clock.now() if self.clock else __import__('time').time()
+        schema = schema_for(mode)
         files = {'prompt_file': job_dir / 'prompt.md', 'output_file': job_dir / 'output.txt',
-                 'schema_file': job_dir / 'review-schema.json', 'workdir': Path(workdir)}
+                 'schema_file': job_dir / 'response-schema.json', 'schema_json': json.dumps(schema, separators=(',', ':')),
+                 'workdir': Path(workdir)}
         files['prompt_file'].write_text(prompt, encoding='utf-8')
-        write_json(files['schema_file'], REVIEW_SCHEMA)
+        write_json(files['schema_file'], schema)
         if files['output_file'].exists():
             files['output_file'].rename(job_dir / f'output.stale-{int(now)}.txt')
-        args = self.command(mode, files)
+        args = self.prepare_command(mode, files)
+        files['schema_requested'] = any(a in ('--json-schema', '--output-schema') or a.startswith(('--json-schema=', '--output-schema=')) for a in args)
+        files['output_required'] = any(a == '--output-last-message' or a.startswith('--output-last-message=') for a in args)
         stdin = prompt if self.cfg.get('input', 'stdin') == 'stdin' else None
         if self.cfg.get('input') == 'arg':
             import os
@@ -200,27 +189,42 @@ class Adapter:
             res.kind = TIMEOUT
             return res
         # Gli orari «fra N minuti» si contano dalla fine della sessione, non dall'inizio (review rc1, M4).
-        return self.finish(mode, r, files, res, now + r.duration)
+        return self.finish(mode.removeprefix('recover_'), r, files, res, now + r.duration)
 
     def finish(self, mode, r, files, res, now):
-        if r.returncode != 0:
-            res.kind = self.classify_failure(r.returncode, r.stdout, r.stderr)
-            res.detail = (r.stderr or r.stdout)[-2000:]
-            if res.kind in TEMPORARY:
-                res.reset_at = parse_reset(r.stderr + '\n' + r.stdout, now)
-            return res
-        text, structured, meta = self.parse_output(mode, r.stdout, files)
-        res.text, res.structured = text, structured
+        # Parse provider metadata even on nonzero exits: structured-output
+        # exhaustion is a protocol failure, not another coding assignment.
+        try:
+            text, structured, meta = self.parse_output(mode, r.stdout, files)
+        except (ValueError, TypeError) as ex:
+            text, structured, meta = r.stdout, None, {'invalid': str(ex)}
+        res.text = text if isinstance(text, str) else r.stdout
+        res.raw_structured = structured
         res.cost_usd = meta.get('cost_usd')
         res.session_id = meta.get('session_id')
         res.usage = meta.get('usage') or {}
-        if meta.get('is_error'):
-            res.kind = self.classify_failure(1, text, r.stderr)
-            res.detail = text[-2000:]
+        if r.returncode != 0 or meta.get('is_error'):
+            res.kind = self.classify_failure(r.returncode or 1, r.stdout, r.stderr)
+            res.detail = (r.stderr or res.text or r.stdout)[-2000:]
             if res.kind in TEMPORARY:
-                res.reset_at = parse_reset(text + '\n' + r.stderr, now)
+                res.reset_at = parse_reset(r.stderr + '\n' + r.stdout, now)
+            # Only an explicit provider schema-exhaustion result is a protocol
+            # error on failure. Do not reinterpret a crash/quota as DONE.
+            if res.kind == ERROR and meta.get('protocol_error'):
+                res.kind, res.detail = INVALID_OUTPUT, meta['protocol_error']
             return res
-        if mode == 'review' and not isinstance(structured, dict):
-            res.kind = INVALID_OUTPUT
-            res.detail = 'Output di review senza oggetto JSON {sha, verdict, report}'
+        try:
+            if meta.get('invalid') or meta.get('protocol_error'):
+                raise ProtocolError(meta.get('protocol_error') or str(meta['invalid']))
+            explicit = bool(meta.get('structured_present'))
+            if not explicit and structured is None:
+                from .protocol import protocol_object
+                structured = protocol_object(res.text, required=bool(files.get('schema_requested') or mode == 'review'),
+                                             field='status' if mode == 'code' else 'verdict')
+                res.raw_structured = structured
+                explicit = structured is not None
+            normalize = normalize_code if mode == 'code' else normalize_review
+            res.structured = normalize(res.text, structured, explicit=explicit)
+        except ProtocolError as ex:
+            res.kind, res.detail = INVALID_OUTPUT, str(ex)
         return res

@@ -39,7 +39,7 @@ def new_task_state(tid):
             'expected_head': None, 'candidate': None, 'agent_status': None, 'verdict': None,
             'last_review': None, 'report': '', 'validation': [], 'validation_ok': False,
             'counters': {'stalls': 0, 'no_change': 0, 'validation_failures': 0, 'fix_rounds': 0,
-                         'regates': 0, 'interrupted': 0},
+                         'regates': 0, 'interrupted': 0, 'protocol_errors': 0},
             'blocked': None, 'discarded': [], 'decisions': [], 'integrated_sha': None, 'job': None,
             'history': []}
 
