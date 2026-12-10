@@ -40,11 +40,10 @@ class Manager:
         self.path = self.directory / 'state.json'
         self.s = read(self.path, {'schema': 1, 'desired': 'STOPPED', 'phase': 'IDLE',
                                   'active': None, 'available': None, 'crashes': 0})
-        if self.s.get('schema') != 1 or self.s.get('phase') not in ('IDLE', 'ACTIVE', 'DRAIN', 'PROBATION', 'ABORT'):
+        if self.s.get('schema') != 1 or self.s.get('desired') not in ('RUN', 'STOPPED', 'MAINTENANCE') or self.s.get('phase') not in ('IDLE', 'ACTIVE', 'DRAIN', 'PROBATION', 'ABORT'):
             raise ValueError('unknown manager journal; do not overwrite')
         self.proc = None
         self.closing = False
-        self.last_health = None
         self.directory.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -82,8 +81,13 @@ class Manager:
     def start_session(self, explicit_run=False):
         if explicit_run:
             svc = self.service()
+            if self.busy() and (svc.get('stop_requested') or svc.get('stopped_by_operator')):
+                raise ValueError('Wait for operator STOP to finish before explicit RUN')
             self.s.update(desired='RUN', resume_stop=bool(svc.get('stop_requested') or svc.get('stopped_by_operator')),
+                          resume_stop_nonce=svc.get('managed_stop_nonce'),
                           manual_close=False, crashes=0, retry_at=0, hold_reason=None)
+            if self.s['phase'] == 'ACTIVE' and not self.busy():
+                self.s['phase'] = 'IDLE'
             # If a previous process is still draining, let that transaction finish.
         elif self.s.get('manual_close') and self.s['desired'] == 'MAINTENANCE':
             self.s.update(desired='RUN', manual_close=False)
@@ -94,7 +98,8 @@ class Manager:
         svc = self.service()
         stop = svc.get('stop_requested') or svc.get('stopped_by_operator')
         nonce = self.s.get('nonce')
-        fresh_stop = bool(nonce and svc.get('managed_stop_nonce') == nonce)
+        fresh_stop = bool(nonce and svc.get('managed_stop_nonce') == nonce
+                          and nonce != self.s.get('resume_stop_nonce'))
         if stop and (not self.s.get('resume_stop') or fresh_stop):
             if self.s['desired'] != 'STOPPED':
                 self.s.update(desired='STOPPED', manual_close=False, resume_stop=False)
@@ -102,8 +107,9 @@ class Manager:
                     self.s['phase'] = 'ABORT'
                 self.save()
                 self.event('operator_stopped')
-        elif not stop and self.s.get('resume_stop') and self.heartbeat().get('managed_nonce') == nonce:
+        elif not stop and nonce and self.s.get('resume_stop') and self.heartbeat().get('managed_nonce') == nonce:
             self.s['resume_stop'] = False
+            self.s['resume_stop_nonce'] = None
             self.save()
 
     def poll_if_due(self):
@@ -176,9 +182,13 @@ class Manager:
         expected = self.s.get('launch') or {}
         if not ready or not expected or not self.engine_locked():
             return False
+        hb = self.heartbeat()
         age = self.clock() - ready.get('epoch', 0)
+        hb_age = self.clock() - hb.get('epoch', 0)
         pid = ready.get('pid')
-        return (ready.get('ready') is True and ready.get('nonce') == self.s.get('nonce')
+        return (ready.get('ready') is True and ready.get('state_schema') == 1
+                and hb.get('managed_nonce') == self.s.get('nonce') and hb.get('pid') == pid
+                and 0 <= hb_age < 15 and ready.get('nonce') == self.s.get('nonce')
                 and ready.get('version') == expected['tag'].split('/')[1]
                 and 0 <= age < 15 and ready.get('plan') == self.service().get('plan')
                 and (self.proc.pid == pid if self.proc is not None else pid_exists(pid)))
@@ -203,7 +213,8 @@ class Manager:
 
     def crash(self, reason):
         now = self.clock()
-        count = self.s.get('crashes', 0) + 1 if now - self.s.get('active_since', now) < SHORT_CRASH else 1
+        started = self.s.get('launch_at', now) if self.s['phase'] == 'ABORT' else self.s.get('active_since', now)
+        count = self.s.get('crashes', 0) + 1 if now - started < SHORT_CRASH else 1
         self.s.update(crashes=count, phase='IDLE')
         if count >= 6:
             self.hold('six consecutive short engine failures')
@@ -327,9 +338,27 @@ class Manager:
         self.event('parent_closed', desired=self.s['desired'])
 
     def run(self):
+        problem = None
         try:
             while not self.closing:
-                self.step()
+                try:
+                    if problem:
+                        # Re-read the durable journal before acting after an I/O failure.
+                        current = read(self.path)
+                        if not isinstance(current, dict) or current.get('schema') != 1:
+                            raise ValueError('manager journal unavailable')
+                        self.s = current
+                    self.step()
+                    if problem:
+                        self.event('manager_step_recovered')
+                    problem = None
+                except (OSError, ValueError, TypeError, KeyError) as ex:
+                    if problem != type(ex).__name__:
+                        problem = type(ex).__name__
+                        try:
+                            self.event('manager_step_failed', error=problem)
+                        except OSError:
+                            print('manager journal/log I/O error; retrying', file=sys.stderr, flush=True)
                 self.sleep(self.health_seconds)
         except KeyboardInterrupt:
             pass

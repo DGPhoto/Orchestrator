@@ -422,9 +422,13 @@ class Service:
         self.acquire()
         try:
             if managed_token:
-                from .managed import probation
-                if approve_plan_by or recover_only or not probation(self, managed_token):
-                    raise StartupRefused('Managed probation aborted')
+                from .managed import preflight
+                if approve_plan_by or recover_only or not preflight(self, managed_token):
+                    raise StartupRefused('Managed preflight aborted')
+            elif (self.instance / 'manager' / 'state.json').exists():
+                from .util import is_locked
+                if is_locked(self.instance / 'supervisor.lock'):
+                    raise StartupRefused('Managed supervisor active; direct start refused')
             if recover_only:
                 from .recovery import recovery_denial
                 denial = recovery_denial(self.instance)
@@ -474,6 +478,10 @@ class Service:
                 sid: (agent.get('quota') or {}).get('backoff_seconds')
                 for sid, agent in self.config.agents.items()
             })
+            if managed_token:
+                from .managed import probation
+                if not probation(self, managed_token):
+                    raise StartupRefused('Managed probation aborted')
         except Exception:
             self.release()
             raise
