@@ -13,3 +13,6 @@ product defect; native Windows must still confirm that fixing it resolves R1.
 Run the full suite and repeat `test_h3_threaded_end_to_end_with_parallel_workers`
 and the rc5 bootstrap test on native Windows. R2's adapter stub files now use
 explicit UTF-8. Real CLIs and nested Jobs under Task Scheduler remain untested.
+
+
+rc6 adds `test_rc6_regressions.py`: Markdown/punctuation/inline suffixes, missing/contradictory status, strict structured contract, simulated provider envelopes and schema options, isolated recovery after restart, configurable local blocking, independent task continuation, review evidence guard and external interrupt classification. Real CLI and native Windows coverage still required.

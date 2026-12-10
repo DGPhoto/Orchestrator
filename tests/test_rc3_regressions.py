@@ -219,8 +219,10 @@ class ReviewRegressions(Env):
         self.run_ticks(svc, 6)
         t = svc.store.task('T1')
         self.assertEqual(t['status'], 'BLOCKED_TECHNICAL')
-        self.assertEqual(t['counters']['agent_errors'], 3)
-        self.assertEqual(len(self.prompts('code')), 3)
+        self.assertEqual(t['counters']['protocol_errors'], 3)
+        self.assertEqual(t['counters']['agent_errors'], 0)
+        self.assertEqual(len(self.prompts('code')), 1)
+        self.assertEqual(len(self.prompts('recover_code')), 2)
         self.assertEqual((svc.pipeline.repo_dir('T1')/'src/a.txt').read_text(), 'partial')
 
     def test_h08_local_only_two_tasks_with_refresh(self):

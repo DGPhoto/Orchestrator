@@ -32,3 +32,10 @@ The last command is an explicit operator attestation for legacy/unknown records,
 A material change to the task mandate invalidates prior validation and review evidence. A priority-only change does not invalidate the review gate. Human approvals are separately bound to the exact installed plan revision, task, approval id and stage, so a new revision requires new approvals, even for an unchanged task. Old approval records remain for audit but do not grant rc4 approval. Where an id is ambiguous, use `approve ID --task TASK --stage start|integrate --as ops`.
 
 Migration scope differences require explicit confirmation via `--confirm-scope-change`, and imported work must still be compatible with the new perimeter. Unintegrated candidates are revalidated and reviewed.
+
+
+## rc6: errori di protocollo
+
+`develop.protocol_error_limit` (intero positivo, default 3) conta le risposte non valide per il task, inclusa la risposta originale. La risposta originale, le successive e i log rimangono in directory agenti univoche; il recupero persistito è vincolato a mandato, HEAD e impronta dei file parziali. Lo scheduler esegue un recupero per giro, non un nuovo incarico di implementazione. Quota e credenziali restano gestite separatamente. Al limite si apre una domanda tecnica locale; la risposta autorizzata consente di riprovare il recupero. Le attività indipendenti proseguono. Non modificare direttamente lo stato. I file fuori perimetro seguono le protezioni di archiviazione già previste.
+
+Un messaggio STOP dell'agente non arresta il coordinatore. Solo il comando di controllo STOP autenticato è un arresto volontario. Un interrupt esterno viene trattato come arresto anomalo recuperabile; nessun processo può impedire un kill esterno o lo spegnimento del sistema. Le modalità protette per problemi di integrità/audit restano attive.

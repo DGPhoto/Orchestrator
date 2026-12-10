@@ -34,9 +34,9 @@ def supervise(instance, approve_by=None):
             rc = subprocess.call(cmd)
         except KeyboardInterrupt:
             note('supervisore interrotto da tastiera')
-            return 0
+            return 1
         svc = read_json(instance / 'state' / 'service.json', {})
-        if rc == 0 or svc.get('stopped_by_operator') or svc.get('stop_requested'):
+        if svc.get('stopped_by_operator') or svc.get('stop_requested'):
             note(f'servizio arrestato dall\'operatore (exit {rc}): nessun riavvio')
             return 0
         if rc == 2:

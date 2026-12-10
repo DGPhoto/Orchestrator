@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.0-rc6
+
+- Normalize and validate code/review responses in adapters, prefer native JSON schemas where supported, reject conflicting/absent protocol states without a global STOP.
+- Persist original responses, partial-work fingerprints and task-local protocol recovery state. Separate configurable protocol budget from implementation/agent errors. Format-only recovery uses a scratch directory, not the coding checkout; review evidence cannot be manufactured or rewritten.
+- Only authenticated operator STOP is classified as voluntary shutdown; external interrupts remain recoverable abnormalities. Existing safety modes are unchanged.
+- Add parser, provider and end-to-end recovery regressions. Real provider CLI and native Windows tests remain gates.
+
 ## 3.0.0-rc5
 
 - R1: unique, exclusively created per-invocation process logs, including Git calls sharing a directory. On rc4 two overlapping calls at the same timestamp could return each other's output. Reproduced deterministically; the connection to the native Windows incident awaits independent confirmation.
