@@ -3,7 +3,6 @@
 Un adapter normalizza: avvio, esito, exit code, output strutturato, errori, quota e orario di
 ripristino, consumo. Le capacità che un CLI non offre si dichiarano (`supports`), non si inventano.
 """
-import datetime as dt
 import json
 import re
 from dataclasses import dataclass, field
@@ -12,6 +11,7 @@ from pathlib import Path
 from ..core.procs import build_env, run_process
 from ..core.util import write_json
 from .protocol import (ProtocolError, normalize_code, normalize_review, schema_for, REVIEW_SCHEMA)
+from .quota_reset import parse_reset
 
 # Esiti normalizzati
 OK, TIMEOUT, CANCELLED, QUOTA, RATE_LIMIT, TRANSIENT, AUTH, CREDIT, INVALID_OUTPUT, ERROR = (
@@ -40,58 +40,6 @@ class AgentResult:
     @property
     def ok(self):
         return self.kind == OK
-
-
-def parse_reset(text, now):
-    """Orario di ripristino dichiarato dal provider, se riconoscibile; altrimenti None.
-
-    Riconosce: «try again in N minutes/hours/seconds», «resets at 5:20am», «reset at 17:20»,
-    timestamp ISO 8601, epoch Unix in un campo `reset`/`resets_at`. Non inventa orari.
-    """
-    if not text:
-        return None
-    m = re.search(r'(?i)(?:try again|retry|available again|resets?)\s+in\s+(\d+)\s*(?:hours?|hrs?|h)\s*(?:and\s*)?(\d+)\s*(?:minutes?|mins?|m)\b', text)
-    if m:
-        return now + int(m.group(1)) * 3600 + int(m.group(2)) * 60
-    m = re.search(r'(?i)(?:try again|retry|available again|resets?)\s+in\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b', text)
-    if m:
-        n = float(m.group(1))
-        unit = m.group(2).lower()
-        mult = 1 if unit.startswith('s') else 60 if unit.startswith('m') else 3600
-        return now + n * mult
-    m = re.search(r'(?i)"?(?:reset|resets_at|resetsAt|reset_at)"?\s*[:=]\s*(\d{10})(?:\.\d+)?', text)
-    if m:
-        v = float(m.group(1))
-        return v if v > now - 86400 else None
-    m = re.search(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)', text)
-    if m and re.search(r'(?i)(reset|again|until|available)', text):
-        try:
-            s = m.group(1).replace('Z', '+00:00')
-            d = dt.datetime.fromisoformat(s)
-            if d.tzinfo is None:
-                d = d.astimezone()
-            v = d.timestamp()
-            if v > now:
-                return v
-        except ValueError:
-            pass
-    m = re.search(r'(?i)(?:resets?|reset at|try again at|available at|again at)\s*(?:at\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b', text)
-    if m:
-        hour, minute = int(m.group(1)), int(m.group(2) or 0)
-        ampm = (m.group(3) or '').lower()
-        if ampm == 'pm' and hour < 12:
-            hour += 12
-        if ampm == 'am' and hour == 12:
-            hour = 0
-        if hour > 23 or minute > 59:
-            return None
-        local_now = dt.datetime.fromtimestamp(now).astimezone()
-        cand = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if cand.timestamp() <= now:
-            cand += dt.timedelta(days=1)
-        return cand.timestamp()
-    return None
-
 
 
 class Adapter:

@@ -460,6 +460,10 @@ class Service:
                                           event='plan_drift')
                     except (ValueError, OSError):
                         pass
+            self.services.repair_waits({
+                sid: (agent.get('quota') or {}).get('backoff_seconds')
+                for sid, agent in self.config.agents.items()
+            })
         except Exception:
             self.release()
             raise

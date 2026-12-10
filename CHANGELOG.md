@@ -2,6 +2,8 @@
 
 ## 3.0.0-rc6
 
+- Fix quota reset parsing: explicit reset evidence only, timezone-aware parsing, reject implausible dates and repair legacy waits under the coordinator lock. Regression for credential expiry mistaken for quota reset; valid weekly waits are retained.
+
 - Normalize and validate code/review responses in adapters, prefer native JSON schemas where supported, reject conflicting/absent protocol states without a global STOP.
 - Persist original responses, partial-work fingerprints and task-local protocol recovery state. Separate configurable protocol budget from implementation/agent errors. Format-only recovery uses a scratch directory, not the coding checkout; review evidence cannot be manufactured or rewritten.
 - Only authenticated operator STOP is classified as voluntary shutdown; external interrupts remain recoverable abnormalities. Existing safety modes are unchanged.
