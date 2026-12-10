@@ -3,7 +3,7 @@ import datetime as dt
 import unittest
 from unittest.mock import patch
 
-from orchestrator.adapters.quota_reset import parse_reset
+from orchestrator.adapters.quota_reset import parse_reset, RESET_PARSER_VERSION
 from orchestrator.core.services import Services, WAITING_QUOTA, REQUIRES_HUMAN, DISABLED
 from helpers import Env, read_json, write_json
 
@@ -93,7 +93,7 @@ class WaitRecoveryTests(Env):
         now = self.clock.now()
         svc.services.get('a').update(status=REQUIRES_HUMAN, next_attempt=None)
         svc.services.get('b').update(status=DISABLED, next_attempt=None)
-        svc.services.get('c').update(status=WAITING_QUOTA, next_attempt=now+3600, until=now+3570, reset_parser=2)
+        svc.services.get('c').update(status=WAITING_QUOTA, next_attempt=now+3600, until=now+3570, reset_parser=RESET_PARSER_VERSION)
         svc.services.repair_waits({})
         self.assertEqual(svc.services.get('a')['status'], REQUIRES_HUMAN)
         self.assertEqual(svc.services.get('b')['status'], DISABLED)

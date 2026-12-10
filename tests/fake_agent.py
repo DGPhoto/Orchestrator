@@ -15,6 +15,8 @@ import sys
 import time
 from pathlib import Path
 
+sys.stdout.reconfigure(encoding='utf-8')
+sys.stderr.reconfigure(encoding='utf-8')
 mode = sys.argv[1]
 scenario_path = Path(os.environ['FAKE_SCENARIO'])
 scenario = json.loads(scenario_path.read_text(encoding='utf-8'))
@@ -25,7 +27,7 @@ actions = scenario.get(mode, [])
 action = actions[i] if i < len(actions) else (actions[-1] if actions else {})
 state[mode] = i + 1
 state_path.write_text(json.dumps(state), encoding='utf-8')
-prompt = sys.stdin.read()
+prompt = sys.stdin.buffer.read().decode('utf-8')
 log = Path(str(scenario_path) + f'.{mode}.prompts')
 with open(log, 'a', encoding='utf-8') as f:
     f.write(prompt + '\n=====\n')

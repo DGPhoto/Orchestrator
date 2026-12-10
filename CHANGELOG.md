@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.0-rc7 (development candidate)
+
+- Address independent rc6 review: a valid reset that elapsed during result handling triggers immediate retry; honor configured positive backoff including 10 s; reject bare retry counters and parse weekly month/day dates. Re-evaluate old parser versions; keep permanent and disabled services unchanged. Fake agent explicitly consumes and produces UTF-8 bytes.
+- RC6 is not approved; full review and native regression gates apply to rc7.
+
 ## 3.0.0-rc6
 
 - Fix quota reset parsing: explicit reset evidence only, timezone-aware parsing, reject implausible dates and repair legacy waits under the coordinator lock. Regression for credential expiry mistaken for quota reset; valid weekly waits are retained.

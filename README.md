@@ -4,7 +4,7 @@ Generic, persistent and configurable AI-assisted software development orchestrat
 
 Coordinates coding, validation, independent review, fixes and controlled Git integration. Python 3.10+ and Git; the engine uses only the Python standard library. Agent CLIs are configured separately.
 
-**Version: 3.0.0-rc6 — release candidate, not approved for deployment.**
+**Version: 3.0.0-rc7 — release candidate, not approved for deployment.**
 
 ```sh
 python -m orchestrator --version

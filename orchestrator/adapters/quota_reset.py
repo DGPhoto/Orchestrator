@@ -1,13 +1,20 @@
-"""Conservative quota reset parsing; unrelated timestamps are not reset evidence."""
+"""Conservative quota reset parsing, independent of unrelated timestamps."""
 import datetime as dt
 import math
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-MAX_RESET_DELAY = 8 * 86400  # daily/weekly subscription limits; longer waits use backoff
+MAX_RESET_DELAY = 8 * 86400
+RESET_PARSER_VERSION = 3
 _ISO = r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})'
 _PREFIX = r'(?<![\w-])(?:try again|retry|available again|resets?)'
 _KEY = r'(?<![\w-])(?:"(?:reset|resets_at|resetsAt|reset_at)"|(?:reset|resets_at|resetsAt|reset_at))\s*[:=]\s*'
+_MONTHS = {name.lower(): i for i, name in enumerate(('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'), 1)}
+_MONTHS.update({name[:3]: i for name, i in tuple(_MONTHS.items())})
+_MONTH = r'(?:' + '|'.join(sorted(_MONTHS, key=len, reverse=True)) + r')'
+# No bare integers: a time needs minutes or AM/PM. A date needs an actual time.
+_TIME = r'(?P<h>\d{1,2})(?:(?::(?P<m>\d{2}))[ \t]*(?P<ampm>am|pm)?|[ \t]*(?P<ampm_only>am|pm))'
+_TAIL = r'(?![\w:/\d-])(?:[ \t]*\((?P<zone>[^)\r\n]+)\))?(?![ \t]*\()'
 
 
 def finite_time(value):
@@ -18,12 +25,47 @@ def valid_reset(value, now):
     return finite_time(value) and now < value <= now + MAX_RESET_DELAY
 
 
-def parse_reset(text, now):
-    """Only explicit reset fields or reset phrases, never an arbitrary ISO date.
+def plausible_reset(value, now):
+    # The scheduler can receive a previously valid provider time after it passed.
+    return finite_time(value) and now - MAX_RESET_DELAY <= value <= now + MAX_RESET_DELAY
 
-    Conflicting, expired, implausible and unknown-zone times use bounded backoff.
-    Explicit IANA zones require system zoneinfo or the optional tzdata package.
-    """
+
+def _wall_time(m, now, date=None):
+    hour, minute = int(m['h']), int(m['m'] or 0)
+    meridiem = (m['ampm'] or m['ampm_only'] or '').lower()
+    if hour > 23 or minute > 59 or (meridiem and not 1 <= hour <= 12):
+        raise ValueError('invalid clock time')
+    if meridiem:
+        hour = hour % 12 + (12 if meridiem == 'pm' else 0)
+    zone = m['zone']
+    tz = ZoneInfo(zone.strip()) if zone else None
+    local = dt.datetime.fromtimestamp(now, tz)
+    if date:
+        month, day, year = date
+        years = [year] if year else [local.year, local.year + 1]
+        dates = []
+        for y in years:
+            try:
+                dates.append(dt.datetime(y, month, day, hour, minute, tzinfo=tz))
+            except ValueError:
+                continue
+    else:
+        today = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        dates = [today, today + dt.timedelta(days=1)]
+    for cand in dates:
+        a, b = cand.replace(fold=0).timestamp(), cand.replace(fold=1).timestamp()
+        if a != b:
+            # DST overlap/gap: do not guess an offset.
+            if max(a, b) > now and min(a, b) <= now + MAX_RESET_DELAY:
+                raise ValueError('ambiguous wall time')
+            continue
+        if valid_reset(a, now):
+            return a
+    raise ValueError('no plausible future reset')
+
+
+def parse_reset(text, now):
+    """Only explicit reset fields or phrases; uncertain evidence uses backoff."""
     if not text:
         return None
     candidates = []
@@ -41,26 +83,18 @@ def parse_reset(text, now):
         if m.group(3) and mult != 3600:
             return None
         candidates.append(now + float(m.group(1)) * mult + int(m.group(3) or 0) * 60)
-    pattern = (_PREFIX + r'\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?'
-               r'(?![\w:\d-])(?:\s*\(([^)]+)\))?(?!\s*\()')
-    for m in re.finditer(pattern, text, re.I):
-        hour, minute = int(m.group(1)), int(m.group(2) or 0)
-        ampm, zone = (m.group(3) or '').lower(), m.group(4)
-        if hour > 23 or minute > 59 or (ampm and not 1 <= hour <= 12):
-            return None
-        if ampm:
-            hour = hour % 12 + (12 if ampm == 'pm' else 0)
-        try:
-            tz = ZoneInfo(zone.strip()) if zone else None
-        except (ValueError, ZoneInfoNotFoundError):
-            return None
-        local = dt.datetime.fromtimestamp(now, tz)
-        cand = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if cand.timestamp() <= now:
-            cand += dt.timedelta(days=1)
-        if tz and cand.replace(fold=0).utcoffset() != cand.replace(fold=1).utcoffset():
-            return None
-        candidates.append(cand.timestamp())
+    prefix = _PREFIX + r'[ \t]+(?:at[ \t]+)?'
+    date_patterns = [r'(?P<month>' + _MONTH + r')[ \t]+(?P<day>\d{1,2})',
+                     r'(?P<day>\d{1,2})[ \t]+(?P<month>' + _MONTH + r')']
+    try:
+        for p in date_patterns:
+            pattern = prefix + p + r'(?:,?[ \t]+(?P<year>\d{4}))?,?[ \t]+(?:at[ \t]+)?' + _TIME + _TAIL
+            for m in re.finditer(pattern, text, re.I):
+                candidates.append(_wall_time(m, now, (_MONTHS[m['month'].lower()], int(m['day']), int(m['year']) if m['year'] else None)))
+        for m in re.finditer(prefix + _TIME + _TAIL, text, re.I):
+            candidates.append(_wall_time(m, now))
+    except (ValueError, OverflowError, OSError, ZoneInfoNotFoundError):
+        return None
     if not candidates or not all(valid_reset(v, now) for v in candidates):
         return None
     if max(candidates) - min(candidates) > 60:
