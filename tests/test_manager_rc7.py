@@ -68,7 +68,7 @@ class ManagerTests(unittest.TestCase):
 
     def new_manager(self):
         return TestManager(self.instance, self.channel, sys.executable,
-                           clock=lambda: self.now, spawn=self.spawn, sleeper=self.sleep)
+                           clock=lambda: self.now, spawn=self.spawn, sleeper=self.sleep, async_poll=False)
 
     def spawn(self, args, **kwargs):
         self.assertFalse(any(c.poll() is None for c in self.children), 'overlapping children')
@@ -114,6 +114,35 @@ class ManagerTests(unittest.TestCase):
     def stop(self):
         write(self.service_path, {'plan': self.plan, 'stop_requested': True,
                                  'managed_stop_nonce': self.manager.s['nonce']})
+
+    def test_slow_release_fetch_does_not_block_health(self):
+        import threading
+        self.boot()
+        m = self.manager
+        self.release(8)
+        m.async_poll = True
+        started = threading.Event()
+        finish = threading.Event()
+        original = self.channel.poll
+        def delayed():
+            started.set()
+            finish.wait(5)
+            return original()
+        self.channel.poll = delayed
+        self.due()
+        try:
+            m.step()
+            self.assertTrue(started.wait(2))
+            self.now += 30
+            self.heartbeat()
+            m.step()
+            self.assertEqual(m.s['engine_health'], 'HEALTHY')
+            self.assertEqual(m.s['phase'], 'ACTIVE')
+        finally:
+            finish.set()
+            m.poll_worker.join(6)
+        m.step()
+        self.assertEqual(m.s['phase'], 'DRAIN')
 
     def test_hourly_poll_and_network_loss(self):
         self.boot()
