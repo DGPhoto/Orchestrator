@@ -2,6 +2,8 @@
 
 ## 3.0.0-rc7 (development candidate)
 
+- Independent manual parent, hourly trusted Git tag checks, versioned staging, asynchronous release polling, managed startup probation, graceful drain, persistent desired state and transaction journal, bounded crash recovery and pre-activation rollback. No service, scheduled task, signatures or automatic parent updates in this scope.
+
 - Address independent rc6 review: a valid reset that elapsed during result handling triggers immediate retry; honor configured positive backoff including 10 s; reject bare retry counters and parse weekly month/day dates. Re-evaluate old parser versions; keep permanent and disabled services unchanged. Fake agent explicitly consumes and produces UTF-8 bytes.
 - RC6 is not approved; full review and native regression gates apply to rc7.
 

@@ -1,6 +1,6 @@
 # RC7 — Independent supervisor and transactional engine updates
 
-Status: PROPOSED — architecture and acceptance mandate, not implementation or release authorization.
+Status: SUPERSEDED on 10 December 2026 by `rc7-supervisor-mandate.md` (David's simplified scope). Historical design retained; its deferred security/service features are not RC7 release requirements.
 Baseline for this document: rc6 candidate 6ecfea6c7add5f6f3bff852543892602f87f22dd, pending independent review. Implement on the final approved rc6 tree, not by altering the rc6 review branch.
 
 ## 1. Motivation and scope

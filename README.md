@@ -17,3 +17,5 @@ See `examples/generic/` and `schemas/` for the project and plan configuration, a
 Development candidates require independent review before promotion.
 
 The validation and agent commands run under the coordinator's OS identity; this version does not provide a security sandbox. Only run trusted workloads in an appropriate environment.
+
+RC7 managed-engine development: see `docs/design/rc7-supervisor-mandate.md` and `docs/RC7-OPERATIONS.md`. The stable local parent is `python -B -m supervisor_runtime --config FILE`. Independent review and native tests are required before use.

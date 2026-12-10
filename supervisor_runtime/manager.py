@@ -6,9 +6,11 @@ or arbitrary remote commands. The local user trusts the configured tag channel.
 import argparse
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -28,7 +30,7 @@ def same(a, b):
 class Manager:
     def __init__(self, instance, channel, python, *, poll_seconds=3600,
                  health_seconds=30, drain_seconds=7200, clock=time.time,
-                 spawn=subprocess.Popen, sleeper=time.sleep):
+                 spawn=subprocess.Popen, sleeper=time.sleep, async_poll=True):
         self.instance = Path(instance).resolve()
         self.channel = channel
         self.python = python
@@ -36,6 +38,9 @@ class Manager:
         self.health_seconds = health_seconds
         self.drain_seconds = drain_seconds
         self.clock, self.spawn, self.sleep = clock, spawn, sleeper
+        self.async_poll = async_poll
+        self.poll_worker = None
+        self.poll_results = queue.Queue()
         self.directory = self.instance / 'manager'
         self.path = self.directory / 'state.json'
         self.s = read(self.path, {'schema': 1, 'desired': 'STOPPED', 'phase': 'IDLE',
@@ -112,26 +117,51 @@ class Manager:
             self.s['resume_stop_nonce'] = None
             self.save()
 
+    def poll_work(self, active, available):
+        # Runs outside the lifecycle loop: it may download/stage, never
+        # mutate the active engine, instance, journal or child.
+        try:
+            latest = self.channel.poll()
+            candidate = None
+            if newer(latest, active) and not same(latest, available):
+                candidate = self.channel.stage(latest)
+            self.poll_results.put((candidate, None))
+        except Exception as ex:
+            self.poll_results.put((None, type(ex).__name__))
+
+    def collect_poll(self):
+        try:
+            candidate, error = self.poll_results.get_nowait()
+        except queue.Empty:
+            return
+        if error:
+            if not self.s.get('network_error'):
+                self.event('release_poll_failed', error=error)
+            self.s['network_error'] = True
+        else:
+            if candidate and newer(candidate, self.s.get('active')):
+                self.s['available'] = candidate
+                self.event('release_available', tag=candidate['tag'], sha=candidate['sha'])
+            if self.s.pop('network_error', False):
+                self.event('release_channel_restored')
+        self.save()
+
     def poll_if_due(self):
+        self.collect_poll()
+        if self.poll_worker and self.poll_worker.is_alive():
+            return
         now = self.clock()
         if now < self.s.get('next_poll', 0):
             return
         self.s.update(last_poll=now, next_poll=now + self.poll_seconds)
         self.save()
-        try:
-            latest = self.channel.poll()
-            if newer(latest, self.s.get('active')) and not same(latest, self.s.get('available')):
-                candidate = self.channel.stage(latest)
-                self.s['available'] = candidate
-                self.save()
-                self.event('release_available', tag=candidate['tag'], sha=candidate['sha'])
-            if self.s.pop('network_error', False):
-                self.event('release_channel_restored')
-        except (OSError, ValueError, subprocess.SubprocessError) as ex:
-            if not self.s.get('network_error'):
-                self.event('release_poll_failed', error=type(ex).__name__)
-            self.s['network_error'] = True
-        self.save()
+        args = (self.s.get('active'), self.s.get('available'))
+        if self.async_poll:
+            self.poll_worker = threading.Thread(target=self.poll_work, args=args, name='release-poll')
+            self.poll_worker.start()
+        else:
+            self.poll_work(*args)
+            self.collect_poll()
 
     def proposed(self):
         candidate = self.s.get('available')
@@ -335,6 +365,8 @@ class Manager:
             self.step(poll=False)
             if self.s['phase'] != 'IDLE':
                 self.sleep(1)
+        if self.poll_worker:
+            self.poll_worker.join()  # Git commands have bounded timeouts; no orphan updater
         self.event('parent_closed', desired=self.s['desired'])
 
     def run(self):

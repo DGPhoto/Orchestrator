@@ -1,0 +1,8 @@
+{
+  "instance": "C:\\Users\\YOUR_USER\\oktabooks\\auto-v3",
+  "runtime": "C:\\Users\\YOUR_USER\\oktabooks\\orchestrator-runtime",
+  "repository": "https://github.com/DGPhoto/Orchestrator.git",
+  "release_poll_seconds": 3600,
+  "health_seconds": 30,
+  "drain_seconds": 7200
+}
