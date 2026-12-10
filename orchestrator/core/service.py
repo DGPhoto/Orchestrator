@@ -669,7 +669,7 @@ class Service:
         if missing:
             return BLOCKED_HUMAN, 'approvazioni mancanti: ' + ', '.join(missing)
         if s:
-            if s.get('step') == STEP_DEVELOP and (s.get('verdict') in ('CHANGES_REQUIRED', 'VERIFICATION_PENDING') or s['counters'].get('validation_failures')):
+            if s.get('step') == STEP_DEVELOP and (s.get('verdict') in ('CHANGES_REQUIRED', 'VERIFICATION_PENDING') or s['counters'].get('validation_failures') or s.get('validation_progress')):
                 return FIXING, 'correzioni dopo gate o validazione'
             return READY, f"prossimo passo: {s.get('step')}"
         return READY, 'eseguibile'
@@ -978,7 +978,11 @@ class Service:
             self.log.emit(lvl, 'ORCHESTRATOR', f'Stato: {st}' + (f' ({reason})' if reason else ''), event='status', status=st)
         for sid, s in self.services.data.items():
             alarm_h = (self.config.agents.get(sid, {}).get('quota') or {}).get('alarm_after_hours')
-            if self.services.waiting_alarm(sid, alarm_h) and s.get('alarmed_since') != s.get('since'):
+            # A real retry is already in flight; report a prolonged wait only
+            # when no useful session is attempting recovery.
+            if (not any(job.agent == sid for job in self.jobs.values())
+                    and self.services.waiting_alarm(sid, alarm_h)
+                    and s.get('alarmed_since') != s.get('since')):
                 s['alarmed_since'] = s.get('since')
                 self.services.save()
                 self.notify('service_requires_human', f"wait:{sid}:{s.get('since')}", f'{sid} in attesa da oltre {alarm_h} ore: {s.get("reason")}')

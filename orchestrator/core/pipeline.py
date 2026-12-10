@@ -23,6 +23,7 @@ from .state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, STEP_DEVELOP
                     STEP_PUBLISH, STEP_REVIEW)
 from .util import OrchestratorError, iso, safe_name, stamp, sha256_file, read_json, write_json, write_text_atomic
 from .validation import run_pre_steps, run_validation, validation_ok
+from .validation_progress import clear_progress, record_failure
 
 OK_KINDS = ('ok',)
 TEMPORARY = ('quota', 'rate_limit', 'transient')
@@ -488,7 +489,11 @@ class Pipeline:
 
     def evidence(self, t):
         import json
-        return json.dumps(t.get('validation', []), ensure_ascii=False)[-self.cfg.data['develop']['evidence_window_chars']:]
+        # Progress hashes belong to state/audit, not the coder prompt: a large
+        # diagnostic set must not displace the actionable validation log tail.
+        results = [{k: v for k, v in result.items() if k != 'progress'}
+                   for result in t.get('validation', [])]
+        return json.dumps(results, ensure_ascii=False)[-self.cfg.data['develop']['evidence_window_chars']:]
 
     def template(self, agent_cfg, mode, default):
         rel = (agent_cfg.get('instructions') or {}).get(mode) or self.cfg.data.get('instructions', {}).get(mode)
@@ -693,16 +698,19 @@ class Pipeline:
         t['validation_mandate'] = mandate if ok else None
         if not ok:
             failed = results[-1] if results else {'command': '-', 'log': ''}
-            t['counters']['validation_failures'] += 1
+            stagnant, total, reason = record_failure(t, results, mandate)
             t['step'] = STEP_DEVELOP
             t['regate'] = False
             limit = vcfg.get('max_consecutive_failures', 3)
-            self.ctx.log.warn('VALIDATOR', f"{tid}: validazione fallita ({failed['command']}, {t['counters']['validation_failures']}/{limit}); torna in correzione. Log {failed.get('log')}",
-                              task=tid, event='validation_failed')
-            if t['counters']['validation_failures'] >= limit:
-                raise TaskBlocked('technical', f'{limit} validazioni fallite consecutive; ultima: {failed["command"]}')
+            self.ctx.log.warn('VALIDATOR', f"{tid}: validazione fallita ({failed['command']}); stagnazione {stagnant}/{limit}, fallimenti registrati {total} ({reason}); torna in correzione. Log {failed.get('log')}",
+                              task=tid, event='validation_failed', stagnation=stagnant,
+                              validation_failure_total=total, progress_reason=reason)
+            if stagnant >= limit:
+                raise TaskBlocked('technical', f'{limit} validazioni senza nuovo progresso verificabile; ultima: {failed["command"]}',
+                                  {'kind': 'validation_stagnation', 'context': failed.get('log', ''),
+                                   'recommendation': 'Esaminare il miglior esito e gli ultimi log; il lavoro resta conservato.'})
             return
-        t['counters']['validation_failures'] = 0
+        clear_progress(t)
         now, _ = g.changed(repo, perim, prune=False)
         if now != paths or fingerprint(repo, paths) != before:
             raise TaskBlocked('technical', 'La validazione ha modificato i file candidati: controllare il clone')

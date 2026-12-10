@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0-rc8 (development candidate)
+
+- Replace the absolute consecutive validation-failure limit with a persistent high-water stagnation budget. Preserve legacy configuration/state compatibility. Recognize progress through outer steps, restricted serial pnpm child scripts and strict reductions of identifiable Biome/TypeScript/Vitest diagnostics. No validation shortcut or promotion on failure.
+- Retry transient PermissionError on manager/state.json reads (N2). Suppress GCM interactive prompts in the parent release poll (N4). Avoid stale prolonged quota-wait alarms during an active retry.
+- Add focused regressions including five failed validations followed by successful review/integration and task-local stagnation with independent work. Native Windows/full lifecycle review pending; N1 uncertain spawn recovery deferred.
+
 ## 3.0.0-rc7 (development candidate)
 
 - Independent manual parent, hourly trusted Git tag checks, versioned staging, asynchronous release polling, managed startup probation, graceful drain, persistent desired state and transaction journal, bounded crash recovery and pre-activation rollback. No service, scheduled task, signatures or automatic parent updates in this scope.

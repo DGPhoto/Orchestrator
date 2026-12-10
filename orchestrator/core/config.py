@@ -199,6 +199,9 @@ class ProjectConfig:
         protocol_limit = d['develop'].get('protocol_error_limit')
         if type(protocol_limit) is not int or protocol_limit < 1:
             errors.append('develop.protocol_error_limit: intero >= 1')
+        validation_limit = d['validation'].get('max_consecutive_failures')
+        if type(validation_limit) is not int or validation_limit < 1:
+            errors.append('validation.max_consecutive_failures: intero >= 1 (stagnazione)')
         names = set()
         for s in d['validation']['steps']:
             if not s.get('name') or s['name'] in names:
