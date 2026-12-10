@@ -87,6 +87,7 @@ class Service:
         self._last_report = 0.0
         self._last_tick = None
         self.stopping = False
+        self.manager_token = None
         self._branch_cache = {}
         self._held = set()  # task con una modifica del piano in attesa del punto sicuro
         self._acct = queue.SimpleQueue()  # contatori dai thread dei passi: li applica solo il thread principale
@@ -416,17 +417,21 @@ class Service:
             self.enter_safe_mode('Journal risposta da riconciliare: ' + self.svc['answer_journal_error'], cause='answer')
             self.save_svc()
 
-    def start(self, approve_plan_by=None, recover_only=False):
+    def start(self, approve_plan_by=None, recover_only=False, managed_token=None):
         """Avvio del servizio. Il primo piano si installa solo con l'approvazione esplicita di un responsabile."""
         self.acquire()
         try:
+            if managed_token:
+                from .managed import probation
+                if approve_plan_by or recover_only or not probation(self, managed_token):
+                    raise StartupRefused('Managed probation aborted')
             if recover_only:
                 from .recovery import recovery_denial
                 denial = recovery_denial(self.instance)
                 if denial:
                     raise StartupRefused('Automatic restart refused: ' + denial)
             self.svc.update(pid=os.getpid(), started=self.clock.now(), stop_requested=False, stopped_by_operator=False,
-                            status=SVC_IDLE)
+                            status=SVC_IDLE, shutdown_reason=None)
             self.svc.setdefault('counters', {})
             self.save_svc()
             self.log.info('ORCHESTRATOR', f'Avvio servizio, progetto {self.config.project_id}, pid {os.getpid()}', event='start',
@@ -510,7 +515,8 @@ class Service:
     def heartbeat(self):
         try:
             self.store.put('heartbeat.json', {'utc': iso(self.clock.now()), 'epoch': self.clock.now(), 'pid': os.getpid(),
-                                              'status': self.svc.get('status'), 'jobs': sorted(self.jobs)})
+                                              'status': self.svc.get('status'), 'jobs': sorted(self.jobs),
+                                              'managed_nonce': self.manager_token})
         except OSError:
             pass
 
@@ -529,6 +535,8 @@ class Service:
         self.refresh_process_holds()
         self.replay_answer()
         self.process_control()
+        from .managed import check_drain
+        check_drain(self)
         self.refresh_process_holds()
         self.store.tasks()  # aggiorna l'elenco dei file illeggibili prima di qualsiasi decisione
         if self.store.corrupt:
@@ -1026,6 +1034,8 @@ class Service:
     def request_stop(self, who, now=False):
         self.stopping = True
         self.svc['stop_requested'] = True
+        self.svc['shutdown_reason'] = 'OPERATOR_STOP'
+        self.svc['managed_stop_nonce'] = self.manager_token
         self.svc['stop_by'] = who
         self.save_svc()
         if now:
@@ -1035,7 +1045,7 @@ class Service:
         self.log.info('ORCHESTRATOR', f'STOP richiesto da {who}' + (' (immediato: i passi in corso vengono interrotti, lavoro parziale conservato)' if now else ' (si attende la fine dei passi in corso)'),
                       event='stop_requested')
 
-    def process_control(self):
+    def process_control(self, only_stop=False):
         self._held = set()
         inbox = self.instance / 'control' / 'inbox'
         if not inbox.exists():
@@ -1043,6 +1053,8 @@ class Service:
         for f in sorted(inbox.glob('*.json')):
             try:
                 req = json.loads(f.read_text(encoding='utf-8'))
+                if only_stop and (not isinstance(req, dict) or req.get('cmd') != 'stop'):
+                    continue
             except (OSError, ValueError):
                 continue
             try:
