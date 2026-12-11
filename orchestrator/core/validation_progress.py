@@ -102,69 +102,116 @@ def script_profile(command, cwd):
         return basic
 
 
-def diagnostics(kind, text):
-    """Complete, identifiable diagnostics only; store hashes, not raw messages."""
+def _diagnostic_ids(pattern, identity, streams):
+    """Deduplicate mirrored records, not distinct occurrences at other locations.
+
+    Use a multiset union across channels before discarding source locations.
+    Repeated identical records in one channel retain their multiplicity.
+    """
+    records = Counter()
+    for stream in streams:
+        occurrences = Counter((m.group(0).strip(), identity(*m.groups()))
+                              for m in pattern.finditer(stream))
+        records |= occurrences
+    ids = Counter()
+    for (_, key), count in records.items():
+        ids[key] += count
+    return ids
+
+
+def diagnostics(kind, text, stderr=''):
+    """Complete, identifiable diagnostics only; store hashes, not raw messages.
+
+    Parse each normalized stream separately (never manufacture a record across
+    the stream boundary). Identical summaries may be mirrored; contradictory
+    summaries or incomplete diagnostic coverage give no metric.
+    """
+    streams = (normalized(text), normalized(stderr))
     if kind == 'tsc':
-        ids = [digest([p.replace('\\', '/').strip(), code, ' '.join(msg.split())])
-               for p, code, msg in TS_ERROR.findall(text)]
-        summaries = re.findall(r'(?m)^\s*Found (\d+) errors?\b[^\n]*$', text)
-        if summaries and int(summaries[-1]) != len(ids):
+        ids = _diagnostic_ids(TS_ERROR, lambda p, code, msg:
+                              digest([p.replace('\\', '/').strip(), code, ' '.join(msg.split())]), streams)
+        summaries = {int(n) for stream in streams for n in re.findall(
+            r'(?m)^\s*Found (\d+) errors?\b[^\n]*$', stream)}
+        if summaries and summaries != {sum(ids.values())}:
             return None
     elif kind == 'biome':
-        ids = [digest([re.sub(r':\d+(?::\d+)?$', '', p.strip()).replace('\\', '/'), rule])
-               for p, rule in BIOME_HEADER.findall(text)]
-        summaries = re.findall(r'(?m)^\s*Found (\d+) errors?\.?\s*$', text)
-        if not summaries or int(summaries[-1]) != len(ids):
+        ids = _diagnostic_ids(BIOME_HEADER, lambda p, rule:
+                              digest([re.sub(r':\d+(?::\d+)?$', '', p.strip()).replace('\\', '/'), rule]), streams)
+        summaries = {int(n) for stream in streams for n in re.findall(
+            r'(?m)^\s*Found (\d+) errors?\.?\s*$', stream)}
+        if summaries != {sum(ids.values())}:
             return None
     elif kind == 'vitest':
-        summaries = re.findall(r'(?m)^\s*Tests\s+(.+?)\s*\((\d+)\)\s*$', text)
-        if not summaries:
+        summaries = set()
+        for stream in streams:
+            for line, total in re.findall(r'(?m)^\s*Tests\s+(.+?)\s*\((\d+)\)\s*$', stream):
+                counts = {name: int(n) for n, name in re.findall(r'(\d+)\s+(failed|passed|skipped)\b', line)}
+                summaries.add((counts.get('failed', 0), counts.get('passed', 0),
+                               counts.get('skipped', 0), int(total)))
+        if len(summaries) != 1:
             return None
-        line, total = summaries[-1]
-        counts = {name: int(n) for n, name in re.findall(r'(\d+)\s+(failed|passed|skipped)\b', line)}
-        failed, passed, skipped = (counts.get(k, 0) for k in ('failed', 'passed', 'skipped'))
-        if failed < 1 or failed + passed + skipped != int(total):
+        failed, passed, skipped, total = summaries.pop()
+        if failed < 1 or failed + passed + skipped != total:
             return None
-        ids = sorted({digest(' '.join(x.replace('\\', '/').split()))
-                      for x in re.findall(r'(?m)^[ \t]*FAIL[ \t]{2,}([^\n]+)$', text)})
+        ids = sorted({digest(' '.join(x.replace('\\', '/').split())) for stream in streams
+                      for x in re.findall(r'(?m)^[ \t]*FAIL[ \t]{2,}([^\n]+)$', stream)})
         if len(ids) != failed or len(ids) > 2000:
             return None
-        return {'kind': kind, 'ids': dict(Counter(ids)), 'total': int(total), 'passed': passed, 'skipped': skipped}
+        return {'kind': kind, 'ids': dict(Counter(ids)), 'total': total, 'passed': passed, 'skipped': skipped}
     else:
         return None
-    if not ids or len(ids) > 2000:
+    if not ids or sum(ids.values()) > 2000:
         return None
-    return {'kind': kind, 'ids': dict(Counter(ids))}
+    return {'kind': kind, 'ids': dict(ids)}
 
 
 def observe(profile, stdout, stderr, *, complete=True):
-    stdout, stderr = normalized(stdout), normalized(stderr)
-    # Match exact lifecycle command lines, never a substring of the root
-    # command or a declaration printed in the diagnostic prose.
-    phase, start = 0, 0
+    streams = [normalized(stdout).splitlines(), normalized(stderr).splitlines()]
     stages = profile['stages']
     root = profile['root_marker']
-    begun = root is None
-    lines = stdout.splitlines()
-    for i, line in enumerate(lines):
-        m = re.fullmatch(r'\s*[>$]\s+(.+?)\s*', line)
-        if not m:
-            continue
-        marker = ' '.join(m.group(1).split())
-        if not begun:
-            if marker == root:
-                begun, start = True, i + 1
-            continue
-        if phase >= len(stages):
-            break
-        if marker == stages[phase]['marker']:
-            phase += 1
-            start = i + 1
-    kind = stages[phase - 1]['kind'] if phase else profile['kind']
-    evidence = {'profile': profile['signature'], 'phase': phase,
-                'stage': stages[phase - 1]['name'] if phase else 'initial'}
-    if complete and begun:
-        evidence['metric'] = diagnostics(kind, '\n'.join(lines[start:]) + '\n' + stderr)
+    phase = 0
+    evidence = {'profile': profile['signature'], 'phase': 0, 'stage': 'initial'}
+    starts = [0, 0]
+    if root is not None:
+        # pnpm can announce lifecycle commands on either channel (Windows often
+        # uses stderr). The files do not preserve cross-channel chronology.
+        # Require the entire serial prefix, with nondecreasing order on EACH
+        # channel; do not concatenate stdout followed by stderr as a timeline.
+        markers = {root: 0, **{s['marker']: i for i, s in enumerate(stages, 1)}}
+        seen = set()
+        last_phases = [-1, -1]
+        for channel, lines in enumerate(streams):
+            for i, line in enumerate(lines):
+                m = re.fullmatch(r'\s*[>$]\s+(.+?)\s*', line)
+                marker = ' '.join(m.group(1).split()) if m else None
+                if marker not in markers:
+                    continue
+                at = markers[marker]
+                if at < last_phases[channel]:
+                    # A second execution, out-of-order marker or contradictory
+                    # evidence: cannot safely establish an inner-stage prefix.
+                    return evidence
+                if at > last_phases[channel]:
+                    starts[channel] = i + 1
+                last_phases[channel] = at
+                seen.add(at)
+        if not seen or seen != set(range(max(seen) + 1)):
+            return evidence
+        phase = max(seen)
+        evidence.update(phase=phase, stage=stages[phase - 1]['name'] if phase else 'initial')
+        kind = stages[phase - 1]['kind'] if phase else profile['kind']
+        earlier = [profile['kind']] + [s['kind'] for s in stages[:max(0, phase - 1)]] if phase else []
+        # With repeated invocations of the same diagnostic tool, an unmarked
+        # channel may contain a previous phase's errors. Don't award a metric
+        # if we cannot distinguish those outputs. Stage evidence is still valid.
+        if kind in earlier and any(last_phases[i] != phase and streams[i][starts[i]:]
+                                   for i in range(2)):
+            return evidence
+    else:
+        kind = profile['kind']
+    if complete:
+        evidence['metric'] = diagnostics(kind, *('\n'.join(lines[start:])
+                                                  for lines, start in zip(streams, starts)))
     return evidence
 
 

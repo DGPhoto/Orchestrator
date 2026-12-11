@@ -1,0 +1,53 @@
+{
+  "provenance": "Synthetic reproduction of the Windows stderr lifecycle-marker pattern reported by the independent rc8 reviewer; not captured production logs. Paths, diagnostics and data are illustrative.",
+  "scripts": {
+    "verify": "biome ci . && pnpm typecheck && pnpm test && pnpm db:evidence",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "db:evidence": "node scripts/d1-evidence.mjs && node scripts/d1-contract.mjs"
+  },
+  "attempts": [
+    {
+      "stdout": "src/a.ts format ━━━━━━━━━━━\r\nFound 1 error.\r\n",
+      "stderr": "$ biome ci . && pnpm typecheck && pnpm test && pnpm db:evidence\r\n",
+      "stage": "initial",
+      "stagnation": 1,
+      "metric_count": 1
+    },
+    {
+      "stdout": "src/a.ts(12,9): error TS2322: Type A is not assignable to B.\r\nsrc/a.ts(15,9): error TS2322: Type C is not assignable to B.\r\n",
+      "stderr": "$ biome ci . && pnpm typecheck && pnpm test && pnpm db:evidence\r\n$ tsc --noEmit -p tsconfig.json\r\n",
+      "stage": "typecheck",
+      "stagnation": 0,
+      "metric_count": 2
+    },
+    {
+      "stdout": "src/a.ts(20,9): error TS2322: Type A is not assignable to B.\r\n",
+      "stderr": "$ biome ci . && pnpm typecheck && pnpm test && pnpm db:evidence\r\n$ tsc --noEmit -p tsconfig.json\r\n",
+      "stage": "typecheck",
+      "stagnation": 0,
+      "metric_count": 1
+    },
+    {
+      "stdout": "\u001b[31m FAIL  tests/unit/a.test.ts > batch\u001b[0m\r\n FAIL  tests/unit/a.test.ts > interleaving\r\n      Tests 2 failed | 523 passed | 38 skipped (563)\r\n",
+      "stderr": "$ biome ci . && pnpm typecheck && pnpm test && pnpm db:evidence\r\n$ tsc --noEmit -p tsconfig.json\r\n$ vitest run\r\n",
+      "stage": "test",
+      "stagnation": 0,
+      "metric_count": 2
+    },
+    {
+      "stdout": "Tests 525 passed | 38 skipped (563)\r\ndatabase constraint failed\r\n",
+      "stderr": "$ biome ci . && pnpm typecheck && pnpm test && pnpm db:evidence\r\n$ tsc --noEmit -p tsconfig.json\r\n$ vitest run\r\n$ node scripts/d1-evidence.mjs && node scripts/d1-contract.mjs\r\n",
+      "stage": "db:evidence",
+      "stagnation": 0,
+      "metric_count": null
+    },
+    {
+      "stdout": "database constraint failed again\r\n",
+      "stderr": "$ biome ci . && pnpm typecheck && pnpm test && pnpm db:evidence\r\n$ tsc --noEmit -p tsconfig.json\r\n$ vitest run\r\n$ node scripts/d1-evidence.mjs && node scripts/d1-contract.mjs\r\n",
+      "stage": "db:evidence",
+      "stagnation": 1,
+      "metric_count": null
+    }
+  ]
+}
