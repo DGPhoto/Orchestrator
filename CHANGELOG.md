@@ -2,6 +2,7 @@
 
 ## 3.0.0-rc8 (development candidate)
 
+- Backlog recorded (`docs/RC8-BACKLOG.md`): C30 bash-suite progress, C37 config reload, C38 aggregate validation log, C39 no regate of an approved identical SHA, C40 zoned timestamps, C44 coder report in the gate prompt, C50/C51 real quota limits and exact-reset retry, C52 `task redevelop`, C53 failed-first fast-fail validation. Interim instance tools in `tools/interim/`. Not yet implemented.
 - RC8 independent review follow-up (rc8.1 development revision): recognize pnpm lifecycle markers on stderr as well as stdout, without treating concatenated capture files as a timeline. Deduplicate mirrored diagnostics, reject conflicting summaries and marker sequences. Add 14 regression tests, synthetic Windows-style stream fixture and read-only local replay helper. Actual Windows-log replay and native review still required.
 
 - Replace the absolute consecutive validation-failure limit with a persistent high-water stagnation budget. Preserve legacy configuration/state compatibility. Recognize progress through outer steps, restricted serial pnpm child scripts and strict reductions of identifiable Biome/TypeScript/Vitest diagnostics. No validation shortcut or promotion on failure.
