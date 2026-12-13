@@ -5,7 +5,12 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_RESET_DELAY = 8 * 86400
-RESET_PARSER_VERSION = 3
+RESET_PARSER_VERSION = 4
+# Providers print clock times rounded to the minute or hour ("try again at 3:00 PM",
+# "resets 5pm"). A time that has just passed means the reset is imminent or due, not
+# the same time tomorrow or next year (C50): retry shortly instead.
+ROUNDED_RESET_GRACE = 30 * 60
+ROUNDED_RESET_RETRY = 60
 _ISO = r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})'
 _PREFIX = r'(?<![\w-])(?:try again|retry|available again|resets?)'
 _KEY = r'(?<![\w-])(?:"(?:reset|resets_at|resetsAt|reset_at)"|(?:reset|resets_at|resetsAt|reset_at))\s*[:=]\s*'
@@ -59,6 +64,8 @@ def _wall_time(m, now, date=None):
             if max(a, b) > now and min(a, b) <= now + MAX_RESET_DELAY:
                 raise ValueError('ambiguous wall time')
             continue
+        if now - ROUNDED_RESET_GRACE <= a <= now:
+            return now + ROUNDED_RESET_RETRY
         if valid_reset(a, now):
             return a
     raise ValueError('no plausible future reset')
