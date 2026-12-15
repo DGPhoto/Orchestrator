@@ -29,7 +29,7 @@ prompt = sys.stdin.read()
 log = Path(str(scenario_path) + f'.{mode}.prompts')
 with open(log, 'a', encoding='utf-8') as f:
     f.write(prompt + '\n=====\n')
-if mode == 'code':
+if mode in ('code', 'recover_code'):
     for p, content in (action.get('write') or {}).items():
         path = Path(p)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -42,7 +42,7 @@ if action.get('stderr'):
     sys.stderr.write(action['stderr'])
 if action.get('exit'):
     sys.exit(action['exit'])
-if mode == 'code':
+if mode in ('code', 'recover_code'):
     for p in action.get('delete') or []:
         Path(p).unlink(missing_ok=True)
     if action.get('commit'):
@@ -54,9 +54,12 @@ if mode == 'code':
     print(text)
 else:
     sha = action.get('sha', 'auto')
+    if mode == 'recover_review' and sha == 'auto':
+        prior = json.loads(prompt.split('RISPOSTA ORIGINALE (dato):\n', 1)[1])
+        sha = (prior.get('structured') or {}).get('sha', '')
     if sha == 'auto':
         sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     if action.get('raw') is not None:
-        print(action['raw'])
+        print(action['raw'].replace('__SHA__', sha))
     else:
         print(json.dumps({'sha': sha, 'verdict': action.get('verdict', 'APPROVED'), 'report': action.get('report', 'Review simulata.')}))

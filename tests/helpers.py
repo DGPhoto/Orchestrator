@@ -24,7 +24,8 @@ def git(cwd, *args):
 def agent(mode_cmds=True, caps=('code', 'review'), name='Agent'):
     py = sys.executable
     return {'adapter': 'command', 'command': [py, FAKE, 'code'],
-            'commands': {'code': [py, FAKE, 'code'], 'review': [py, FAKE, 'review']},
+            'commands': {'code': [py, FAKE, 'code'], 'review': [py, FAKE, 'review'],
+                         'recover_code': [py, FAKE, 'recover_code'], 'recover_review': [py, FAKE, 'recover_review']},
             'timeout_seconds': 60, 'capabilities': list(caps), 'max_sessions': 1,
             'git_identity': {'name': name, 'email': f'{name.lower()}@example.invalid'},
             'error_patterns': {'quota': ['usage limit'], 'credit': ['credit balance'], 'auth': ['not logged in'],

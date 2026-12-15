@@ -59,7 +59,8 @@ class Permanent(Env):
 
     def test_25_recoverable_agent_error_continues(self):
         self.set_scenario({'code': [{'exit': 3, 'stderr': 'boom imprevisto'}, {'write': {'src/a.txt': 'A'}, 'status': 'DONE'}],
-                           'review': [{'raw': 'non json'}, {'verdict': 'APPROVED'}]})
+                           'review': [{'raw': '{"sha":"__SHA__","verdict":"APPROVED","report":"Review simulata.","extra":true}'}],
+                           'recover_review': [{'verdict': 'APPROVED'}]})
         svc = self.service()
         self.run_ticks(svc, 12)
         self.assertEqual(self.tstate(svc, 'T1')['status'], 'DONE')

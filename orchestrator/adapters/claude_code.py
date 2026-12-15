@@ -6,9 +6,14 @@ In review (ruolo invertibile) il risultato deve contenere un oggetto JSON {sha, 
 Non verificato con il CLI reale in modalità review: dichiarato in docs/ADAPTERS.md.
 """
 import json
+import math
+import os
 import re
+import shutil
+from pathlib import Path
 
-from .base import AUTH, CREDIT, ERROR, QUOTA, RATE_LIMIT, TRANSIENT, Adapter, extract_json_object
+from .base import AUTH, CREDIT, ERROR, QUOTA, RATE_LIMIT, TRANSIENT, Adapter
+from .protocol import strict_json
 
 LIMIT = re.compile(r'(?i)(rate.limit exceeded|usage limit reached|you.ve hit your (?:usage )?limit|hit your (?:session |weekly )?limit|session limit|weekly limit|limit will reset|resets? (?:at )?\d|quota exceeded|HTTP 429|status code 429)')
 OVERLOADED = re.compile(r'(?i)(overloaded|status code 529|HTTP 529|503 service unavailable|ECONNRESET|socket hang up|network error)')
@@ -37,27 +42,55 @@ class ClaudeCodeAdapter(Adapter):
             return TRANSIENT
         return ERROR
 
+    def prepare_command(self, mode, files):
+        args = super().prepare_command(mode, files)
+        native = Path(args[0]).stem.lower() == 'claude'
+        if native and mode.startswith('recover_') and mode not in self.cfg.get('commands', {}):
+            # Format-only recovery must not reopen the write-enabled worktree.
+            # No built-in tools or MCP servers. The OS-user isolation limitation
+            # still applies to configured commands and user-level hooks.
+            empty = Path(files['prompt_file']).with_name('empty-mcp.json')
+            empty.write_text('{"mcpServers":{}}', encoding='utf-8')
+            args = [args[0], '-p', '--output-format', 'json', '--tools', '',
+                    '--strict-mcp-config', '--mcp-config', str(empty)]
+            if self.cfg.get('model'):
+                args += [x.replace('{model}', self.cfg['model']) for x in self.cfg.get('model_args', ['--model', '{model}'])]
+        if (native and ('-p' in args or '--print' in args)
+                and '--output-format' in args and args[args.index('--output-format') + 1:][:1] == ['json']
+                and self.cfg.get('structured_output', 'auto') is not False
+                and not any(a == '--json-schema' or a.startswith('--json-schema=') for a in args)):
+            # A JSON argument through cmd.exe/npm shims has not been validated
+            # on Windows. Do not silently add an unverified quoting path.
+            exe = shutil.which(args[0]) or args[0]
+            if os.name != 'nt' or Path(exe).suffix.lower() not in ('.cmd', '.bat'):
+                args += ['--json-schema', files['schema_json']]
+        return args
+
     def parse_output(self, mode, stdout, files):
         try:
-            obj = json.loads(stdout)
+            obj = strict_json(stdout)
         except ValueError:
-            return stdout, None, {'is_error': False, 'invalid': True}
-        if isinstance(obj, list):  # stream completo: l'ultimo elemento è il risultato
-            obj = next((x for x in reversed(obj) if isinstance(x, dict) and x.get('type') == 'result'), {})
-        text = obj.get('result', '') if isinstance(obj, dict) else ''
-        meta = {'is_error': bool(obj.get('is_error')) if isinstance(obj, dict) else False,
-                'cost_usd': obj.get('total_cost_usd') if isinstance(obj, dict) else None,
-                'session_id': obj.get('session_id') if isinstance(obj, dict) else None,
-                'usage': obj.get('usage') if isinstance(obj, dict) else None}
-        structured = extract_json_object(text) if mode == 'review' else None
-        return text, structured, meta
-
-    def finish(self, mode, r, files, res, now):
-        res = super().finish(mode, r, files, res, now)
-        if res.kind == 'ok' and mode == 'code':
-            try:
-                json.loads(r.stdout)
-            except ValueError:
-                res.kind = 'invalid_output'
-                res.detail = 'Output Claude non è JSON'
-        return res
+            return stdout, None, {'invalid': 'Envelope JSON Claude non valido'}
+        if isinstance(obj, list):
+            results = [x for x in obj if isinstance(x, dict) and x.get('type') == 'result']
+            if len(results) != 1:
+                return stdout, None, {'invalid': 'Envelope Claude senza risultato univoco'}
+            obj = results[0]
+        if not isinstance(obj, dict) or obj.get('type') != 'result':
+            return stdout, None, {'invalid': 'Envelope Claude senza risultato'}
+        text = obj.get('result', '')
+        cost = obj.get('total_cost_usd')
+        if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
+            cost = None
+        meta = {'is_error': obj.get('is_error') is True, 'cost_usd': cost,
+                'session_id': obj.get('session_id') if isinstance(obj.get('session_id'), str) else None,
+                'usage': obj.get('usage') if isinstance(obj.get('usage'), dict) else {},
+                'structured_present': 'structured_output' in obj}
+        if 'is_error' in obj and type(obj['is_error']) is not bool:
+            meta['invalid'] = 'Campo is_error non booleano'
+        if not isinstance(text, str):
+            meta['invalid'] = 'Campo result non testuale'
+            text = stdout
+        if obj.get('subtype') == 'error_max_structured_output_retries':
+            meta['protocol_error'] = 'Tentativi di output strutturato esauriti dal provider'
+        return text, obj.get('structured_output'), meta

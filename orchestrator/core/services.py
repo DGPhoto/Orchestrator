@@ -5,6 +5,7 @@ mai un arresto; il ripristino è automatico all'orario dichiarato o con backoff 
 Nessuna chiamata di prova agli agenti: il primo lavoro utile dopo l'attesa fa da verifica.
 """
 from .util import iso
+from ..adapters.quota_reset import MAX_RESET_DELAY, finite_time, parse_reset, valid_reset
 
 AVAILABLE, WAITING_QUOTA, WAITING_RATE_LIMIT = 'AVAILABLE', 'WAITING_QUOTA', 'WAITING_RATE_LIMIT'
 TEMPORARILY_UNAVAILABLE, REQUIRES_HUMAN, DISABLED = 'TEMPORARILY_UNAVAILABLE', 'REQUIRES_HUMAN', 'DISABLED'
@@ -56,6 +57,42 @@ class Services:
             s.update(status=AVAILABLE, reason=None, since=None, until=None, next_attempt=None, attempts=0, tasks=[])
             self.save()
 
+    def repair_waits(self, backoffs):
+        """Under the coordinator lock, repair legacy/implausible temporary waits.
+
+        Preserve genuine verified waits and operator-disabled/permanent states.
+        Legacy reset evidence is re-parsed only from the saved reason, not the
+        previously selected timestamp. Missing evidence uses bounded backoff.
+        """
+        now = self.clock.now()
+        changed = False
+        for sid, s in self.data.items():
+            if s.get('status') not in WAITING:
+                continue
+            nxt, until = s.get('next_attempt'), s.get('until')
+            plausible = (finite_time(nxt) and nxt <= now + MAX_RESET_DELAY + 30
+                         and (until is None or finite_time(until) and until <= now + MAX_RESET_DELAY))
+            if s.get('reset_parser') == 2 and plausible:
+                continue
+            if plausible and until is None and finite_time(nxt):
+                # Old fallback waits have no untrusted provider timestamp.
+                continue
+            origin = s.get('last_attempt') or s.get('since')
+            parsed = parse_reset(s.get('reason') or '', origin) if finite_time(origin) and origin <= now else None
+            if parsed is not None:
+                new = max(now, parsed + 30)
+            else:
+                delays = backoffs.get(sid) or [900]
+                new = now + min(7200, max(30, delays[0]))
+            s.update(until=parsed, next_attempt=new, reset_parser=2,
+                     generation=s.get('generation', 0) + 1)
+            changed = True
+            self.log.emit('WARN', sid.upper(), f'{sid}: repaired unverified/implausible quota wait; next attempt {iso(new)}',
+                          agent=sid, event='service_wait_repaired', old_next_attempt=nxt,
+                          old_until=until, next_attempt=iso(new))
+        if changed:
+            self.save()
+
     def temporary(self, sid, status, reason, reset_at, backoff, task=None):
         """Pausa automatica. reset_at dal provider se noto, altrimenti backoff crescente."""
         s = self.get(sid)
@@ -67,17 +104,26 @@ class Services:
             s['since'] = now
             s['attempts'] = 0
         s['attempts'] += 1
-        if reset_at:
+        if reset_at is not None and not valid_reset(reset_at, now):
+            self.log.emit('WARN', sid.upper(), f'{sid}: ignored implausible reset time; using backoff',
+                          agent=sid, task=task, event='service_reset_rejected')
+            reset_at = None
+        if reset_at is not None:
             # piccolo margine: non riprendere prima del ripristino effettivo; se è già passato, subito
             nxt = max(reset_at + 30, now)
             source = 'orario dichiarato dal servizio'
         else:
             delays = backoff or [900]
-            nxt = now + delays[min(s['attempts'] - 1, len(delays) - 1)]
+            nxt = now + min(MAX_RESET_DELAY, max(30, delays[min(s['attempts'] - 1, len(delays) - 1)]))
             source = 'backoff'
-        if s['status'] in WAITING:
-            nxt = max(nxt, s.get('next_attempt') or 0)
-        s.update(status=status, reason=reason[:500], until=reset_at, next_attempt=nxt, generation=s.get('generation', 0) + 1)
+        old_next = s.get('next_attempt')
+        old_until = s.get('until')
+        if s['status'] in WAITING and s.get('reset_parser') == 2 and finite_time(old_next) and now < old_next <= now + MAX_RESET_DELAY + 30:
+            if old_next > nxt:
+                nxt, reset_at = old_next, old_until
+                source = 'previous verified wait'
+        s.update(status=status, reason=reason[:500], until=reset_at, next_attempt=nxt, reset_parser=2,
+                 generation=s.get('generation', 0) + 1)
         if task and task not in s['tasks']:
             s['tasks'].append(task)
         self.save()

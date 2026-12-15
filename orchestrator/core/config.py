@@ -22,7 +22,7 @@ DEFAULTS = {
     'schema_version': 1,
     'workers': {'development': 1, 'validation': 1, 'max_unreviewed_candidates': 1},
     'develop': {'stall_limit': 3, 'no_change_limit': 2, 'report_window_chars': 18000,
-                'evidence_window_chars': 22000},
+                'evidence_window_chars': 22000, 'protocol_error_limit': 3},
     'review': {'max_fix_rounds': 6, 'publish_reports': False,
                'verdict_labels': {'APPROVED': 'APPROVED', 'CHANGES_REQUIRED': 'CHANGES REQUIRED',
                                   'VERIFICATION_PENDING': 'VERIFICATION PENDING', 'STOP': 'STOP'}},
@@ -46,7 +46,7 @@ AGENT_DEFAULTS = {
     'timeout_seconds': 2700, 'max_sessions': 1, 'capabilities': ['code', 'review'],
     'input': 'stdin', 'instructions': {}, 'git_identity': None,
     'quota': {'backoff_seconds': [900, 1800, 3600, 7200], 'alarm_after_hours': 6},
-    'error_patterns': {}, 'cost_limit_usd': None, 'workdir': 'task',
+    'error_patterns': {}, 'cost_limit_usd': None, 'workdir': 'task', 'structured_output': 'auto',
 }
 
 _ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
@@ -177,6 +177,8 @@ class ProjectConfig:
                         re.compile(p)
                     except re.error as ex:
                         errors.append(f'agents.{aid}.error_patterns.{k}: regex non valida ({ex})')
+            if not (a.get('structured_output') == 'auto' or type(a.get('structured_output')) is bool):
+                errors.append(f'agents.{aid}.structured_output: auto, true o false')
             if int(a.get('max_sessions', 1)) < 1:
                 errors.append(f'agents.{aid}.max_sessions >= 1')
         roles = d.get('roles') or {}
@@ -194,6 +196,9 @@ class ProjectConfig:
         w = d['workers']
         if int(w.get('development', 1)) < 1 or int(w.get('validation', 1)) < 1:
             errors.append('workers.development e workers.validation >= 1')
+        protocol_limit = d['develop'].get('protocol_error_limit')
+        if type(protocol_limit) is not int or protocol_limit < 1:
+            errors.append('develop.protocol_error_limit: intero >= 1')
         names = set()
         for s in d['validation']['steps']:
             if not s.get('name') or s['name'] in names:
