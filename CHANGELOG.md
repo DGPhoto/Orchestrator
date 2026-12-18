@@ -2,6 +2,10 @@
 
 ## 3.0.0-rc8 (development candidate)
 
+- rc8.5 review follow-up: defer expensive dependency probes while a worker is occupied; retain mandatory fresh checks before dispatch. Avoid rewriting unchanged serialized service snapshots and profiling successful direct validation commands. Native H3 performance gate remains open; unchanged timeouts, profiling helper and native comparison protocol in `docs/RC8-REVIEW-FOLLOWUP.md`.
+- C02: handle Windows read-only files in private test-suite cleanup, with narrow one-shot retry and fail-closed handling of sharing/ACL/link errors. Native-only regression included.
+- C04: independent C50 review of Claude's original commit with calendar-boundary findings addressed by rc8.3, additional DST/conflicting-evidence coverage; no self-approval of the successor.
+
 - C53: named `test_suite` validation steps, persistent mandate-scoped failed-first retries, mandatory complete rerun before gates, per-case physical work/temp directories and configurable bounded parallelism with exclusive barriers. Process registry context carried into each test worker. Existing opaque command steps remain unchanged; selective retry requires explicit named cases. See `docs/RC8-TEST-SUITES.md`.
 
 - RC8 development continuation (18 Dec): C30 recognizes complete Bash suite summaries on both streams, rejects ambiguous summaries and smaller suites, and measures stagnation against the best observation. David reconfirmed no absolute failure cap; three consecutive stagnant validations remain the limit. Regression: ten improving failed attempts across restart, then green validation, review and integration.

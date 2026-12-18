@@ -725,7 +725,20 @@ class Service:
         if self.quarantined(rid, ib):
             return (WAITING_SERVICE, f'branch {ib} in quarantena')
         if not (s and s.get('integration_journal')):
-            ok, why = self.deps_state(task, states)
+            # A dependency Git probe may launch several durably tracked
+            # subprocesses. Do not start it simply to learn that no worker
+            # can accept this candidate. The cache is still tick-scoped and
+            # a real probe is mandatory before dispatch when capacity returns.
+            role = AGENT_STEPS.get(step)
+            agent = self.config.role_agent(role) if role else None
+            lane_full = (
+                (step == STEP_DEVELOP and running_steps.count(step) >= int(workers.get('development', 1)))
+                or (step == STEP_PUBLISH and running_steps.count(step) >= int(workers.get('validation', 1)))
+                or (step == STEP_INTEGRATE and any(j.step == step and j.task['repository'] == rid
+                                                  for j in self.jobs.values()))
+                or (agent is not None and sum(j.agent == agent for j in self.jobs.values())
+                    >= int(self.config.agents[agent].get('max_sessions', 1))))
+            ok, why = self.deps_state(task, states, probe=not lane_full)
             if not ok:
                 return ('dep', why)
             if self.missing_approvals(task, 'start'):

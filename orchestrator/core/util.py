@@ -69,12 +69,21 @@ def read_json(path, default=None):
         raise
 
 
-def write_json(path, data, attempts=5):
+def write_json(path, data, attempts=5, *, skip_unchanged=False):
     """Scrittura atomica. Su Windows os.replace può fallire se un lettore tiene aperto il file:
     pochi tentativi ravvicinati, poi l'errore risale (lo stato non si perde in silenzio)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=False) + '\n'
+    if skip_unchanged:
+        # Only used for repeated service snapshots, not for heartbeat,
+        # process markers, journals or task transitions. Check the actual
+        # on-disk contents, not a cached value or mtime.
+        try:
+            if path.read_text(encoding='utf-8') == text:
+                return
+        except (OSError, UnicodeError):
+            pass  # missing/unreadable snapshot follows the normal write path
     tmp = path.with_name(path.name + f'.{os.getpid()}.tmp')
     last = None
     for i in range(attempts):

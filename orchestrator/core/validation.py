@@ -14,7 +14,7 @@ from pathlib import Path
 from .procs import build_env, kill_tree, resolve_command, run_process, tracked_popen
 from .util import stamp
 from .testsuite import run_suite, suite_command
-from .validation_progress import observe, script_profile
+from .validation_progress import observe, pnpm_script, script_profile
 
 
 def _tail(text, n=4500):
@@ -123,14 +123,18 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
         elif step.get('type', 'command') == 'http_smoke':
             res = http_smoke(step, cwd, log_dir, env, cancel)
         else:
-            profile = script_profile(step['command'], cwd)
+            # Only pnpm script graphs depend on mutable workspace contents.
+            # Green direct commands do not produce progress evidence at all.
+            profile = script_profile(step['command'], cwd) if pnpm_script(step['command']) else None
             r = run_process(step['command'], cwd, log_dir, f"validate-{step['name']}",
                             timeout=step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), env=env, cancel=cancel)
             out = r.stdout + ('\n[stderr]\n' + r.stderr if r.stderr else '')
             res = {'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1 if r.timed_out or r.cancelled else r.returncode,
                    'log': str(r.stdout_path), 'tail': _tail(out) + ('\n[timeout]' if r.timed_out else '')}
-            if res['exit'] != 0 and not r.cancelled and profile == script_profile(step['command'], cwd):
-                res['progress'] = observe(profile, r.stdout, r.stderr, complete=not r.timed_out)
+            if res['exit'] != 0 and not r.cancelled:
+                after = script_profile(step['command'], cwd)
+                if profile is None or profile == after:
+                    res['progress'] = observe(after, r.stdout, r.stderr, complete=not r.timed_out)
         if focused is not None and not results:
             res['failed_first_log'] = focused['log']
         results.append(res)

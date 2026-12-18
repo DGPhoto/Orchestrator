@@ -100,7 +100,8 @@ class Store:
                                           'quarantined_repos': {}})
 
     def save_service(self, s):
-        self.put('service.json', s)
+        with self.lock:
+            write_json(self.state_dir / 'service.json', s, skip_unchanged=True)
 
     def integration_key(self, rid, branch):
         return f'integration/{safe_name(rid)}__{safe_name(branch)}.json'

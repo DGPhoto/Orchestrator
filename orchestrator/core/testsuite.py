@@ -7,6 +7,7 @@ import concurrent.futures
 import os
 import shutil
 import stat
+import sys
 import uuid
 from contextvars import copy_context
 from pathlib import Path
@@ -78,6 +79,60 @@ def _snapshot(source, dest, cancel=None):
     _copy(root, dest, cancel, symlinks=True, ignore=lambda _d, names: [n for n in names if n.casefold() == '.git'])
 
 
+
+def _retry_readonly_delete(root, fn, path, error):
+    """Retry only deletion of a verified, local Windows read-only entry.
+
+    Do not chmod a symlink/junction, traverse a reparse parent, or relax ACLs.
+    Any second error propagates, so cleanup cannot become a false green gate.
+    """
+    if (not isinstance(error, PermissionError) or getattr(error, 'winerror', None) != 5
+            or fn not in (os.unlink, os.remove, os.rmdir)):
+        raise error
+    p = Path(os.path.abspath(path))
+    try:
+        relative = p.relative_to(root)
+    except ValueError:
+        raise error
+    # lstat every component without following links. The caller has already
+    # drained the contained process group, and owns this private directory.
+    current = root
+    for part in ('', *relative.parts):
+        current = current / part
+        info = current.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise error
+    if not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_READONLY:
+        raise error
+    # Hard links made by a test might refer to files outside the private tree.
+    if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        raise error
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        raise error
+    os.chmod(p, stat.S_IWRITE)
+    fn(p)
+
+
+def _remove_tree(path):
+    if os.name != 'nt':
+        shutil.rmtree(path)
+        return
+    root = Path(os.path.abspath(path))
+    # Do not resolve the root: a test might have replaced it with a junction.
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError(f'Root di pulizia non sicura: {root}')
+
+    def onexc(fn, name, error):
+        _retry_readonly_delete(root, fn, name, error)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(root, onexc=onexc)
+    else:
+        shutil.rmtree(root, onerror=lambda fn, name, exc: onexc(fn, name, exc[1]))
+
 def suite_command(step):
     return 'test_suite:' + step['name']
 
@@ -128,8 +183,8 @@ def _case(case, index, snapshot, directory, env, timeout, cancel):
                       tail=(r.stdout + ('\n[stderr]\n' + r.stderr if r.stderr else ''))[-1800:] +
                       ('\n[timeout]' if r.timed_out else ''), complete=r.returncode >= 0 and not (r.timed_out or r.cancelled))
     try:
-        shutil.rmtree(work)
-        shutil.rmtree(tmp)
+        _remove_tree(work)
+        _remove_tree(tmp)
     except OSError as ex:
         # No successful gate if isolated workspace cleanup is uncertain.
         result.update(exit=-1, complete=False, tail=result['tail'] + f'\nPulizia directory fallita: {ex}')
@@ -218,7 +273,7 @@ def run_suite(step, cwd, log_dir, env, timeout, cancel=None, only=None):
     result['failed_tests'] = [r['name'] for r in failed]
     result['exit'] = 1 if failed else 0
     try:
-        shutil.rmtree(snapshot)
+        _remove_tree(snapshot)
     except OSError as ex:
         result['exit'] = -1
         result['tail'] = f'Pulizia snapshot fallita: {ex}\n'
