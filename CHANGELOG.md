@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.0.0-rc8 (development candidate)
+
+- rc8.5 review follow-up: defer expensive dependency probes while a worker is occupied; retain mandatory fresh checks before dispatch. Avoid rewriting unchanged serialized service snapshots and profiling successful direct validation commands. Native H3 performance gate remains open; unchanged timeouts, profiling helper and native comparison protocol in `docs/RC8-REVIEW-FOLLOWUP.md`.
+- C02: handle Windows read-only files in private test-suite cleanup, with narrow one-shot retry and fail-closed handling of sharing/ACL/link errors. Native-only regression included.
+- C04: independent C50 review of Claude's original commit with calendar-boundary findings addressed by rc8.3, additional DST/conflicting-evidence coverage; no self-approval of the successor.
+
+- C53: named `test_suite` validation steps, persistent mandate-scoped failed-first retries, mandatory complete rerun before gates, per-case physical work/temp directories and configurable bounded parallelism with exclusive barriers. Process registry context carried into each test worker. Existing opaque command steps remain unchanged; selective retry requires explicit named cases. See `docs/RC8-TEST-SUITES.md`.
+
+- RC8 development continuation (18 Dec): C30 recognizes complete Bash suite summaries on both streams, rejects ambiguous summaries and smaller suites, and measures stagnation against the best observation. David reconfirmed no absolute failure cap; three consecutive stagnant validations remain the limit. Regression: ten improving failed attempts across restart, then green validation, review and integration.
+- C50 independent follow-up: fix rounded quota resets across local midnight and New Year, preserve bounded fallback and DST ambiguity handling, increment reset parser to 5; two new boundary regressions. C51 exact provider telemetry remains pending.
+
+- C50 (rc8.2): a provider clock time that has just passed ("try again at 3:00 PM", "resets 3pm", "resets Dec 13, 5pm") is treated as an imminent reset, retried after 60 s, instead of the same time tomorrow or next year. Grace window 30 min; beyond it the previous behaviour is unchanged. Reset parser version 4, so waits persisted by version 3 are re-parsed on restart. 6 regression tests, red without the fix. Written by Claude at David's request (ChatGPT weekly quota exhausted); independent review by a separate Claude session pending.
+- Backlog recorded (`docs/RC8-BACKLOG.md`): C30 bash-suite progress, C37 config reload, C38 aggregate validation log, C39 no regate of an approved identical SHA, C40 zoned timestamps, C44 coder report in the gate prompt, C50/C51 real quota limits and exact-reset retry, C52 `task redevelop`, C53 failed-first fast-fail validation. Interim instance tools in `tools/interim/`. Not yet implemented.
+- RC8 independent review follow-up (rc8.1 development revision): recognize pnpm lifecycle markers on stderr as well as stdout, without treating concatenated capture files as a timeline. Deduplicate mirrored diagnostics, reject conflicting summaries and marker sequences. Add 14 regression tests, synthetic Windows-style stream fixture and read-only local replay helper. Actual Windows-log replay and native review still required.
+
+- Replace the absolute consecutive validation-failure limit with a persistent high-water stagnation budget. Preserve legacy configuration/state compatibility. Recognize progress through outer steps, restricted serial pnpm child scripts and strict reductions of identifiable Biome/TypeScript/Vitest diagnostics. No validation shortcut or promotion on failure.
+- Retry transient PermissionError on manager/state.json reads (N2). Suppress GCM interactive prompts in the parent release poll (N4). Avoid stale prolonged quota-wait alarms during an active retry.
+- Add focused regressions including five failed validations followed by successful review/integration and task-local stagnation with independent work. Native Windows/full lifecycle review pending; N1 uncertain spawn recovery deferred.
+
 ## 3.0.0-rc7 (development candidate)
 
 - Independent manual parent, hourly trusted Git tag checks, versioned staging, asynchronous release polling, managed startup probation, graceful drain, persistent desired state and transaction journal, bounded crash recovery and pre-activation rollback. No service, scheduled task, signatures or automatic parent updates in this scope.

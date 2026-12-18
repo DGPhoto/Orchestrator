@@ -34,6 +34,7 @@ class ReleaseChannel:
     def command(self, *args, cwd=None, timeout=30):
         env = os.environ.copy()
         env['GIT_TERMINAL_PROMPT'] = '0'
+        env['GCM_INTERACTIVE'] = 'never'
         return subprocess.run([self.git, *args], cwd=cwd, env=env, check=True,
                               capture_output=True, encoding='utf-8', timeout=timeout).stdout.strip()
 

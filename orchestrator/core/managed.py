@@ -14,7 +14,15 @@ READY_TIMEOUT = 180
 
 
 def state(instance):
-    return read_json(instance / 'manager' / 'state.json', {})
+    # Windows readers can race with the parent's atomic replacement. Retry
+    # only sharing/permission failures; never accept stale state or bypass STOP.
+    for attempt in range(10):
+        try:
+            return read_json(instance / 'manager' / 'state.json', {})
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(.05)
 
 
 def preflight(service, token):

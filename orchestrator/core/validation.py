@@ -13,6 +13,8 @@ from pathlib import Path
 
 from .procs import build_env, kill_tree, resolve_command, run_process, tracked_popen
 from .util import stamp
+from .testsuite import run_suite, suite_command
+from .validation_progress import observe, pnpm_script, script_profile
 
 
 def _tail(text, n=4500):
@@ -83,7 +85,7 @@ def run_pre_steps(cfg, cwd, changed_paths, log_dir, env_cfg, cancel=None):
     return results
 
 
-def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None):
+def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_first=None):
     """Esegue i passi nell'ordine; si ferma al primo fallimento. names limita ai passi indicati."""
     Path(log_dir).mkdir(parents=True, exist_ok=True)
     env = build_env(env_cfg)
@@ -93,19 +95,48 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None):
     if names is not None and (not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in {s['name'] for s in configured} for n in names) or len(set(names)) != len(names)):
         return [{'name': 'configuration', 'command': '-', 'exit': -1, 'log': '', 'tail': 'Selettori di validazione non validi'}], []
     steps = [s for s in configured if names is None or s['name'] in names]
+    # The pending list is task/mandate/base-scoped by the pipeline. Run those
+    # tests before any full validation steps. Invalid/stale selectors never
+    # replace the full run. A green subset is NOT a validation success.
+    focused = None
+    if isinstance(failed_first, dict):
+        for index, step in enumerate(steps):
+            if step.get('type') != 'test_suite' or step['name'] != failed_first.get('step'):
+                continue
+            ids = failed_first.get('tests')
+            known = {c['name'] for c in step['tests']}
+            if (isinstance(ids, list) and ids and all(isinstance(n, str) and n in known for n in ids)
+                    and len(ids) == len(set(ids))):
+                focused = run_suite(step, cwd, log_dir, env,
+                                    step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), cancel, only=ids)
+                if focused['exit'] != 0:
+                    focused['validation_prefix'] = index
+                    return [focused], steps
+            break
     results = []
     for step in steps:
         if cancel is not None and cancel.is_set():
-            results.append({'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'annullato'})
+            results.append({'name': step['name'], 'command': suite_command(step) if step.get('type') == 'test_suite' else ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'annullato'})
             break
-        if step.get('type', 'command') == 'http_smoke':
+        if step.get('type') == 'test_suite':
+            res = run_suite(step, cwd, log_dir, env, step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), cancel)
+        elif step.get('type', 'command') == 'http_smoke':
             res = http_smoke(step, cwd, log_dir, env, cancel)
         else:
+            # Only pnpm script graphs depend on mutable workspace contents.
+            # Green direct commands do not produce progress evidence at all.
+            profile = script_profile(step['command'], cwd) if pnpm_script(step['command']) else None
             r = run_process(step['command'], cwd, log_dir, f"validate-{step['name']}",
                             timeout=step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), env=env, cancel=cancel)
             out = r.stdout + ('\n[stderr]\n' + r.stderr if r.stderr else '')
             res = {'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1 if r.timed_out or r.cancelled else r.returncode,
                    'log': str(r.stdout_path), 'tail': _tail(out) + ('\n[timeout]' if r.timed_out else '')}
+            if res['exit'] != 0 and not r.cancelled:
+                after = script_profile(step['command'], cwd)
+                if profile is None or profile == after:
+                    res['progress'] = observe(after, r.stdout, r.stderr, complete=not r.timed_out)
+        if focused is not None and not results:
+            res['failed_first_log'] = focused['log']
         results.append(res)
         if res['exit'] != 0:
             break
@@ -113,4 +144,14 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None):
 
 
 def validation_ok(results, steps):
-    return bool(steps) and len(results) == len(steps) and all(r['exit'] == 0 for r in results)
+    if not steps or len(results) != len(steps):
+        return False
+    for r, s in zip(results, steps):
+        if r['exit'] != 0 or r.get('focused') or r.get('name') != s['name']:
+            return False
+        if s.get('type') == 'test_suite':
+            cases = r.get('test_results', [])
+            if (not cases or [c.get('name') for c in cases] != [c['name'] for c in s['tests']]
+                    or not all(c.get('exit') == 0 and c.get('complete') is True for c in cases)):
+                return False
+    return True

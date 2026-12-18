@@ -669,7 +669,7 @@ class Service:
         if missing:
             return BLOCKED_HUMAN, 'approvazioni mancanti: ' + ', '.join(missing)
         if s:
-            if s.get('step') == STEP_DEVELOP and (s.get('verdict') in ('CHANGES_REQUIRED', 'VERIFICATION_PENDING') or s['counters'].get('validation_failures')):
+            if s.get('step') == STEP_DEVELOP and (s.get('verdict') in ('CHANGES_REQUIRED', 'VERIFICATION_PENDING') or s['counters'].get('validation_failures') or s.get('validation_progress')):
                 return FIXING, 'correzioni dopo gate o validazione'
             return READY, f"prossimo passo: {s.get('step')}"
         return READY, 'eseguibile'
@@ -725,7 +725,20 @@ class Service:
         if self.quarantined(rid, ib):
             return (WAITING_SERVICE, f'branch {ib} in quarantena')
         if not (s and s.get('integration_journal')):
-            ok, why = self.deps_state(task, states)
+            # A dependency Git probe may launch several durably tracked
+            # subprocesses. Do not start it simply to learn that no worker
+            # can accept this candidate. The cache is still tick-scoped and
+            # a real probe is mandatory before dispatch when capacity returns.
+            role = AGENT_STEPS.get(step)
+            agent = self.config.role_agent(role) if role else None
+            lane_full = (
+                (step == STEP_DEVELOP and running_steps.count(step) >= int(workers.get('development', 1)))
+                or (step == STEP_PUBLISH and running_steps.count(step) >= int(workers.get('validation', 1)))
+                or (step == STEP_INTEGRATE and any(j.step == step and j.task['repository'] == rid
+                                                  for j in self.jobs.values()))
+                or (agent is not None and sum(j.agent == agent for j in self.jobs.values())
+                    >= int(self.config.agents[agent].get('max_sessions', 1))))
+            ok, why = self.deps_state(task, states, probe=not lane_full)
             if not ok:
                 return ('dep', why)
             if self.missing_approvals(task, 'start'):
@@ -978,7 +991,11 @@ class Service:
             self.log.emit(lvl, 'ORCHESTRATOR', f'Stato: {st}' + (f' ({reason})' if reason else ''), event='status', status=st)
         for sid, s in self.services.data.items():
             alarm_h = (self.config.agents.get(sid, {}).get('quota') or {}).get('alarm_after_hours')
-            if self.services.waiting_alarm(sid, alarm_h) and s.get('alarmed_since') != s.get('since'):
+            # A real retry is already in flight; report a prolonged wait only
+            # when no useful session is attempting recovery.
+            if (not any(job.agent == sid for job in self.jobs.values())
+                    and self.services.waiting_alarm(sid, alarm_h)
+                    and s.get('alarmed_since') != s.get('since')):
                 s['alarmed_since'] = s.get('since')
                 self.services.save()
                 self.notify('service_requires_human', f"wait:{sid}:{s.get('since')}", f'{sid} in attesa da oltre {alarm_h} ore: {s.get("reason")}')

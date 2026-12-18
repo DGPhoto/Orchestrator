@@ -5,7 +5,12 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_RESET_DELAY = 8 * 86400
-RESET_PARSER_VERSION = 3
+RESET_PARSER_VERSION = 5
+# Providers print clock times rounded to the minute or hour ("try again at 3:00 PM",
+# "resets 5pm"). A time that has just passed means the reset is imminent or due, not
+# the same time tomorrow or next year (C50): retry shortly instead.
+ROUNDED_RESET_GRACE = 30 * 60
+ROUNDED_RESET_RETRY = 60
 _ISO = r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})'
 _PREFIX = r'(?<![\w-])(?:try again|retry|available again|resets?)'
 _KEY = r'(?<![\w-])(?:"(?:reset|resets_at|resetsAt|reset_at)"|(?:reset|resets_at|resetsAt|reset_at))\s*[:=]\s*'
@@ -42,7 +47,7 @@ def _wall_time(m, now, date=None):
     local = dt.datetime.fromtimestamp(now, tz)
     if date:
         month, day, year = date
-        years = [year] if year else [local.year, local.year + 1]
+        years = [year] if year else [local.year - 1, local.year, local.year + 1]
         dates = []
         for y in years:
             try:
@@ -51,14 +56,18 @@ def _wall_time(m, now, date=None):
                 continue
     else:
         today = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        dates = [today, today + dt.timedelta(days=1)]
+        dates = [today - dt.timedelta(days=1), today, today + dt.timedelta(days=1)]
+    # The preceding day/year may contain a recently elapsed rounded reset.
+    # Dates outside the small grace and future windows are ignored.
     for cand in dates:
         a, b = cand.replace(fold=0).timestamp(), cand.replace(fold=1).timestamp()
         if a != b:
             # DST overlap/gap: do not guess an offset.
-            if max(a, b) > now and min(a, b) <= now + MAX_RESET_DELAY:
+            if max(a, b) >= now - ROUNDED_RESET_GRACE and min(a, b) <= now + MAX_RESET_DELAY:
                 raise ValueError('ambiguous wall time')
             continue
+        if now - ROUNDED_RESET_GRACE <= a <= now:
+            return now + ROUNDED_RESET_RETRY
         if valid_reset(a, now):
             return a
     raise ValueError('no plausible future reset')

@@ -4,7 +4,7 @@ Generic, persistent and configurable AI-assisted software development orchestrat
 
 Coordinates coding, validation, independent review, fixes and controlled Git integration. Python 3.10+ and Git; the engine uses only the Python standard library. Agent CLIs are configured separately.
 
-**Version: 3.0.0-rc7 — release candidate, not approved for deployment.**
+**Version: 3.0.0-rc8 — release candidate, not approved for deployment.**
 
 ```sh
 python -m orchestrator --version
@@ -19,3 +19,5 @@ Development candidates require independent review before promotion.
 The validation and agent commands run under the coordinator's OS identity; this version does not provide a security sandbox. Only run trusted workloads in an appropriate environment.
 
 RC7 managed-engine development: see `docs/design/rc7-supervisor-mandate.md` and `docs/RC7-OPERATIONS.md`. The stable local parent is `python -B -m supervisor_runtime --config FILE`. Independent review and native tests are required before use.
+
+RC8 validation stagnation policy and supervisor fixes: see `docs/RC8-VALIDATION.md`. Development candidate; no engine tag is authorized.
