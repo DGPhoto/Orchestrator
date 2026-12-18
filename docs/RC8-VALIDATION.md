@@ -160,3 +160,11 @@ The Bash regression uses a synthetic suite and actual Bash subprocesses with
 local Git and simulated agents, including ten improving failed validations,
 a restart, final green validation, independent review and integration. Real
 BRIC suite output and real Windows pnpm logs still need independent replay.
+
+## Named test suites (C53)
+
+See `RC8-TEST-SUITES.md` for failed-first and isolated parallel execution.
+A focused failed attempt never earns outer-step credit from checks it did not
+run. It can earn metric progress by proving the strict subset of previously
+failing declared test IDs. Green focused results never fulfill the validation
+gate: a separate complete rerun is required, including previously green cases.

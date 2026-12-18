@@ -5,6 +5,7 @@ di autenticazione già configurate dagli strumenti (es. `env.set_from_env`).
 """
 import copy
 import json
+import math
 import re
 from pathlib import Path
 
@@ -208,9 +209,40 @@ class ProjectConfig:
                 errors.append('validation.steps: nome obbligatorio e univoco')
             names.add(s.get('name'))
             typ = s.get('type', 'command')
-            if typ not in ('command', 'http_smoke'):
+            if typ not in ('command', 'http_smoke', 'test_suite'):
                 errors.append(f"validation.steps.{s.get('name')}: tipo {typ} non supportato")
-            if not isinstance(s.get('command'), list) or not s['command']:
+            if typ == 'test_suite':
+                label = f"validation.steps.{s.get('name')}"
+                if 'command' in s:
+                    errors.append(f'{label}: test_suite usa tests, non command')
+                parallelism = s.get('parallelism', 1)
+                if type(parallelism) is not int or not 1 <= parallelism <= 32:
+                    errors.append(f'{label}.parallelism: intero fra 1 e 32')
+                cases = s.get('tests')
+                if not isinstance(cases, list) or not cases:
+                    errors.append(f'{label}.tests: lista non vuota')
+                    cases = []
+                case_names = set()
+                for case in cases:
+                    if not isinstance(case, dict):
+                        errors.append(f'{label}.tests: oggetto obbligatorio')
+                        continue
+                    name = case.get('name')
+                    if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', name)
+                            or name.casefold() in case_names):
+                        errors.append(f'{label}.tests: nome valido e univoco obbligatorio (case-insensitive)')
+                    else:
+                        case_names.add(name.casefold())
+                    command = case.get('command')
+                    if (not isinstance(command, list) or not command or
+                            any(not isinstance(arg, str) or '\x00' in arg for arg in command) or not command[0]):
+                        errors.append(f'{label}.tests.{name}: command non valido')
+                    if type(case.get('parallel_safe', False)) is not bool:
+                        errors.append(f'{label}.tests.{name}.parallel_safe: booleano')
+                    timeout = case.get('timeout_seconds', s.get('timeout_seconds', d['validation']['timeout_seconds']))
+                    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+                        errors.append(f'{label}.tests.{name}.timeout_seconds: numero positivo finito')
+            elif not isinstance(s.get('command'), list) or not s['command']:
                 errors.append(f"validation.steps.{s.get('name')}: command obbligatorio")
             if typ == 'http_smoke' and not s.get('url'):
                 errors.append(f"validation.steps.{s.get('name')}: url obbligatorio")

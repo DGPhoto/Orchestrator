@@ -491,8 +491,8 @@ class Pipeline:
         import json
         # Progress hashes belong to state/audit, not the coder prompt: a large
         # diagnostic set must not displace the actionable validation log tail.
-        results = [{k: v for k, v in result.items() if k != 'progress'}
-                   for result in t.get('validation', [])]
+        results = [{**{k: v for k, v in result.items() if k not in ('progress', 'test_results', 'tail')},
+                    'tail': result.get('tail', '')} for result in t.get('validation', [])]
         return json.dumps(results, ensure_ascii=False)[-self.cfg.data['develop']['evidence_window_chars']:]
 
     def template(self, agent_cfg, mode, default):
@@ -689,7 +689,15 @@ class Pipeline:
             paths, _ = g.changed(repo, perim, prune=False)
         before = fingerprint(repo, paths)
         self.ctx.log.info('VALIDATOR', f'{tid}: validazione avviata su {len(paths)} file', task=tid, event='validation_start')
-        results, steps = run_validation(vcfg, repo, vlog, self.cfg.data['env'], task.get('validation'), cancel)
+        retry = t.get('failed_test_retry')
+        retry_context = [mandate, t.get('base')]
+        if not isinstance(retry, dict) or retry.get('context') != retry_context:
+            retry = None
+        if retry:
+            self.ctx.log.info('VALIDATOR', f"{tid}: prima i test falliti di {retry.get('step')}",
+                              task=tid, event='validation_failed_first')
+        results, steps = run_validation(vcfg, repo, vlog, self.cfg.data['env'], task.get('validation'), cancel,
+                                        failed_first=retry)
         if cancel is not None and cancel.is_set():
             raise Interrupted(f'{tid}: validazione interrotta da STOP')
         t['validation'] = pre + results
@@ -698,6 +706,13 @@ class Pipeline:
         t['validation_mandate'] = mandate if ok else None
         if not ok:
             failed = results[-1] if results else {'command': '-', 'log': ''}
+            # Persist the residual failing IDs. A focused infrastructure
+            # failure without individual results retains the previous list.
+            if failed.get('failed_tests'):
+                t['failed_test_retry'] = {'context': retry_context, 'step': failed['name'],
+                                          'tests': failed['failed_tests']}
+            elif not failed.get('focused'):
+                t.pop('failed_test_retry', None)
             stagnant, total, reason = record_failure(t, results, mandate)
             t['step'] = STEP_DEVELOP
             t['regate'] = False
@@ -711,6 +726,7 @@ class Pipeline:
                                    'recommendation': 'Esaminare il miglior esito e gli ultimi log; il lavoro resta conservato.'})
             return
         clear_progress(t)
+        t.pop('failed_test_retry', None)
         now, _ = g.changed(repo, perim, prune=False)
         if now != paths or fingerprint(repo, paths) != before:
             raise TaskBlocked('technical', 'La validazione ha modificato i file candidati: controllare il clone')

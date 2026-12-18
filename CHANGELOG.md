@@ -2,6 +2,8 @@
 
 ## 3.0.0-rc8 (development candidate)
 
+- C53: named `test_suite` validation steps, persistent mandate-scoped failed-first retries, mandatory complete rerun before gates, per-case physical work/temp directories and configurable bounded parallelism with exclusive barriers. Process registry context carried into each test worker. Existing opaque command steps remain unchanged; selective retry requires explicit named cases. See `docs/RC8-TEST-SUITES.md`.
+
 - RC8 development continuation (18 Dec): C30 recognizes complete Bash suite summaries on both streams, rejects ambiguous summaries and smaller suites, and measures stagnation against the best observation. David reconfirmed no absolute failure cap; three consecutive stagnant validations remain the limit. Regression: ten improving failed attempts across restart, then green validation, review and integration.
 - C50 independent follow-up: fix rounded quota resets across local midnight and New Year, preserve bounded fallback and DST ambiguity handling, increment reset parser to 5; two new boundary regressions. C51 exact provider telemetry remains pending.
 

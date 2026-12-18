@@ -250,7 +250,8 @@ def snapshot(results):
     prefix = 0
     for result in results:
         if result['exit'] != 0:
-            return {'prefix': prefix, 'step': [result.get('name'), result.get('command')],
+            return {'prefix': result.get('validation_prefix', prefix) if result.get('focused') else prefix,
+                    'focused': bool(result.get('focused')), 'step': [result.get('name'), result.get('command')],
                     **(result.get('progress') or {'profile': None, 'phase': 0, 'stage': 'unknown'})}
         prefix += 1
     # Empty/misconfigured/incomplete validation must not gain retry credit.
@@ -280,7 +281,7 @@ def record_failure(task_state, results, mandate):
         improved = False
         comparable = (current['prefix'] == best['prefix'] and current['step'] == best['step']
                       and current['profile'] == best['profile'] and current['profile'] is not None)
-        if current['prefix'] > best['prefix']:
+        if not current.get('focused') and current['prefix'] > best['prefix']:
             improved, reason = True, 'outer_step'
         elif comparable and current['phase'] > best['phase']:
             improved, reason = True, 'inner_stage'
