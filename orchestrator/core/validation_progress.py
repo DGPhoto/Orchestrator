@@ -1,7 +1,8 @@
 """Conservative, monotone validation-progress evidence (never a promotion gate).
 
 Only completed outer steps, observed entry into a later stage of a known serial
-pnpm script, or a strict reduction of identifiable diagnostics count as progress.
+pnpm script, or a strict reduction of identifiable diagnostics or a supported
+complete Bash suite summary count as progress.
 Changed prose, exit codes, line numbers and a return to a previous best do not.
 """
 import hashlib
@@ -37,7 +38,7 @@ def tool_kind(args):
         return None
     if executable(args[0]) in ('pnpm', 'npm') and len(args) > 2 and args[1] == 'exec':
         args = args[2:]
-    return {'tsc': 'tsc', 'biome': 'biome', 'vitest': 'vitest'}.get(executable(args[0]))
+    return {'tsc': 'tsc', 'biome': 'biome', 'vitest': 'vitest', 'bash': 'bash_summary'}.get(executable(args[0]))
 
 
 def pnpm_script(args):
@@ -158,6 +159,22 @@ def diagnostics(kind, text, stderr=''):
         if len(ids) != failed or len(ids) > 2000:
             return None
         return {'kind': kind, 'ids': dict(Counter(ids)), 'total': total, 'passed': passed, 'skipped': skipped}
+    elif kind == 'bash_summary':
+        # C30: trusted Bash validation suites may emit a single terminal
+        # aggregate summary, on either stream. A duplicate across channels
+        # is harmless; multiple records on a channel or disagreement are not.
+        summaries = set()
+        for stream in streams:
+            matches = re.findall(r'(?m)^\s*==[ \t]+([0-9]{1,9})[ \t]+OK,[ \t]+([0-9]{1,9})[ \t]+FAIL(?:[ \t]+==)?[ \t]*$', stream)
+            if len(matches) > 1:
+                return None
+            summaries.update((int(ok), int(fail)) for ok, fail in matches)
+        if len(summaries) != 1:
+            return None
+        passed, failed = summaries.pop()
+        if failed < 1:
+            return None
+        return {'kind': kind, 'passed': passed, 'failed': failed, 'total': passed + failed}
     else:
         return None
     if not ids or sum(ids.values()) > 2000:
@@ -220,6 +237,11 @@ def smaller(old, new):
         return False
     if old['kind'] == 'vitest' and (new['total'] < old['total'] or new['skipped'] > old['skipped'] or new['passed'] < old['passed']):
         return False
+    if old['kind'] == 'bash_summary':
+        # This is count-based evidence only, not proof of test identity.
+        # Do not reward suites that run fewer checks or lose passing checks.
+        return (new['failed'] < old['failed'] and new['total'] >= old['total']
+                and new['passed'] >= old['passed'])
     a, b = old['ids'], new['ids']
     return sum(b.values()) < sum(a.values()) and all(n <= a.get(key, 0) for key, n in b.items())
 

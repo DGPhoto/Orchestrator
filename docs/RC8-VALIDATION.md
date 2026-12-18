@@ -40,6 +40,15 @@ gates remain unchanged. No promotion is allowed on a failed validation.
   do not prove that the underlying test suite has identical coverage.
   Unsupported/incomplete output or arbitrary changes of error text do not earn
   credit. A timeout does not supply a complete diagnostic metric.
+- For a trusted Bash validation command (`bash`, including a recognized pnpm
+  stage invoking Bash), a completed failure with a single exact summary line
+  `== N OK, M FAIL` (optional closing `==`) supplies an aggregate metric. A
+  summary may appear on stdout or stderr, with identical cross-channel mirrors
+  deduplicated. Multiple or contradictory summaries are rejected; a decrease
+  in FAIL only counts as progress if neither OK nor the total check count
+  decreases. This is diagnostic count evidence, not proof of test identity or
+  coverage. Wrapped/unknown commands are not inferred. Timeouts/cancellations
+  cannot provide this metric. No green result or review is inferred from it.
 - The reference is a monotone high-water mark, not merely the last attempt.
   A regression or return to an earlier best consumes a retry, so alternating
   failures cannot reset the counter indefinitely. The record is per task and
@@ -132,3 +141,22 @@ comparison and preserve at least two sanitized real paired captures (local
 review evidence, or public fixtures only after checking for confidential
 content). The full native Windows suite and lifecycle collaudo remain release
 gates. No engine tag is authorized by this change.
+
+## 18 December development continuation
+
+David reconfirmed that a task making verified progress is not subject to an
+absolute failure count; the earlier eight-attempt proposal in the BRIC backlog
+is superseded. Three consecutive attempts without new verified progress still
+block the task alone, preserving its work. A separate reviewer-first diagnostic
+escalation is still backlog; no reviewer can approve a failed validation.
+
+C50: the rounded-reset grace now also covers a recently elapsed time on the
+previous local calendar day/year. The parser version is 5, so older persisted
+provider waits are re-examined. Existing scheduling adds its normal 30-second
+margin to the parser's 60-second retry hint; C51 (authoritative exact reset and
+quota telemetry) remains open.
+
+The Bash regression uses a synthetic suite and actual Bash subprocesses with
+local Git and simulated agents, including ten improving failed validations,
+a restart, final green validation, independent review and integration. Real
+BRIC suite output and real Windows pnpm logs still need independent replay.

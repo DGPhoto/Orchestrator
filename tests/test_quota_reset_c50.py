@@ -49,6 +49,20 @@ class RoundedResetTests(unittest.TestCase):
         # Beyond the grace window the date is genuinely past: no guess, backoff.
         self.assertIsNone(parse_reset(text, at(13, 17, 0) + ROUNDED_RESET_GRACE + 1))
 
+    def test_rounded_clock_across_midnight(self):
+        now = at(13, 0, 1)
+        self.assertEqual(parse_reset('resets 11:59pm (Europe/Copenhagen)', now),
+                         now + ROUNDED_RESET_RETRY)
+        self.assertEqual(parse_reset('resets 11:59pm (Europe/Copenhagen)', at(13, 0, 31)),
+                         at(13, 23, 59))
+
+    def test_rounded_dated_reset_across_new_year(self):
+        now = dt.datetime(2027, 1, 1, 0, 1, tzinfo=CET).timestamp()
+        for text in ('resets Dec 31, 11:59pm (Europe/Copenhagen)',
+                     'resets Dec 31 2026, 11:59pm (Europe/Copenhagen)'):
+            self.assertEqual(parse_reset(text, now), now + ROUNDED_RESET_RETRY)
+        self.assertIsNone(parse_reset('resets Dec 31, 11:59pm (Europe/Copenhagen)', now + 3600))
+
     def test_relative_and_iso_evidence_unchanged(self):
         now = at(12, 15, 0, 20)
         self.assertEqual(parse_reset('usage limit, try again in 5 minutes', now), now + 300)

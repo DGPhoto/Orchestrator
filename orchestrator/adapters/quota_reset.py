@@ -5,7 +5,7 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_RESET_DELAY = 8 * 86400
-RESET_PARSER_VERSION = 4
+RESET_PARSER_VERSION = 5
 # Providers print clock times rounded to the minute or hour ("try again at 3:00 PM",
 # "resets 5pm"). A time that has just passed means the reset is imminent or due, not
 # the same time tomorrow or next year (C50): retry shortly instead.
@@ -47,7 +47,7 @@ def _wall_time(m, now, date=None):
     local = dt.datetime.fromtimestamp(now, tz)
     if date:
         month, day, year = date
-        years = [year] if year else [local.year, local.year + 1]
+        years = [year] if year else [local.year - 1, local.year, local.year + 1]
         dates = []
         for y in years:
             try:
@@ -56,12 +56,14 @@ def _wall_time(m, now, date=None):
                 continue
     else:
         today = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        dates = [today, today + dt.timedelta(days=1)]
+        dates = [today - dt.timedelta(days=1), today, today + dt.timedelta(days=1)]
+    # The preceding day/year may contain a recently elapsed rounded reset.
+    # Dates outside the small grace and future windows are ignored.
     for cand in dates:
         a, b = cand.replace(fold=0).timestamp(), cand.replace(fold=1).timestamp()
         if a != b:
             # DST overlap/gap: do not guess an offset.
-            if max(a, b) > now and min(a, b) <= now + MAX_RESET_DELAY:
+            if max(a, b) >= now - ROUNDED_RESET_GRACE and min(a, b) <= now + MAX_RESET_DELAY:
                 raise ValueError('ambiguous wall time')
             continue
         if now - ROUNDED_RESET_GRACE <= a <= now:
