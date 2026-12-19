@@ -300,6 +300,12 @@ def record_failure(task_state, results, mandate):
                 best['metric'] = current['metric']
         record['last'] = current
         record['attempts'] += 1
+    failed = results[-1] if results else {}
+    evidence = {key: failed.get(key, '') for key in ('command', 'log', 'tail')}
+    evidence['attempt'] = record['attempts']
+    if record['best'] is current:
+        record['best_log'] = evidence
+    record['recent_logs'] = (record.get('recent_logs', []) + [evidence])[-3:]
     record['reason'] = reason
     task_state['validation_progress'] = record
     counters['validation_failures'] = count
