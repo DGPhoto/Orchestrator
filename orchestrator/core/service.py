@@ -123,6 +123,7 @@ class Service:
     def adapter(self, agent_id):
         if agent_id not in self._adapters:
             self._adapters[agent_id] = make_adapter(agent_id, self.config.agents[agent_id], self.config.data['env'], self.clock)
+            self._adapters[agent_id].quota_checked_at_dispatch = True
         return self._adapters[agent_id]
 
     def save_task(self, t):
@@ -784,6 +785,14 @@ class Service:
                 return (WAITING_BUDGET, why)
         if step == STEP_DEVELOP and running_steps.count(STEP_DEVELOP) >= int(workers.get('development', 1)):
             return ('busy', 'worker di sviluppo occupati')
+        if step == STEP_DEVELOP and (s or {}).get('protocol_recovery') is None:
+            quota = self.config.agents[agent].get('quota') or {}
+            if quota.get('min_remaining_percent'):
+                wait = self.adapter(agent).development_wait(self.clock.now())
+                if wait:
+                    self.services.temporary(agent, WAITING_QUOTA, wait.detail, wait.reset_at,
+                                            quota.get('backoff_seconds'), tid)
+                    return (WAITING_SERVICE, f'{agent} {self.services.status(agent)}')
         if step == STEP_PUBLISH and running_steps.count(STEP_PUBLISH) >= int(workers.get('validation', 1)):
             return ('busy', 'validazione occupata')
         if step == STEP_INTEGRATE:
