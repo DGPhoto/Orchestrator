@@ -5,6 +5,7 @@ avvia un server locale su una porta libera, interroga un URL e confronta il JSON
 """
 import json
 import os
+import shutil
 import socket
 import subprocess
 import time
@@ -12,9 +13,44 @@ import urllib.request
 from pathlib import Path
 
 from .procs import build_env, kill_tree, resolve_command, run_process, tracked_popen
-from .util import stamp
+from .util import ProcessLock, stamp
 from .testsuite import run_suite, suite_command
 from .validation_progress import observe, pnpm_script, script_profile
+
+
+_ROTATE_BYTES = 16 * 1024 * 1024
+
+
+def _append_step(log_dir, result, output=None, *, smoke=False):
+    directory = Path(log_dir)
+    # Standalone callers may supply a temporary directory outside the instance layout.
+    root = directory.parent.parent if directory.parent.name == 'validation' else directory
+    target = root / 'tests-live.log'
+    lock = ProcessLock(root / '.tests-live.lock')
+    while not lock.try_acquire():
+        time.sleep(0.01)
+    try:
+        if target.exists() and target.stat().st_size >= _ROTATE_BYTES:
+            target.replace(root / 'tests-live.log.1')
+        with target.open('ab') as stream:
+            when = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            header = (f"\n===== {when} task={directory.name} step={result['name']} "
+                      f"command={result['command']} =====\n")
+            stream.write(header.encode('utf-8', errors='replace'))
+            if output is not None:
+                stream.write(output.encode('utf-8', errors='replace'))
+            elif result['log']:
+                with open(result['log'], 'rb') as source:
+                    shutil.copyfileobj(source, stream)
+            if smoke or not result['log']:
+                stream.write(('\n' + result['tail']).encode('utf-8', errors='replace'))
+            stream.write(f"\n===== exit={result['exit']} =====\n".encode())
+    finally:
+        lock.release()
+
+
+def _command_output(r):
+    return r.stdout + ('\n[stderr]\n' + r.stderr if r.stderr else '')
 
 
 def _tail(text, n=4500):
@@ -80,6 +116,7 @@ def run_pre_steps(cfg, cwd, changed_paths, log_dir, env_cfg, cancel=None):
                             env=build_env(env_cfg), cancel=cancel)
             results.append({'name': step.get('name', 'pre'), 'command': ' '.join(step['command']), 'exit': -1 if r.timed_out or r.cancelled else r.returncode,
                             'log': str(r.stdout_path), 'tail': _tail(r.stdout + r.stderr)})
+            _append_step(log_dir, results[-1], _command_output(r))
             if r.returncode or r.timed_out or r.cancelled:
                 break
     return results
@@ -109,6 +146,7 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
                     and len(ids) == len(set(ids))):
                 focused = run_suite(step, cwd, log_dir, env,
                                     step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), cancel, only=ids)
+                _append_step(log_dir, focused)
                 if focused['exit'] != 0:
                     focused['validation_prefix'] = index
                     return [focused], steps
@@ -117,7 +155,9 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
     for step in steps:
         if cancel is not None and cancel.is_set():
             results.append({'name': step['name'], 'command': suite_command(step) if step.get('type') == 'test_suite' else ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'annullato'})
+            _append_step(log_dir, results[-1])
             break
+        out = None
         if step.get('type') == 'test_suite':
             res = run_suite(step, cwd, log_dir, env, step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), cancel)
         elif step.get('type', 'command') == 'http_smoke':
@@ -128,13 +168,14 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
             profile = script_profile(step['command'], cwd) if pnpm_script(step['command']) else None
             r = run_process(step['command'], cwd, log_dir, f"validate-{step['name']}",
                             timeout=step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), env=env, cancel=cancel)
-            out = r.stdout + ('\n[stderr]\n' + r.stderr if r.stderr else '')
+            out = _command_output(r)
             res = {'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1 if r.timed_out or r.cancelled else r.returncode,
                    'log': str(r.stdout_path), 'tail': _tail(out) + ('\n[timeout]' if r.timed_out else '')}
             if res['exit'] != 0 and not r.cancelled:
                 after = script_profile(step['command'], cwd)
                 if profile is None or profile == after:
                     res['progress'] = observe(after, r.stdout, r.stderr, complete=not r.timed_out)
+        _append_step(log_dir, res, out, smoke=step.get('type') == 'http_smoke')
         if focused is not None and not results:
             res['failed_first_log'] = focused['log']
         results.append(res)
