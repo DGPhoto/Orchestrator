@@ -24,7 +24,7 @@ class Logging(Env):
         svc = self.service()
         svc.tick()
         text = (self.instance / 'logs' / 'orchestrator.log').read_text()
-        self.assertRegex(text, r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} INFO +T1 +T1: avvio passo develop')
+        self.assertRegex(text, r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z INFO +T1 +T1: avvio passo develop')
         self.clock.advance(400)
         self.run_ticks(svc, 10)
         rows = list(read_events(self.instance / 'logs'))
