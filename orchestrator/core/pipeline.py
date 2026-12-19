@@ -691,6 +691,11 @@ class Pipeline:
                 self.ctx.log.info('TASK', f'{tid}: commit {head[:12]} già eseguito prima dell\'interruzione, adottato', task=tid, event='publish_recovered')
             else:
                 raise TaskBlocked('technical', 'HEAD del task cambiato fuori dall\'orchestratore')
+        # HEAD invariato oppure commit verificato e adottato. Un eventuale
+        # nuovo commit avrà il proprio journal.
+        t.pop('publish_journal', None)
+        if t.get('redevelop_pending'):
+            return
         perim = self.perimeter(task)
         paths, bad = g.changed(repo, perim, prune=True)
         if bad:
@@ -1054,7 +1059,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if ib in rc.get('protected_branches', []) or ib not in rc.get('integration_branches', {}):
             raise BranchQuarantine(rid, ib, f'Integrazione non autorizzata su {ib}')
         repo, g, br = self.audit_candidate(task, t)
-        if t.get('step') != STEP_INTEGRATE:
+        if t.get('step') != STEP_INTEGRATE or (t.get('redevelop_pending') and not journal):
             # check_repo may have recovered a completed refresh merge. Its new
             # SHA must go through validation/review, not the old integration gate.
             return
@@ -1080,6 +1085,10 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if journal:
             if current not in (base, candidate) or (remote is not None and remote not in (base, candidate)) or rec['head'] not in (base, candidate):
                 raise BranchQuarantine(rid, ib, 'Journal di integrazione divergente')
+            if (t.get('redevelop_pending') and current == rec['head'] == base
+                    and (not rc.get('push', True) or remote == base)):
+                t.pop('integration_journal')
+                return
         elif current != rec['head'] or (remote is not None and remote != current):
             raise BranchQuarantine(rid, ib, f'{ib} cambiato esternamente')
         if not journal and current != base:

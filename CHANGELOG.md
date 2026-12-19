@@ -5,7 +5,7 @@
 ### Correzioni review rc8.6
 
 - RC86-C01 and RC86-C02 fix time-dependent quota assertions and isolate tests from provider CLIs and personal session files.
-- RC86-C03 preserves deferred redevelop requests across review approval.
+- RC86-C03 preserves deferred redevelop requests across review approval and allows interrupted Git operations to recover before redevelopment.
 - RC86-C04 reports pending configuration reloads and warns after a configurable delay.
 - Validation warns about Windows WSL Bash launchers. Bash tests probe command substitution and relative paths. See [R86](docs/RC8-R86.md).
 

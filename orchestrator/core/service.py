@@ -754,7 +754,8 @@ class Service:
             if tid in self.jobs or tid in self._held:
                 continue
             s = states.get(tid)
-            if s and s.get('redevelop_pending'):
+            # Il passo proprietario deve prima riconciliare il journal Git.
+            if s and s.get('redevelop_pending') and not self._git_pending(s):
                 if not self.cmd_redevelop(tid, s['redevelop_pending']['reason'])['ok']:
                     continue
                 s = states[tid] = self.store.task(tid)
@@ -1018,9 +1019,13 @@ class Service:
             if self.services.get(net)['status'] != AVAILABLE and kind == 'ok':
                 self.services.success(net, job.extra.get('service_generations', {}).get(net))
         pending = (self.store.task(tid) or {}).get('redevelop_pending')
-        if pending:
+        if pending and t.get('status') == DONE:
+            t.pop('redevelop_pending', None)
+            self.log.warn('TASK', f'{tid}: integrazione già effettuata, redevelop non applicabile',
+                          task=tid, event='redevelop_superseded')
+        elif pending:
             t['redevelop_pending'] = pending
-            if not (t.get('publish_journal') or t.get('refresh_journal') or t.get('integration_journal')):
+            if not self._git_pending(t):
                 self._reset_development(t, pending['reason'])
         self.store.save_task(t)
         self._last_report = 0.0
@@ -1391,6 +1396,10 @@ class Service:
         self.save_svc()
         (self.store.state_dir / 'answer-journal.json').unlink(missing_ok=True)
         return {'ok': True, 'message': f"ripresi: {', '.join(resumed) or 'nessuno'}"}
+
+    @staticmethod
+    def _git_pending(t):
+        return any(t.get(key) for key in ('publish_journal', 'refresh_journal', 'integration_journal'))
 
     def cmd_redevelop(self, tid, reason, who=None):
         task = self.task(tid)
