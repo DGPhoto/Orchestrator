@@ -81,6 +81,17 @@ def cmd_status(instance):
     for k, v in (svc.get('quarantined') or {}).items():
         print(f'Quarantena {k}: {v.get("reason")}')
     print('In esecuzione: ' + (', '.join(hb.get('jobs') or []) or 'nessun passo'))
+    from .adapters.provider_limits import describe, read_limits
+    try:
+        cfg = load_config(instance)
+    except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        # Offline status must remain available even with a broken project.json.
+        pass
+    else:
+        for aid, agent in cfg.agents.items():
+            windows = read_limits(agent.get('adapter'), agent, cfg.data['env'], aid, time.time())
+            if windows:
+                print(f'Limiti {aid}: {describe(windows)}')
     from .core.state import Store
     tasks = Store(instance).tasks()
     plan = read_json(instance / 'state' / 'plan' / 'current.json', {'tasks': []})

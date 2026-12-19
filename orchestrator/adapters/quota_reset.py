@@ -5,7 +5,7 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_RESET_DELAY = 8 * 86400
-RESET_PARSER_VERSION = 5
+RESET_PARSER_VERSION = 6
 # Providers print clock times rounded to the minute or hour ("try again at 3:00 PM",
 # "resets 5pm"). A time that has just passed means the reset is imminent or due, not
 # the same time tomorrow or next year (C50): retry shortly instead.
@@ -35,7 +35,7 @@ def plausible_reset(value, now):
     return finite_time(value) and now - MAX_RESET_DELAY <= value <= now + MAX_RESET_DELAY
 
 
-def _wall_time(m, now, date=None):
+def _wall_time(m, now, date=None, *, exact=False):
     hour, minute = int(m['h']), int(m['m'] or 0)
     meridiem = (m['ampm'] or m['ampm_only'] or '').lower()
     if hour > 23 or minute > 59 or (meridiem and not 1 <= hour <= 12):
@@ -67,13 +67,15 @@ def _wall_time(m, now, date=None):
                 raise ValueError('ambiguous wall time')
             continue
         if now - ROUNDED_RESET_GRACE <= a <= now:
+            if exact:
+                raise ValueError('elapsed reset')
             return now + ROUNDED_RESET_RETRY
         if valid_reset(a, now):
             return a
     raise ValueError('no plausible future reset')
 
 
-def parse_reset(text, now):
+def parse_reset(text, now, *, scheduling=False, exact=False):
     """Only explicit reset fields or phrases; uncertain evidence uses backoff."""
     if not text:
         return None
@@ -99,9 +101,13 @@ def parse_reset(text, now):
         for p in date_patterns:
             pattern = prefix + p + r'(?:,?[ \t]+(?P<year>\d{4}))?,?[ \t]+(?:at[ \t]+)?' + _TIME + _TAIL
             for m in re.finditer(pattern, text, re.I):
-                candidates.append(_wall_time(m, now, (_MONTHS[m['month'].lower()], int(m['day']), int(m['year']) if m['year'] else None)))
+                candidates.append(_wall_time(m, now, (_MONTHS[m['month'].lower()], int(m['day']), int(m['year']) if m['year'] else None), exact=exact))
         for m in re.finditer(prefix + _TIME + _TAIL, text, re.I):
-            candidates.append(_wall_time(m, now))
+            reset = _wall_time(m, now, exact=exact)
+            # A bare clock cannot justify a nearly day-long wait for a 5h window.
+            if scheduling and reset > now + 5 * 3600:
+                return None
+            candidates.append(reset)
     except (ValueError, OverflowError, OSError, ZoneInfoNotFoundError):
         return None
     if not candidates or not all(valid_reset(v, now) for v in candidates):
