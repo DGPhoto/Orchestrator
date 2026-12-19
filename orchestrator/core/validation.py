@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .procs import build_env, kill_tree, resolve_command, run_process, tracked_popen
 from .util import ProcessLock, stamp
@@ -22,8 +22,30 @@ from .validation_progress import observe, pnpm_script, script_profile
 _ROTATE_BYTES = 16 * 1024 * 1024
 
 
-def _append_step(log_dir, result, output=None, *, smoke=False):
+def bash_warning(command):
+    if sys.platform != 'win32' or not command or command[0].lower() not in ('bash', 'bash.exe'):
+        return None
+    executable = shutil.which(command[0])
+    if executable and PureWindowsPath(executable).parent.name.lower() in ('system32', 'windowsapps'):
+        return (f'AVVISO: {executable} è un lanciatore WSL. Espansione $(...) e directory di lavoro '
+                'possono differire. Mettere Git Bash prima nel PATH.')
+
+
+def validation_commands(step):
+    if step.get('type') == 'test_suite':
+        return [case.get('command') for case in step.get('tests', [])]
+    return [step.get('command')]
+
+
+def _append_step(log_dir, result, output=None, *, smoke=False, step=None):
     try:
+        if step and any(warning := bash_warning(cmd) for cmd in validation_commands(step)):
+            result['warning'] = warning
+            if result['log']:
+                with open(result['log'], 'a', encoding='utf-8') as stream:
+                    stream.write(f'\n{warning}\n')
+            if output is not None:
+                output = warning + '\n' + output
         _write_step(log_dir, result, output, smoke)
     except OSError as exc:
         _warn_log('scrittura', exc)
@@ -141,7 +163,7 @@ def run_pre_steps(cfg, cwd, changed_paths, log_dir, env_cfg, cancel=None):
                             env=build_env(env_cfg), cancel=cancel)
             results.append({'name': step.get('name', 'pre'), 'command': ' '.join(step['command']), 'exit': -1 if r.timed_out or r.cancelled else r.returncode,
                             'log': str(r.stdout_path), 'tail': _tail(r.stdout + r.stderr)})
-            _append_step(log_dir, results[-1], _command_output(r))
+            _append_step(log_dir, results[-1], _command_output(r), step=step)
             if r.returncode or r.timed_out or r.cancelled:
                 break
     return results
@@ -171,7 +193,7 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
                     and len(ids) == len(set(ids))):
                 focused = run_suite(step, cwd, log_dir, env,
                                     step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), cancel, only=ids)
-                _append_step(log_dir, focused)
+                _append_step(log_dir, focused, step=step)
                 if focused['exit'] != 0:
                     focused['validation_prefix'] = index
                     return [focused], steps
@@ -200,7 +222,7 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
                 after = script_profile(step['command'], cwd)
                 if profile is None or profile == after:
                     res['progress'] = observe(after, r.stdout, r.stderr, complete=not r.timed_out)
-        _append_step(log_dir, res, out, smoke=step.get('type') == 'http_smoke')
+        _append_step(log_dir, res, out, step=step, smoke=step.get('type') == 'http_smoke')
         if focused is not None and not results:
             res['failed_first_log'] = focused['log']
         results.append(res)

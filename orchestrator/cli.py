@@ -74,6 +74,8 @@ def cmd_status(instance):
     print(f"Progetto: {svc.get('project_name', '-')} · piano rev. {(svc.get('plan') or {}).get('rev', '-')}")
     print(f"Stato: {svc.get('status', '-')}" + (f" – {svc.get('status_reason')}" if svc.get('status_reason') else ''))
     print(f"Processo: {'attivo' if running else 'non attivo'} (pid {svc.get('pid', '-')}), heartbeat " + (f'{int(age)} s fa' if age is not None else 'assente'))
+    if svc.get('config_reload_pending'):
+        print(svc['config_reload_pending']['message'])
     if svc.get('paused'):
         print(f"In pausa da {svc.get('paused_by')}")
     if svc.get('safe_mode'):
@@ -88,6 +90,13 @@ def cmd_status(instance):
         # Offline status must remain available even with a broken project.json.
         pass
     else:
+        from .core.validation import bash_warning, validation_commands
+        validation = cfg.data['validation']
+        for step in validation['pre_steps'] + validation['steps']:
+            for command in validation_commands(step):
+                warning = bash_warning(command)
+                if warning:
+                    print(warning)
         for aid, agent in cfg.agents.items():
             windows = read_limits(agent.get('adapter'), agent, cfg.data['env'], aid, time.time())
             if windows:

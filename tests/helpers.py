@@ -5,13 +5,64 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+REAL_HOME = Path.home()
+_TEST_HOME = tempfile.TemporaryDirectory()
+os.environ.update(HOME=_TEST_HOME.name, USERPROFILE=_TEST_HOME.name)
+_PROVIDER_DIRS = tuple(home / name for home in (REAL_HOME, Path.home())
+                       for name in ('.codex', '.claude'))
 
+
+def provider_guard(event, args):
+    if event == 'subprocess.Popen':
+        executable, argv = args[:2]
+        if isinstance(argv, str):
+            # Windows passes a command line to the audit hook.
+            first = argv.split('"', 2)[1] if argv.startswith('"') else argv.split(' ', 1)[0]
+        else:
+            first = argv[0] if argv else None
+        for value in (executable, first):
+            if value and PureWindowsPath(os.fsdecode(value)).stem.lower() in ('claude', 'codex'):
+                raise AssertionError(f'CLI provider reale: {value}')
+    elif event in ('open', 'os.scandir', 'os.listdir') and args and isinstance(args[0], (str, bytes)):
+        path = Path(os.path.abspath(os.fsdecode(args[0])))
+        personal = path.is_relative_to(REAL_HOME) and not any(
+            path.is_relative_to(root) for root in (ROOT, Path(tempfile.gettempdir()), Path(sys.base_prefix)))
+        if personal or any(path.is_relative_to(root) for root in _PROVIDER_DIRS):
+            raise AssertionError(f'Home provider: {path}')
+
+
+sys.addaudithook(provider_guard)
+
+
+def probe_bash():
+    with tempfile.TemporaryDirectory() as cwd:
+        Path(cwd, 'probe.txt').write_text('ok')
+        try:
+            result = subprocess.run(['bash', '-c', 'n=$(echo 3); read -r v < probe.txt; echo "[$n][$v]"'],
+                                    cwd=cwd, capture_output=True, timeout=5)
+            return result.returncode == 0 and result.stdout.strip() == b'[3][ok]'
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+
+from orchestrator.adapters import base  # noqa: E402
 from orchestrator.core.service import Service  # noqa: E402
 from orchestrator.core.util import FakeClock, read_json, write_json  # noqa: E402
+
+# Legacy parser tests construct adapters directly with only a command.
+# Keep the real reader for quota fixtures and mocked default-command tests.
+def _fixture_limits(adapter, cfg, env_cfg, agent_id, now):
+    if cfg.get('command') and not cfg.get('quota'):
+        return {}
+    return _read_limits(adapter, cfg, env_cfg, agent_id, now)
+
+
+_read_limits = base.read_limits
+base.read_limits = _fixture_limits
 
 FAKE = str(Path(__file__).resolve().parent / 'fake_agent.py')
 
@@ -30,7 +81,7 @@ def agent(mode_cmds=True, caps=('code', 'review'), name='Agent'):
             'git_identity': {'name': name, 'email': f'{name.lower()}@example.invalid'},
             'error_patterns': {'quota': ['usage limit'], 'credit': ['credit balance'], 'auth': ['not logged in'],
                                'rate_limit': ['HTTP 429']},
-            'quota': {'backoff_seconds': [600, 1200], 'alarm_after_hours': 6}}
+            'quota': {'sessions_dir': '', 'usage_command': [], 'backoff_seconds': [600, 1200], 'alarm_after_hours': 6}}
 
 
 class Env(unittest.TestCase):

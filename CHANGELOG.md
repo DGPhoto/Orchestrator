@@ -2,6 +2,15 @@
 
 ## 3.0.0-rc8 (development candidate)
 
+### Correzioni review rc8.6
+
+- RC86-C01 and RC86-C02 fix time-dependent quota assertions and isolate tests from provider CLIs and personal session files.
+- RC86-C03 preserves deferred redevelop requests across review approval.
+- RC86-C04 reports pending configuration reloads and warns after a configurable delay.
+- Validation warns about Windows WSL Bash launchers. Bash tests probe command substitution and relative paths. See [R86](docs/RC8-R86.md).
+
+### Other rc8 changes
+
 - C30B: on first validation stagnation, ask the reviewer for a diagnosis. A usable diagnosis gives the coder another attempt while preserving the best result. Repeated stagnation or an unusable diagnosis escalates to the operator for that task.
 - C37: validate and reload worker limits, agent commands and validation settings between jobs. Log accepted and rejected changes and retain the last valid configuration on rejection.
 - C38: append completed validation steps to `logs/tests-live.log` while keeping per-step logs.

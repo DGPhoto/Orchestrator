@@ -1,13 +1,12 @@
 """C30: complete Bash suite summaries are diagnostic progress, never a gate."""
 import json
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from helpers import Env, write_json
+from helpers import Env, probe_bash, write_json
 from orchestrator.core.validation import run_validation, validation_ok
 from orchestrator.core.validation_progress import diagnostics, observe, record_failure, script_profile
 
@@ -70,7 +69,7 @@ class BashEvidenceTests(unittest.TestCase):
                 self.assertNotIn('metric', results[0]['progress'])
 
 
-@unittest.skipUnless(shutil.which('bash'), 'Bash not installed')
+@unittest.skipUnless(probe_bash(), 'Bash assente o sonda fallita (espansione $(...) e file relativo alla cwd)')
 class BashPipelineTests(Env):
     def test_more_than_eight_progressive_failures_then_all_gates(self):
         cfg = self.project()

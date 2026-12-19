@@ -5,6 +5,7 @@ quote o al raggiungimento dei limiti: cambia stato e attende. Termina solo con S
 Nessuna chiamata a modelli IA per scegliere i task, valutare dipendenze, quote o risposte.
 """
 import copy
+import hashlib
 import json
 import os
 import queue
@@ -84,6 +85,7 @@ class Service:
         self.lock = threading.RLock()
         self.cancel_all = threading.Event()
         self.svc = self.store.service()
+        self.svc.pop('config_reload_pending', None)
         self.svc['project_name'] = self.config.project_name
         self.plan = self.store.get('plan/current.json', None)
         self._adapters = {}
@@ -130,7 +132,12 @@ class Service:
         return self._adapters[agent_id]
 
     def save_task(self, t):
-        self.store.save_task(t)
+        # Worker checkpoints and operator requests share the same task file.
+        with self.store.lock:
+            pending = (self.store.task(t['id']) or {}).get('redevelop_pending')
+            if pending:
+                t['redevelop_pending'] = pending
+            self.store.save_task(t)
 
     def job_pid(self, tid, pid):
         # File dedicato al task: nessuno stato condiviso con il thread principale.
@@ -528,12 +535,17 @@ class Service:
         try:
             self.store.put('heartbeat.json', {'utc': iso(self.clock.now()), 'epoch': self.clock.now(), 'pid': os.getpid(),
                                               'status': self.svc.get('status'), 'jobs': sorted(self.jobs),
+                                              'config_reload_pending': self.svc.get('config_reload_pending'),
                                               'managed_nonce': self.manager_token})
         except OSError:
             pass
 
     def _reload_config(self):
         """False sospende nuovi avvii finché terminano i passi in corso."""
+        previous = self.svc.pop('config_reload_pending', None)
+        last_report = self._last_report
+        if previous:
+            self._last_report = 0.0
         try:
             source = (self.instance / 'project.json').read_bytes()
         except OSError as ex:
@@ -556,6 +568,23 @@ class Service:
             self.log.error('CONFIG', f'project.json rifiutato: {ex}', event='config_reload_rejected')
             return True
         if changes and self.jobs:
+            digest = hashlib.sha256(source).hexdigest()
+            jobs = [f'{tid} ({job.step})' for tid, job in sorted(self.jobs.items())]
+            message = 'ricarica di project.json in attesa di: ' + ', '.join(jobs)
+            now = self.clock.now()
+            if not previous or previous['digest'] != digest:
+                previous = dict(digest=digest, since=now, warned=False)
+                self.log.info('CONFIG', message, event='config_reload_pending', digest=digest, jobs=jobs)
+            delay = self.config.data['monitoring'].get('config_reload_warn_seconds', 300)
+            if type(delay) not in (int, float) or not 0 <= delay < float('inf'):
+                delay = 300
+            if not previous['warned'] and now - previous['since'] >= delay:
+                self.log.warn('CONFIG', message, event='config_reload_warning', digest=digest, jobs=jobs)
+                previous['warned'] = True
+            message = ('AVVISO: ' if previous['warned'] else '') + message
+            self._last_report = last_report if previous.get('message') == message else 0.0
+            previous.update(jobs=jobs, message=message)
+            self.svc['config_reload_pending'] = previous
             return False
         self._checked_source = source
         if changes:
@@ -725,6 +754,10 @@ class Service:
             if tid in self.jobs or tid in self._held:
                 continue
             s = states.get(tid)
+            if s and s.get('redevelop_pending'):
+                if not self.cmd_redevelop(tid, s['redevelop_pending']['reason'])['ok']:
+                    continue
+                s = states[tid] = self.store.task(tid)
             if s and s.get('status') in (DONE, BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED):
                 continue
             if any(q.get('task') == tid for q in self.questions.items(OPEN)) and s and s.get('status') != READY:
@@ -984,6 +1017,11 @@ class Service:
             net = f"network:{task['repository']}"
             if self.services.get(net)['status'] != AVAILABLE and kind == 'ok':
                 self.services.success(net, job.extra.get('service_generations', {}).get(net))
+        pending = (self.store.task(tid) or {}).get('redevelop_pending')
+        if pending:
+            t['redevelop_pending'] = pending
+            if not (t.get('publish_journal') or t.get('refresh_journal') or t.get('integration_journal')):
+                self._reset_development(t, pending['reason'])
         self.store.save_task(t)
         self._last_report = 0.0
 
@@ -1249,7 +1287,7 @@ class Service:
             return self.cmd_plan_change(who, cmd, a)
         if cmd == 'task-redevelop':
             need(op, 'operatore')
-            return self.cmd_redevelop(a['task'], a.get('reason'))
+            return self.cmd_redevelop(a['task'], a.get('reason'), who)
         if cmd == 'task-complete-manual':
             need(op, 'operatore')
             t = self.task(a['task'])
@@ -1354,7 +1392,7 @@ class Service:
         (self.store.state_dir / 'answer-journal.json').unlink(missing_ok=True)
         return {'ok': True, 'message': f"ripresi: {', '.join(resumed) or 'nessuno'}"}
 
-    def cmd_redevelop(self, tid, reason):
+    def cmd_redevelop(self, tid, reason, who=None):
         task = self.task(tid)
         if not task:
             return {'ok': False, 'error': 'task inesistente'}
@@ -1368,15 +1406,27 @@ class Service:
         job = self.jobs.get(tid)
         if t.get('status') == DONE or t.get('integrated_sha'):
             return {'ok': False, 'error': f'{tid} già completato'}
-        if (t.get('step') == STEP_INTEGRATE or t.get('status') == RUNNING_STATUS[STEP_INTEGRATE]
+        if ((t.get('step') == STEP_INTEGRATE and not t.get('redevelop_pending')) or t.get('status') == RUNNING_STATUS[STEP_INTEGRATE]
                 or t.get('integration_journal') or (job and job.step == STEP_INTEGRATE)):
             return {'ok': False, 'error': f'{tid} in integrazione'}
         if job:
+            with self.store.lock:
+                t = self.store.task(tid)
+                t.setdefault('redevelop_pending', dict(reason=reason.strip(), by=who, at=iso(self.clock.now())))
+                self.store.save_task(t)
             self._held.add(tid)
             return {'ok': True, 'deferred': True}
         if t.get('publish_journal') or t.get('refresh_journal'):
             return {'ok': False, 'error': 'operazione Git da riconciliare'}
 
+        self._reset_development(t, reason)
+        self.store.save_task(t)
+        return {'ok': True, 'message': f'{tid} rimesso in sviluppo: {reason.strip()}'}
+
+    @staticmethod
+    def _reset_development(t, reason):
+        if t.get('redevelop_pending'):
+            t['last_redevelop'] = t.pop('redevelop_pending')
         # Preserve the clone, expected HEAD, decisions and pending human controls.
         t.update(step=STEP_DEVELOP, mandate_changed=True, candidate=None, agent_status=None,
                  validation=[], validation_ok=False, validation_mandate=None, verdict=None,
@@ -1392,8 +1442,6 @@ class Service:
         if t.get('status') not in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED):
             t.update(status=READY)
             t.pop('waiting_reason', None)
-        self.store.save_task(t)
-        return {'ok': True, 'message': f'{tid} rimesso in sviluppo: {reason.strip()}'}
 
     def cmd_plan_change(self, who, cmd, a):
         if cmd == 'plan-apply':

@@ -41,6 +41,8 @@ def fmt_hours(seconds):
 def progress_md(svc, plan, tstates, display, questions, services, now):
     lines = [f"# Avanzamento – {svc.get('project_name', '')}", '',
              f"Aggiornato: {iso(now)} · stato orchestratore: **{svc.get('status')}** · piano rev. {(svc.get('plan') or {}).get('rev', '-')}", '']
+    if svc.get('config_reload_pending'):
+        lines += [svc['config_reload_pending']['message'], '']
     c = svc.get('counters', {})
     lines += ['## Tempi', '', f"- Sviluppo effettivo: {fmt_hours(c.get('development_seconds'))}",
               f"- Validazione: {fmt_hours(c.get('validation_seconds'))} · review: {fmt_hours(c.get('review_seconds'))} · integrazione: {fmt_hours(c.get('integration_seconds'))}",

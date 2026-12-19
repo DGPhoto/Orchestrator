@@ -175,7 +175,9 @@ class Adapters(unittest.TestCase):
                             'elif mode=="review": print(json.dumps({"type":"result","result":"Ecco ```json\\n{\\"sha\\":\\"abc\\",\\"verdict\\":\\"APPROVED\\",\\"report\\":\\"ok\\"}\\n```","is_error":False}))\n', encoding='utf-8')
             env = {'remove_prefixes': []}
             for mode, kind in (('ok', 'ok'), ('limit', 'quota'), ('credit', 'credit')):
-                a = make_adapter('c', {'adapter': 'claude-code', 'command': [sys.executable, str(stub), mode], 'input': 'stdin'}, env)
+                a = make_adapter('c', {'adapter': 'claude-code', 'command': [sys.executable, str(stub), mode],
+                                       'quota': {'usage_command': []}, 'input': 'stdin'}, env,
+                                 FakeClock(time.mktime((2026, 1, 15, 2, 0, 0, 0, 0, -1))))
                 r = a.run('code', 'p', d, d / f'job-{mode}')
                 self.assertEqual(r.kind, kind, f"exit={r.exit_code}; detail={r.detail!r}; stderr={Path(r.stderr_path).read_text(encoding='utf-8', errors='replace') if r.stderr_path else ''}")
                 if mode == 'ok':
@@ -183,6 +185,10 @@ class Adapters(unittest.TestCase):
                     self.assertEqual(r.session_id, 's1')
                 if mode == 'limit':
                     self.assertIsNotNone(r.reset_at)
+                    a.clock.advance(10 * 3600)
+                    far = a.run('code', 'p', d, d / 'job-far')
+                    self.assertEqual(far.kind, 'quota')
+                    self.assertIsNone(far.reset_at)
             a = make_adapter('c', {'adapter': 'claude-code', 'command': [sys.executable, str(stub), 'review'], 'input': 'stdin'}, env)
             r = a.run('review', 'p', d, d / 'job-rev')
             self.assertEqual(r.structured['verdict'], 'APPROVED')
