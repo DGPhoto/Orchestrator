@@ -6,7 +6,7 @@ si conserva la versione precedente e si avvisa una sola volta.
 import html
 import os
 
-from .util import iso
+from .util import display_timestamp, iso
 
 _failing = {}
 
@@ -62,7 +62,7 @@ def progress_md(svc, plan, tstates, display, questions, services, now):
         lines.append('Nessun task completato.')
     for t, s in done:
         lines += [f"### {t['id']} – {t['title']}", '',
-                  f"- Integrato: `{s.get('integrated_sha')}` in {t['integration_branch']} il {s.get('done_at')}",
+                  f"- Integrato: `{s.get('integrated_sha')}` in {t['integration_branch']} il {display_timestamp(s.get('done_at'))}",
                   f"- SHA approvato dal gate: `{s.get('last_review')}` · gate: {s.get('gate_file') or '-'}",
                   f"- Validazione: {', '.join(str(v.get('name') or v.get('command')) + '=' + str(v.get('exit')) for v in s.get('validation', [])) or '-'}",
                   f"- Limitazioni residue: {s.get('residual') or 'vedere il gate'}", '']
@@ -92,7 +92,7 @@ def dashboard_html(svc, plan, tstates, display, questions, services, events, now
                      for q in questions if q['status'] == 'open') or '<li>Nessuna</li>'
     s_rows = ''.join(f"<tr><td>{e(k)}</td><td>{e(v['status'])}</td><td>{e(iso(v['next_attempt']) if v.get('next_attempt') else '')}</td><td>{e(v.get('reason') or '')}</td></tr>"
                      for k, v in sorted(services.items()))
-    ev_rows = ''.join(f"<div class=ev>{e(r.get('ts'))} {e(r.get('level'))} {e(r.get('task') or r.get('component'))} {e(r.get('message'))}</div>" for r in events)
+    ev_rows = ''.join(f"<div class=ev>{e(display_timestamp(r.get('ts')))} {e(r.get('level'))} {e(r.get('task') or r.get('component'))} {e(r.get('message'))}</div>" for r in events)
     c = svc.get('counters', {})
     return f"""<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="15"><meta name="viewport" content="width=device-width">
 <title>Orchestratore – {e(svc.get('project_name'))}</title>

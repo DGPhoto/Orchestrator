@@ -53,6 +53,19 @@ def iso(epoch=None):
     return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
+def display_timestamp(value):
+    """Rende in UTC i timestamp persistiti, assumendo UTC se manca il fuso."""
+    if not isinstance(value, str) or len(value) < 19:
+        return value
+    try:
+        instant = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=dt.timezone.utc)
+        return instant.astimezone(dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+    except (ValueError, OverflowError):
+        return value
+
+
 def stamp(epoch=None):
     if epoch is None:
         epoch = time.time()

@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from .util import iso, stamp
+from .util import display_timestamp, iso, stamp
 
 LEVELS = {'DEBUG': 10, 'INFO': 20, 'WARN': 30, 'ERROR': 40, 'CRITICAL': 50}
 
@@ -154,7 +154,7 @@ class EventLog:
         if LEVELS.get(level, 20) < self.min_level:
             return record
         subject = task or agent or component
-        line = f"{record['ts'].replace('T', ' ').rstrip('Z')} {level:<8} {subject:<12} {record['message']}"
+        line = f"{record['ts']} {level:<8} {subject:<12} {record['message']}"
         if self.echo:
             try:
                 print(line, flush=True)
@@ -246,7 +246,7 @@ def read_events(log_dir, include_archive=False):
 
 def format_event(r):
     subject = r.get('task') or r.get('agent') or r.get('component', '')
-    return f"{r.get('ts', '').replace('T', ' ').rstrip('Z')} {r.get('level', ''):<8} {subject:<12} {r.get('message', '')}"
+    return f"{display_timestamp(r.get('ts', ''))} {r.get('level', ''):<8} {subject:<12} {r.get('message', '')}"
 
 
 def match(r, task=None, agent=None, level=None, component=None):
