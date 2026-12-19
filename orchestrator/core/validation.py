@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -22,27 +23,51 @@ _ROTATE_BYTES = 16 * 1024 * 1024
 
 
 def _append_step(log_dir, result, output=None, *, smoke=False):
+    try:
+        _write_step(log_dir, result, output, smoke)
+    except OSError as exc:
+        _warn_log('scrittura', exc)
+
+
+def _warn_log(operation, exc):
+    try:
+        print(f'[tests-live] {operation} non riuscita: {exc}', file=sys.stderr)
+    except (OSError, ValueError):
+        pass  # Anche stderr può essere indisponibile.
+
+
+def _write_step(log_dir, result, output, smoke):
     directory = Path(log_dir)
     # Standalone callers may supply a temporary directory outside the instance layout.
     root = directory.parent.parent if directory.parent.name == 'validation' else directory
     target = root / 'tests-live.log'
     lock = ProcessLock(root / '.tests-live.lock')
+    # Gli altri processi tengono il lock solo durante rotazione e copia del blocco.
     while not lock.try_acquire():
         time.sleep(0.01)
     try:
         if target.exists() and target.stat().st_size >= _ROTATE_BYTES:
-            target.replace(root / 'tests-live.log.1')
+            try:
+                target.replace(root / 'tests-live.log.1')
+            except OSError as exc:
+                # Un lettore Windows può impedire la rinomina ma consentire l'append.
+                _warn_log('rotazione', exc)
         with target.open('ab') as stream:
             when = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             header = (f"\n===== {when} task={directory.name} step={result['name']} "
                       f"command={result['command']} =====\n")
             stream.write(header.encode('utf-8', errors='replace'))
+            include_tail = smoke or not result['log']
             if output is not None:
                 stream.write(output.encode('utf-8', errors='replace'))
             elif result['log']:
-                with open(result['log'], 'rb') as source:
-                    shutil.copyfileobj(source, stream)
-            if smoke or not result['log']:
+                try:
+                    with open(result['log'], 'rb') as source:
+                        shutil.copyfileobj(source, stream)
+                except OSError as exc:
+                    _warn_log('copia del log del passo', exc)
+                    include_tail = True
+            if include_tail:
                 stream.write(('\n' + result['tail']).encode('utf-8', errors='replace'))
             stream.write(f"\n===== exit={result['exit']} =====\n".encode())
     finally:

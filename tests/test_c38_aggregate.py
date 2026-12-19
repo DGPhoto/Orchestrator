@@ -87,3 +87,54 @@ class AggregateTests(unittest.TestCase):
         text = self.live.read_text(encoding='utf-8')
         self.assertIn('started\nhealthy\n===== exit=0', text)
         self.assertIn('annullato\n===== exit=-1', text)
+
+    def _check_results(self):
+        pre = dict(command('prepare', 'print(42)'), when_changed=['manifest'])
+        step = command('check', 'print(123); raise SystemExit(7)')
+        prepared = run_pre_steps({'pre_steps': [pre]}, self.src, ['manifest'], self.logs, {})
+        checked, steps = run_validation({'steps': [step]}, self.src, self.logs, {})
+        self.assertEqual(steps, [step])
+        for results, code, output in ((prepared, 0, '42\n'), (checked, 7, '123\n')):
+            self.assertEqual([r['exit'] for r in results], [code])
+            self.assertEqual(results[0]['tail'], output)
+            self.assertEqual(Path(results[0]['log']).read_text(), output)
+
+    def test_rotation_denied_keeps_appending(self):
+        self.logs.mkdir(parents=True)
+        self.live.write_bytes(b'old')
+        with patch('orchestrator.core.validation._ROTATE_BYTES', 1), \
+                patch.object(Path, 'replace', side_effect=PermissionError('reader')), \
+                patch('sys.stderr') as err:
+            self._check_results()
+        self.assertTrue(err.write.called)
+        text = self.live.read_text(encoding='utf-8')
+        self.assertTrue(text.startswith('old\n'))
+        self.assertEqual([line for line in text.splitlines() if line.startswith('===== exit=')],
+                         ['===== exit=0 =====', '===== exit=7 ====='])
+
+    def test_unwritable_aggregate_directory(self):
+        self.logs.mkdir(parents=True)
+        original = Path.mkdir
+
+        def mkdir(path, *args, **kwargs):
+            if path == self.live.parent:
+                raise PermissionError('logs')
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'mkdir', mkdir), patch('sys.stderr') as err:
+            self._check_results()
+        self.assertTrue(err.write.called)
+        self.assertFalse(self.live.exists())
+
+    def test_missing_suite_log_preserves_tail(self):
+        step = {'name': 'suite', 'type': 'test_suite'}
+        result = dict(name='suite', command='test_suite:suite', exit=1,
+                      log=str(self.logs / 'missing.log'), tail='failed')
+        with patch('orchestrator.core.validation.run_suite', return_value=result), \
+                patch('sys.stderr') as err:
+            results, _ = run_validation({'steps': [step]}, self.src, self.logs, {})
+        self.assertEqual(results, [result])
+        self.assertTrue(err.write.called)
+        text = self.live.read_text(encoding='utf-8')
+        self.assertIn('task=C38 step=suite', text)
+        self.assertTrue(text.endswith('failed\n===== exit=1 =====\n'))
