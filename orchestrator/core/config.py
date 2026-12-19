@@ -9,7 +9,7 @@ import math
 import re
 from pathlib import Path
 
-from .util import OrchestratorError, read_json, safe_name
+from .util import OrchestratorError, safe_name
 
 
 class ConfigError(OrchestratorError):
@@ -61,6 +61,12 @@ def _merge(base, over):
         else:
             out[k] = copy.deepcopy(v)
     return out
+
+
+def _valid_command(command):
+    return (isinstance(command, list) and bool(command)
+            and all(isinstance(arg, str) and '\x00' not in arg for arg in command)
+            and bool(command[0]))
 
 
 class ProjectConfig:
@@ -119,6 +125,35 @@ class ProjectConfig:
         d.get('env', {}).pop('set', None)
         return d
 
+    def reload_changes(self, candidate):
+        """Confronta i valori effettivi senza registrare gli argomenti dei comandi."""
+        def changed(old, new):
+            return sorted(k for k in old.keys() | new.keys()
+                          if k not in old or k not in new or old[k] != new[k])
+
+        changes = []
+        blocked = []
+        for key in changed(self.data, candidate.data):
+            old, new = self.data.get(key), candidate.data.get(key)
+            if key == 'workers':
+                for field in changed(old, new):
+                    if field not in DEFAULTS['workers']:
+                        blocked.append('workers.' + field)
+                    else:
+                        changes.append(f'workers.{field}: {old[field]} -> {new[field]}')
+            elif key == 'validation':
+                changes.extend('validation.' + field for field in changed(old, new))
+            elif key == 'agents' and self.agents.keys() == candidate.agents.keys():
+                for aid in sorted(self.agents):
+                    for field in changed(self.agents[aid], candidate.agents[aid]):
+                        target = changes if field in ('command', 'commands') else blocked
+                        target.append(f'agents.{aid}.{field}')
+            else:
+                blocked.append(key)
+        if blocked:
+            raise ConfigError('Modifica a caldo non consentita: ' + ', '.join(blocked))
+        return changes
+
     # --- validazione
     def validate(self):
         d = self.data
@@ -168,8 +203,11 @@ class ProjectConfig:
         for aid, a in agents.items():
             if not _ID.match(aid):
                 errors.append(f'agent id non valido: {aid}')
-            if not isinstance(a.get('command'), list) or not a['command']:
+            if not _valid_command(a.get('command')):
                 errors.append(f'agents.{aid}.command: lista non vuota')
+            commands = a.get('commands', {})
+            if not isinstance(commands, dict) or not all(_valid_command(c) for c in commands.values()):
+                errors.append(f'agents.{aid}.commands: comandi non validi')
             if a.get('input') not in ('stdin', 'file', 'arg'):
                 errors.append(f'agents.{aid}.input: stdin, file o arg')
             for k, v in (a.get('error_patterns') or {}).items():
@@ -197,12 +235,27 @@ class ProjectConfig:
         w = d['workers']
         if int(w.get('development', 1)) < 1 or int(w.get('validation', 1)) < 1:
             errors.append('workers.development e workers.validation >= 1')
+        if type(w['max_unreviewed_candidates']) is not int or w['max_unreviewed_candidates'] < 0:
+            errors.append('workers.max_unreviewed_candidates: intero non negativo')
         protocol_limit = d['develop'].get('protocol_error_limit')
         if type(protocol_limit) is not int or protocol_limit < 1:
             errors.append('develop.protocol_error_limit: intero >= 1')
         validation_limit = d['validation'].get('max_consecutive_failures')
         if type(validation_limit) is not int or validation_limit < 1:
             errors.append('validation.max_consecutive_failures: intero >= 1 (stagnazione)')
+        validation = d['validation']
+        for field in ('steps', 'pre_steps'):
+            if not isinstance(validation[field], list):
+                raise ConfigError(f'validation.{field}: lista obbligatoria')
+            for step in validation[field]:
+                if not isinstance(step, dict):
+                    raise ConfigError(f'validation.{field}: oggetto obbligatorio')
+                if field == 'pre_steps' and not _valid_command(step.get('command')):
+                    errors.append('validation.pre_steps: command non valido')
+        for step in [validation, *validation['steps'], *validation['pre_steps']]:
+            timeout = step.get('timeout_seconds', validation['timeout_seconds'])
+            if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+                errors.append('validation.timeout_seconds: numero positivo finito')
         names = set()
         for s in d['validation']['steps']:
             if not s.get('name') or s['name'] in names:
@@ -242,7 +295,7 @@ class ProjectConfig:
                     timeout = case.get('timeout_seconds', s.get('timeout_seconds', d['validation']['timeout_seconds']))
                     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
                         errors.append(f'{label}.tests.{name}.timeout_seconds: numero positivo finito')
-            elif not isinstance(s.get('command'), list) or not s['command']:
+            elif not _valid_command(s.get('command')):
                 errors.append(f"validation.steps.{s.get('name')}: command obbligatorio")
             if typ == 'http_smoke' and not s.get('url'):
                 errors.append(f"validation.steps.{s.get('name')}: url obbligatorio")
@@ -260,13 +313,17 @@ class ProjectConfig:
             raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors))
 
 
-def load_config(instance_dir):
+def load_config(instance_dir, source=None):
     root = Path(instance_dir)
     path = root / 'project.json'
     try:
-        data = read_json(path)
+        if source is None:
+            source = path.read_bytes()
+        data = json.loads(source.decode('utf-8-sig'))
     except FileNotFoundError:
         raise ConfigError(f'project.json assente in {root}')
     except json.JSONDecodeError as ex:
         raise ConfigError(f'project.json non è JSON valido: {ex}')
-    return ProjectConfig(data, root)
+    config = ProjectConfig(data, root)
+    config.source = source
+    return config

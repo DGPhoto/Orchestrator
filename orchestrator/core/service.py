@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ..adapters import make_adapter
 from ..adapters.provider_limits import describe
-from .config import load_config
+from .config import ConfigError, load_config
 from .eventlog import EventLog, read_events
 from .gitops import StopRequested
 from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
@@ -70,6 +70,8 @@ class Service:
         self.instance = Path(instance).resolve()
         self.clock = clock or Clock()
         self.config = load_config(self.instance)
+        self._checked_source = self.config.source
+        self._read_error = None
         lc = self.config.data['logging']
         self.log = EventLog(self.instance / 'logs', self.config.project_id, self.clock, lc.get('max_bytes'),
                             lc.get('keep_archives'), lc.get('level', 'INFO'), echo)
@@ -530,6 +532,40 @@ class Service:
         except OSError:
             pass
 
+    def _reload_config(self):
+        """False sospende nuovi avvii finché terminano i passi in corso."""
+        try:
+            source = (self.instance / 'project.json').read_bytes()
+        except OSError as ex:
+            if self._read_error != str(ex):
+                self.log.error('CONFIG', f'project.json illeggibile: {ex}', event='config_reload_rejected')
+            self._read_error = str(ex)
+            return True
+        self._read_error = None
+        if source == self._checked_source:
+            return True
+        try:
+            candidate = load_config(self.instance, source)
+            changes = self.config.reload_changes(candidate)
+            if changes and self.plan is not None:
+                errors, _ = validate_plan(self.plan, candidate, candidate.data['workers']['development'])
+                if errors:
+                    raise ConfigError('Piano installato incompatibile: ' + '; '.join(errors))
+        except (ConfigError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError) as ex:
+            self._checked_source = source
+            self.log.error('CONFIG', f'project.json rifiutato: {ex}', event='config_reload_rejected')
+            return True
+        if changes and self.jobs:
+            return False
+        self._checked_source = source
+        if changes:
+            self.config = candidate
+            self.pipeline.cfg = candidate
+            self._adapters.clear()
+            self.log.info('CONFIG', 'project.json aggiornato: ' + ', '.join(changes),
+                          event='config_reloaded', changes=changes)
+        return True
+
     def tick(self):
         with process_scope(self.process_registry, '_coordinator', self.cancel_all):
             return self._tick()
@@ -564,7 +600,8 @@ class Service:
             except (OrchestratorError, OSError, ValueError, TypeError) as ex:
                 self.enter_safe_mode(str(ex))
             else:
-                self.dispatch()
+                if self._reload_config():
+                    self.dispatch()
         self.drain_accounting()
         self.update_status()
         self.heartbeat()
