@@ -1,6 +1,7 @@
 """Ambiente di prova: repository Git locali reali, agenti simulati, orologio simulato."""
 import json
 import os
+import site
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+_PYTHON_ROOTS = tuple(Path(p) for p in (sys.base_prefix, sys.prefix, site.getusersitepackages()) if p)
 REAL_HOME = Path.home()
 _TEST_HOME = tempfile.TemporaryDirectory()
 os.environ.update(HOME=_TEST_HOME.name, USERPROFILE=_TEST_HOME.name)
@@ -30,7 +32,7 @@ def provider_guard(event, args):
     elif event in ('open', 'os.scandir', 'os.listdir') and args and isinstance(args[0], (str, bytes)):
         path = Path(os.path.abspath(os.fsdecode(args[0])))
         personal = path.is_relative_to(REAL_HOME) and not any(
-            path.is_relative_to(root) for root in (ROOT, Path(tempfile.gettempdir()), Path(sys.base_prefix)))
+            path.is_relative_to(root) for root in (ROOT, Path(tempfile.gettempdir()), *_PYTHON_ROOTS))
         if personal or any(path.is_relative_to(root) for root in _PROVIDER_DIRS):
             raise AssertionError(f'Home provider: {path}')
 
@@ -38,12 +40,21 @@ def provider_guard(event, args):
 sys.addaudithook(provider_guard)
 
 
+from orchestrator.core.procs import CommandNotFound, resolve_command  # noqa: E402
+
+
 def probe_bash():
+    try:
+        command = resolve_command(['bash', '-c', 'n=$(echo 3); read -r v < probe.txt; echo "[$n][$v]"'])
+    except CommandNotFound:
+        probe_bash.reason = 'Bash assente nel PATH'
+        return False
+    command[0] = os.path.abspath(command[0])
+    probe_bash.reason = f'Sonda fallita con {command[0]} (espansione $(...) e file relativo alla cwd)'
     with tempfile.TemporaryDirectory() as cwd:
         Path(cwd, 'probe.txt').write_text('ok')
         try:
-            result = subprocess.run(['bash', '-c', 'n=$(echo 3); read -r v < probe.txt; echo "[$n][$v]"'],
-                                    cwd=cwd, capture_output=True, timeout=5)
+            result = subprocess.run(command, cwd=cwd, capture_output=True, timeout=5)
             return result.returncode == 0 and result.stdout.strip() == b'[3][ok]'
         except (OSError, subprocess.TimeoutExpired):
             return False
@@ -81,7 +92,8 @@ def agent(mode_cmds=True, caps=('code', 'review'), name='Agent'):
             'git_identity': {'name': name, 'email': f'{name.lower()}@example.invalid'},
             'error_patterns': {'quota': ['usage limit'], 'credit': ['credit balance'], 'auth': ['not logged in'],
                                'rate_limit': ['HTTP 429']},
-            'quota': {'sessions_dir': '', 'usage_command': [], 'backoff_seconds': [600, 1200], 'alarm_after_hours': 6}}
+            'quota': {'sessions_dir': '', 'usage_command': [py, '-c', 'print("{}")'],
+                      'backoff_seconds': [600, 1200], 'alarm_after_hours': 6}}
 
 
 class Env(unittest.TestCase):

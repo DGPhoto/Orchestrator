@@ -38,3 +38,16 @@ This repository cleanup leaves existing installations untouched.
 Linux verification on 19 Dec 2026 with `python3 -B -m unittest discover -s tests -v`
 found 249 tests. 247 passed and two Windows-only tests were skipped (named Job
 recovery and NTFS read-only cleanup). No tests or timeouts changed in R99.
+
+## R87 — rc8.7 review follow-up
+
+| ID | Status | Change |
+|---|---|---|
+| RC87-C01 | Implemented | Shared Bash resolution, resolved path on probe failure, simulated Windows coverage |
+| RC87-C02 | Implemented | One warning deadline per uninterrupted wait |
+| RC87-C03 | Implemented | Deferred application and dispatch events, explicit conflict response |
+| RC87-C04 | Implemented | Mocked default usage request and Python path exclusions |
+| RC86-C08 | Implemented | Startup and reload checks with rc7 compatibility coverage |
+| RC86-C12 | Documented | Upgrade notes for logs, configuration and Windows service PATH |
+
+See [R87](RC8-R87.md) for verification and native Windows limitations.

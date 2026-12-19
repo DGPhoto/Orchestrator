@@ -191,7 +191,8 @@ class Review(Env):
         svc.tick()
         events = [e['event'] for e in read_events(self.instance / 'logs')]
         self.assertEqual(events.count('config_reload_pending'), 2)
-        self.assertFalse(svc.svc['config_reload_pending']['warned'])
+        self.assertTrue(svc.svc['config_reload_pending']['warned'])
+        self.assertEqual(svc.svc['config_reload_pending']['since'], hb['config_reload_pending']['since'])
         svc.jobs.clear()
         with patch.object(svc, 'dispatch'):
             svc.tick()

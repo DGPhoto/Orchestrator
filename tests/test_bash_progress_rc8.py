@@ -69,7 +69,7 @@ class BashEvidenceTests(unittest.TestCase):
                 self.assertNotIn('metric', results[0]['progress'])
 
 
-@unittest.skipUnless(probe_bash(), 'Bash assente o sonda fallita (espansione $(...) e file relativo alla cwd)')
+@unittest.skipUnless(probe_bash(), probe_bash.reason)
 class BashPipelineTests(Env):
     def test_more_than_eight_progressive_failures_then_all_gates(self):
         cfg = self.project()

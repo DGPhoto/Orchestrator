@@ -13,7 +13,7 @@ import time
 import urllib.request
 from pathlib import Path, PureWindowsPath
 
-from .procs import build_env, kill_tree, resolve_command, run_process, tracked_popen
+from .procs import CommandNotFound, build_env, kill_tree, resolve_command, run_process, tracked_popen
 from .util import ProcessLock, stamp
 from .testsuite import run_suite, suite_command
 from .validation_progress import observe, pnpm_script, script_profile
@@ -25,7 +25,10 @@ _ROTATE_BYTES = 16 * 1024 * 1024
 def bash_warning(command):
     if sys.platform != 'win32' or not command or command[0].lower() not in ('bash', 'bash.exe'):
         return None
-    executable = shutil.which(command[0])
+    try:
+        executable = resolve_command(command)[0]
+    except CommandNotFound:
+        return None
     if executable and PureWindowsPath(executable).parent.name.lower() in ('system32', 'windowsapps'):
         return (f'AVVISO: {executable} è un lanciatore WSL. Espansione $(...) e directory di lavoro '
                 'possono differire. Mettere Git Bash prima nel PATH.')

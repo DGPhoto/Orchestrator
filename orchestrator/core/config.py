@@ -69,6 +69,32 @@ def _valid_command(command):
             and bool(command[0]))
 
 
+def _positive(value):
+    return type(value) in (int, float) and 0 < value < float('inf')
+
+
+def _validate_quota(path, quota, errors):
+    if not isinstance(quota, dict):
+        errors.append(f'{path}: oggetto richiesto')
+        return
+    minimum = quota.get('min_remaining_percent', 0)
+    if type(minimum) not in (int, float) or not 0 <= minimum <= 100:
+        errors.append(f'{path}.min_remaining_percent: numero da 0 a 100')
+    if 'usage_command' in quota and not _valid_command(quota['usage_command']):
+        errors.append(f'{path}.usage_command: lista non vuota di stringhe con eseguibile')
+    directory = quota.get('sessions_dir', '')
+    if not isinstance(directory, str) or '\x00' in directory:
+        errors.append(f'{path}.sessions_dir: stringa richiesta')
+    if 'usage_timeout_seconds' in quota and not _positive(quota['usage_timeout_seconds']):
+        errors.append(f'{path}.usage_timeout_seconds: numero positivo richiesto')
+    alarm = quota.get('alarm_after_hours')
+    if alarm is not None and not _positive(alarm):
+        errors.append(f'{path}.alarm_after_hours: numero positivo o null')
+    delays = quota['backoff_seconds']
+    if not isinstance(delays, list) or not delays or not all(map(_positive, delays)):
+        errors.append(f'{path}.backoff_seconds: lista non vuota di numeri positivi')
+
+
 class ProjectConfig:
     def __init__(self, data, root):
         self.raw = data
@@ -158,6 +184,11 @@ class ProjectConfig:
     def validate(self):
         d = self.data
         errors = []
+        monitoring = d['monitoring']
+        if not isinstance(monitoring, dict):
+            errors.append('monitoring: oggetto richiesto')
+        elif not _positive(monitoring.get('config_reload_warn_seconds', 300)):
+            errors.append('monitoring.config_reload_warn_seconds: numero positivo richiesto')
         if d.get('schema_version') != 1:
             errors.append('schema_version deve essere 1')
         proj = d.get('project') or {}
@@ -201,6 +232,7 @@ class ProjectConfig:
         if not agents:
             errors.append('agents: almeno un agente')
         for aid, a in agents.items():
+            _validate_quota(f'agents.{aid}.quota', a['quota'], errors)
             if not _ID.match(aid):
                 errors.append(f'agent id non valido: {aid}')
             if not _valid_command(a.get('command')):

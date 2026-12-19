@@ -99,6 +99,7 @@ class Service:
         self._plock = ProcessLock(self.instance / 'instance.lock')
         self.process_registry = self.store.state_dir / 'processes'
         self._process_holds = {}
+        self._redevelop_skipped = set()
         self._unknown_processes = []
 
     def save_svc(self):
@@ -573,11 +574,11 @@ class Service:
             message = 'ricarica di project.json in attesa di: ' + ', '.join(jobs)
             now = self.clock.now()
             if not previous or previous['digest'] != digest:
-                previous = dict(digest=digest, since=now, warned=False)
+                if not previous:
+                    previous = dict(since=now, warned=False)
+                previous['digest'] = digest
                 self.log.info('CONFIG', message, event='config_reload_pending', digest=digest, jobs=jobs)
             delay = self.config.data['monitoring'].get('config_reload_warn_seconds', 300)
-            if type(delay) not in (int, float) or not 0 <= delay < float('inf'):
-                delay = 300
             if not previous['warned'] and now - previous['since'] >= delay:
                 self.log.warn('CONFIG', message, event='config_reload_warning', digest=digest, jobs=jobs)
                 previous['warned'] = True
@@ -756,7 +757,12 @@ class Service:
             s = states.get(tid)
             # Il passo proprietario deve prima riconciliare il journal Git.
             if s and s.get('redevelop_pending') and not self._git_pending(s):
-                if not self.cmd_redevelop(tid, s['redevelop_pending']['reason'])['ok']:
+                result = self.cmd_redevelop(tid, s['redevelop_pending']['reason'])
+                if not result['ok']:
+                    if tid not in self._redevelop_skipped:
+                        self.log.warn('TASK', f"{tid}: redevelop in attesa, {result['error']}",
+                                      task=tid, event='redevelop_skipped')
+                        self._redevelop_skipped.add(tid)
                     continue
                 s = states[tid] = self.store.task(tid)
             if s and s.get('status') in (DONE, BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED):
@@ -1019,6 +1025,7 @@ class Service:
             if self.services.get(net)['status'] != AVAILABLE and kind == 'ok':
                 self.services.success(net, job.extra.get('service_generations', {}).get(net))
         pending = (self.store.task(tid) or {}).get('redevelop_pending')
+        applied = False
         if pending and t.get('status') == DONE:
             t.pop('redevelop_pending', None)
             self.log.warn('TASK', f'{tid}: integrazione già effettuata, redevelop non applicabile',
@@ -1027,8 +1034,16 @@ class Service:
             t['redevelop_pending'] = pending
             if not self._git_pending(t):
                 self._reset_development(t, pending['reason'])
+                applied = True
         self.store.save_task(t)
+        if applied:
+            self._redevelop_applied(tid)
         self._last_report = 0.0
+
+    def _redevelop_applied(self, tid):
+        self._redevelop_skipped.discard(tid)
+        self.log.info('TASK', f'{tid}: richiesta differita applicata, ritorno in sviluppo',
+                      task=tid, event='redevelop_applied')
 
     def block(self, t, kind, reason, question=None, category='technical', save=True):
         tid = t['id']
@@ -1418,18 +1433,24 @@ class Service:
         if ((t.get('step') == STEP_INTEGRATE and not t.get('redevelop_pending')) or t.get('status') == RUNNING_STATUS[STEP_INTEGRATE]
                 or t.get('integration_journal') or (job and job.step == STEP_INTEGRATE)):
             return {'ok': False, 'error': f'{tid} in integrazione'}
+        pending = t.get('redevelop_pending')
+        if pending and (pending['reason'] != reason.strip() or (who and pending.get('by') != who)):
+            return {'ok': False, 'error': f"{tid}: redevelop già in attesa: {pending['reason']}"}
         if job:
-            with self.store.lock:
-                t = self.store.task(tid)
-                t.setdefault('redevelop_pending', dict(reason=reason.strip(), by=who, at=iso(self.clock.now())))
-                self.store.save_task(t)
+            if not pending:
+                with self.store.lock:
+                    t = self.store.task(tid)
+                    t['redevelop_pending'] = dict(reason=reason.strip(), by=who, at=iso(self.clock.now()))
+                    self.store.save_task(t)
             self._held.add(tid)
-            return {'ok': True, 'deferred': True}
+            return {'ok': True, 'deferred': True, 'reason': reason.strip()}
         if t.get('publish_journal') or t.get('refresh_journal'):
             return {'ok': False, 'error': 'operazione Git da riconciliare'}
 
         self._reset_development(t, reason)
         self.store.save_task(t)
+        if pending:
+            self._redevelop_applied(tid)
         return {'ok': True, 'message': f'{tid} rimesso in sviluppo: {reason.strip()}'}
 
     @staticmethod

@@ -2,6 +2,18 @@
 
 ## 3.0.0-rc8 (development candidate)
 
+### Upgrade notes
+
+- Update parsers for `orchestrator.log`. Lines now use ISO-8601 timestamps with an explicit UTC designator (`YYYY-MM-DDTHH:MM:SSZ`) or time zone offset.
+- Check agent `quota` settings and `monitoring.config_reload_warn_seconds` before restarting. Invalid types and ranges now prevent startup. Rejected reloads leave the last valid configuration in effect. Omit optional settings to use defaults.
+- On Windows, put Git for Windows' Bash directory ahead of the WSL launcher in the **service account's PATH**. Restart the service with that environment.
+
+### Correzioni review rc8.7
+
+- RC87-C01 and RC87-C04 align Bash probes with command resolution and cover provider defaults and Python installation paths in isolated tests.
+- RC87-C02 keeps the original reload deadline across edits. RC87-C03 reports deferred redevelopment, rejects conflicting requests and logs blocked dispatch once.
+- RC86-C08 and RC86-C12 tighten configuration checks and document migration. See [R87](docs/RC8-R87.md).
+
 ### Correzioni review rc8.6
 
 - RC86-C01 and RC86-C02 fix time-dependent quota assertions and isolate tests from provider CLIs and personal session files.
