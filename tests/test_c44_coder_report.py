@@ -56,7 +56,7 @@ class CoderReport(Env):
         self.set_scenario({
             'code': [{'write': {'src/a.txt': 'A'}, 'text': 'provvisorio', 'status': 'CANDIDATE'},
                      {'text': 'controllo finale', 'status': 'DONE'}],
-            'review': [{'verdict': 'APPROVED'}]})
+            'review': [{'verdict': 'VERIFICATION_PENDING'}, {'verdict': 'APPROVED'}]})
         svc = self.service()
         self.run_ticks(svc, 6)
         first, second = self.prompts('review')

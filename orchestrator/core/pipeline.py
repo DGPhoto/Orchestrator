@@ -621,6 +621,8 @@ class Pipeline:
                 t.update(step=STEP_PUBLISH, regate=True, mandate_changed=False)
                 return
             if t.get('last_review') == head and t.get('candidate') == head and t.get('verdict') in ('APPROVED', 'VERIFICATION_PENDING'):
+                if self.reuse_gate(t, head, self.mandate(task)):
+                    return
                 if t.get('regate_sha') != head:
                     t['regate_sha'] = head
                     t['counters']['regates'] = 0
@@ -663,6 +665,18 @@ class Pipeline:
         if (cancel is not None and cancel.is_set()) or self.ctx.log.failures or self.ctx.svc.get('safe_mode'):
             raise Interrupted('Promozione sospesa: STOP o registro operativo non disponibile')
 
+    def reuse_gate(self, t, head, mandate):
+        if (t.get('mandate_changed') or t.get('agent_status') != 'DONE'
+                or t.get('candidate') != head or t.get('last_review') != head
+                or t.get('verdict') != 'APPROVED' or t.get('validation_ok') is not True
+                or t.get('validation_mandate') != mandate or t.get('gate_mandate') != mandate):
+            return False
+        if 'pending_coder_report' in t:
+            t['coder_report'] = {'sha': head, 'text': t.pop('pending_coder_report')}
+        t.update(step=STEP_INTEGRATE, regate=False)
+        self.note(t, f'gate approvato riutilizzato su {head[:12]}')
+        return True
+
     def publish(self, task, t, cancel):
         tid = task['id']
         repo, g, br = self.check_repo(task, t, require_head=False)
@@ -679,6 +693,10 @@ class Pipeline:
         if bad:
             t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
         mandate = self.mandate(task)
+        # Un riavvio può riprendere un regate già accodato da rc8.5.
+        if (not paths and t.get('regate') and t.get('regate_sha') == head
+                and self.reuse_gate(t, head, mandate)):
+            return
         vcfg = self.cfg.data['validation']
         vlog = self.log_dir(tid, 'validation')
         pre = run_pre_steps(vcfg, repo, paths, vlog, self.cfg.data['env'], cancel=cancel) if paths else []
