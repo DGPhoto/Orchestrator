@@ -17,7 +17,8 @@ from orchestrator.adapters.codex import CodexAdapter
 from orchestrator.adapters.claude_code import ClaudeCodeAdapter
 from orchestrator.adapters.provider_limits import blocking_reset, describe
 from orchestrator.core.services import Services, WAITING_QUOTA
-from orchestrator.core.state import Store
+from orchestrator.core.state import Store, new_task_state
+from orchestrator.core.util import iso
 
 NOW = dt.datetime(2026, 12, 12, 15, 31, tzinfo=dt.timezone.utc).timestamp()
 
@@ -117,17 +118,39 @@ class ProviderLimits(unittest.TestCase):
         self.services.temporary('other', WAITING_QUOTA, '', blocking_reset(windows), [900])
         self.assertEqual(self.services.get('other')['next_attempt'], NOW + 106200)
 
-    @patch('orchestrator.adapters.provider_limits.subprocess.run')
-    def test_claude_fallback(self, run):
+    @patch('orchestrator.core.procs.shutil.which', return_value='claude')
+    @patch('orchestrator.adapters.provider_limits.tracked_popen')
+    @patch('orchestrator.adapters.provider_limits.kill_tree')
+    def test_claude_fallback(self, kill, launch, which):
         adapter = ClaudeCodeAdapter('other', {}, {}, self.clock)
-        run.return_value.stdout = b'not JSON'
+        proc = launch.return_value.__enter__.return_value
+        proc.returncode = 0
+        proc.communicate.return_value = (b'not JSON', None)
         self.assertEqual(adapter.limits(NOW), {})
-        self.assertEqual(run.call_args.args[0], ['claude', '-p', '/usage', '--output-format', 'json'])
+        self.assertEqual(launch.call_args.args[0], ['claude', '-p', '/usage', '--output-format', 'json'])
         with patch('orchestrator.adapters.quota_reset.ZoneInfo', return_value=dt.timezone.utc):
-            run.return_value.stdout = json.dumps({'result': 'Session: 100% used · resets 3:30pm (UTC)'})
+            proc.communicate.return_value = (json.dumps({'result': 'Session: 100% used · resets 3:30pm (UTC)'}), None)
             self.assertEqual(adapter.limits(NOW), {})
-        run.side_effect = subprocess.TimeoutExpired('claude', 15)
+        proc.communicate.side_effect = subprocess.TimeoutExpired('claude', 15)
         self.assertEqual(adapter.limits(NOW), {})
+        proc.communicate.assert_called_with(timeout=15)
+        kill.assert_called_once_with(proc)
+        proc.wait.assert_called_once()
+
+    @patch('orchestrator.core.procs.os', name='nt')
+    @patch('orchestrator.core.procs.shutil.which', return_value='C:/Program Files/claude.cmd')
+    @patch('orchestrator.adapters.provider_limits.tracked_popen')
+    def test_windows_usage_shim(self, launch, which, platform):
+        platform.name = 'nt'
+        adapter = ClaudeCodeAdapter('other', {'quota': {'usage_timeout_seconds': 42}}, {}, self.clock)
+        proc = launch.return_value.__enter__.return_value
+        proc.returncode = 0
+        proc.communicate.return_value = (b'{}', None)
+        adapter.limits(NOW)
+        which.assert_called_once_with('claude')
+        self.assertEqual(launch.call_args.args[0], ['cmd.exe', '/d', '/c',
+                         '"C:/Program Files/claude.cmd" -p /usage --output-format json'])
+        proc.communicate.assert_called_once_with(timeout=42)
 
 
 class WaitingStatus(Env):
@@ -149,6 +172,7 @@ class WaitingStatus(Env):
             cmd_status(self.instance)
         self.assertIn('sessione 94%', output.getvalue())
         self.assertIn('settimana 21%', output.getvalue())
+        self.assertIn(iso(now + 240), output.getvalue())
         self.clock.advance(240)
         self.run_ticks(svc, 2)
         self.assertEqual(len(self.prompts('code')), 1)
@@ -189,7 +213,8 @@ class WaitingStatus(Env):
                 svc.tick()
                 launch.assert_not_called()
                 self.assertFalse(self.tstate(svc, 'T1').get('started'))
-                self.assertEqual(svc.services.get('alpha')['next_attempt'], reset + 60)
+                self.assertEqual(self.tstate(svc, 'T1')['development_wait']['next_attempt'], reset + 60)
+                self.assertTrue(svc.services.usable('alpha'))
                 self.clock.advance(3659)
                 svc.tick()
                 launch.assert_not_called()
@@ -198,3 +223,24 @@ class WaitingStatus(Env):
                 launch.assert_called_once()
             self.assertEqual(probe.call_count, 2)
             self.assertEqual(len(self.prompts('code')), 1)
+
+    def test_weekly_gate_allows_other_task_protocol_recovery(self):
+        config = self.project()
+        config['agents']['alpha']['quota']['min_remaining_percent'] = 10
+        write_json(self.instance / 'project.json', config)
+        plan = self.plan()
+        plan['tasks'].append(self.task('T2', ['other/*']))
+        write_json(self.instance / 'plan.json', plan)
+        svc = self.service()
+        recovery = new_task_state('T2')
+        recovery.update(protocol_recovery={'mode': 'code'})
+        svc.store.save_task(recovery)
+        windows = {'settimana': dict(used_percent=91, resets_at=self.clock.now() + 86400)}
+        with patch.object(svc.adapter('alpha'), 'limits', return_value=windows) as probe, \
+                patch.object(svc, 'launch') as launch:
+            svc.tick()
+            self.assertIn('development_wait', self.tstate(svc, 'T1'))
+            self.assertTrue(svc.services.usable('alpha'))
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0]['id'], 'T2')
+            probe.assert_called_once()

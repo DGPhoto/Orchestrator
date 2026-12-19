@@ -1,11 +1,12 @@
 """Read-only provider quota snapshots. Never persist raw session or CLI output."""
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
-from ..core.procs import build_env
-from ..core.util import iso
+from ..core.procs import build_env, kill_tree, resolve_command, tracked_popen
+from ..core.util import OrchestratorError, iso
 from .quota_reset import finite_time, parse_reset, valid_reset
 
 
@@ -54,12 +55,25 @@ def _codex(root):
     return {}
 
 
-def _claude(command, env, now):
+def _claude(command, env, now, timeout):
     if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
         return {}
-    result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                            timeout=15, check=True)
-    obj = json.loads(result.stdout)
+    if not finite_time(timeout) or timeout <= 0:
+        return {}
+    flags = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
+    with tracked_popen(resolve_command(command), env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **flags) as proc:
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_tree(proc)
+            proc.wait(timeout=5)
+            return {}
+        finally:
+            proc.stdout.close()
+        if proc.returncode:
+            return {}
+    obj = json.loads(stdout)
     if not isinstance(obj, dict) or obj.get('is_error') or not isinstance(obj.get('result'), str):
         return {}
     windows = {}
@@ -85,7 +99,7 @@ def read_limits(adapter, cfg, env_cfg, agent_id, now):
             raw = _codex(Path(directory).expanduser())
         elif adapter == 'claude-code':
             command = quota.get('usage_command', ['claude', '-p', '/usage', '--output-format', 'json'])
-            raw = _claude(command, build_env(env_cfg, agent_id), now)
+            raw = _claude(command, build_env(env_cfg, agent_id), now, quota.get('usage_timeout_seconds', 15))
         else:
             return {}
         windows = {}
@@ -97,5 +111,5 @@ def read_limits(adapter, cfg, env_cfg, agent_id, now):
             if finite_time(used) and 0 <= used <= 100 and valid_reset(reset, now):
                 windows[name] = dict(used_percent=used, resets_at=reset)
         return windows
-    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, OverflowError, subprocess.SubprocessError):
+    except (OrchestratorError, OSError, RuntimeError, ValueError, TypeError, AttributeError, OverflowError, subprocess.SubprocessError):
         return {}
