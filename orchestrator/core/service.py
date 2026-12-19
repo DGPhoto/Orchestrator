@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..adapters import make_adapter
+from ..adapters.provider_limits import describe
 from .config import load_config
 from .eventlog import EventLog, read_events
 from .gitops import StopRequested
@@ -123,6 +124,7 @@ class Service:
     def adapter(self, agent_id):
         if agent_id not in self._adapters:
             self._adapters[agent_id] = make_adapter(agent_id, self.config.agents[agent_id], self.config.data['env'], self.clock)
+            self._adapters[agent_id].quota_checked_at_dispatch = True
         return self._adapters[agent_id]
 
     def save_task(self, t):
@@ -707,6 +709,26 @@ class Service:
                     s.update(status=kind, waiting_reason=text)
                     self.store.save_task(s)
                 continue
+            if step == STEP_DEVELOP and (s or {}).get('protocol_recovery') is None:
+                agent = self.config.role_agent(AGENT_STEPS[step])
+                minimum = (self.config.agents[agent].get('quota') or {}).get('min_remaining_percent')
+                if minimum:
+                    now = self.clock.now()
+                    delay = (s or {}).get('development_wait') or {}
+                    if (delay.get('agent') != agent or delay.get('minimum') != minimum
+                            or delay.get('next_attempt', 0) <= now):
+                        wait = self.adapter(agent).development_wait(now)
+                        delay = None
+                        if wait:
+                            delay = dict(agent=agent, minimum=minimum, next_attempt=float(wait.reset_at) + 60,
+                                         detail=f'{agent} {wait.detail} · {describe(wait.reset_at.windows)}')
+                    if delay:
+                        text = f"{delay['detail']} · prossimo tentativo {iso(delay['next_attempt'])}"
+                        if not s or s.get('waiting_reason') != text or s.get('status') != WAITING_SERVICE:
+                            s = s or new_task_state(tid)
+                            s.update(status=WAITING_SERVICE, waiting_reason=text, development_wait=delay)
+                            self.store.save_task(s)
+                        continue
             if s is None:
                 s = new_task_state(tid)
                 self.log.info('SCHEDULER', f"{tid}: selezionato ({task.get('priority')}, {task.get('stream')}): dipendenze soddisfatte, nessun conflitto",
@@ -804,6 +826,7 @@ class Service:
         s['status'] = RUNNING_STATUS[step]
         s['step'] = step
         s.pop('waiting_reason', None)
+        s.pop('development_wait', None)
         s['job'] = {'step': step, 'started': self.clock.now(), 'pid': None, 'process_registry': True}
         self.store.save_task(s)
         job = Job(tid, step, task, s, self.clock.monotonic(), threading.Event(), agent=agent)

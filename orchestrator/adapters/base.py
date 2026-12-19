@@ -12,6 +12,7 @@ from ..core.procs import build_env, run_process
 from ..core.util import write_json
 from .protocol import (ProtocolError, normalize_code, normalize_review, schema_for, REVIEW_SCHEMA)
 from .quota_reset import parse_reset
+from .provider_limits import blocking_reset, read_limits
 
 # Esiti normalizzati
 OK, TIMEOUT, CANCELLED, QUOTA, RATE_LIMIT, TRANSIENT, AUTH, CREDIT, INVALID_OUTPUT, ERROR = (
@@ -56,6 +57,7 @@ class Adapter:
         self.cfg = cfg
         self.env_cfg = env_cfg
         self.clock = clock
+        self.quota_checked_at_dispatch = False
         pats = cfg.get('error_patterns') or {}
         self.patterns = {k: [re.compile(p) for p in v] for k, v in pats.items()}
 
@@ -101,10 +103,25 @@ class Adapter:
             return text, None, {'invalid': 'File della risposta finale assente'}
         return text, None, {}
 
+    def limits(self, now):
+        return read_limits(self.name, self.cfg, self.env_cfg, self.id, now)
+
+    def development_wait(self, now):
+        minimum = (self.cfg.get('quota') or {}).get('min_remaining_percent')
+        if type(minimum) in (int, float) and 0 < minimum <= 100:
+            reset = blocking_reset(self.limits(now), minimum)
+            if reset is not None:
+                return AgentResult(kind=QUOTA, reset_at=reset, detail=f'Quota residua sotto il {minimum}%')
+        return None
+
     def run(self, mode, prompt, workdir, job_dir, timeout=None, cancel=None, on_start=None):
         job_dir = Path(job_dir)
         job_dir.mkdir(parents=True, exist_ok=True)
         now = self.clock.now() if self.clock else __import__('time').time()
+        if mode == 'code' and not self.quota_checked_at_dispatch:
+            wait = self.development_wait(now)
+            if wait:
+                return wait
         schema = schema_for(mode)
         files = {'prompt_file': job_dir / 'prompt.md', 'output_file': job_dir / 'output.txt',
                  'schema_file': job_dir / 'response-schema.json', 'schema_json': json.dumps(schema, separators=(',', ':')),
@@ -155,7 +172,9 @@ class Adapter:
             res.kind = self.classify_failure(r.returncode or 1, r.stdout, r.stderr)
             res.detail = (r.stderr or res.text or r.stdout)[-2000:]
             if res.kind in TEMPORARY:
-                res.reset_at = parse_reset(r.stderr + '\n' + r.stdout, now)
+                res.reset_at = parse_reset(r.stderr + '\n' + r.stdout, now, scheduling=True)
+                if res.kind in (QUOTA, RATE_LIMIT):
+                    res.reset_at = blocking_reset(self.limits(now)) or res.reset_at
             # Only an explicit provider schema-exhaustion result is a protocol
             # error on failure. Do not reinterpret a crash/quota as DONE.
             if res.kind == ERROR and meta.get('protocol_error'):

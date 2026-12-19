@@ -5,6 +5,7 @@ mai un arresto; il ripristino è automatico all'orario dichiarato o con backoff 
 Nessuna chiamata di prova agli agenti: il primo lavoro utile dopo l'attesa fa da verifica.
 """
 from .util import iso
+from ..adapters.provider_limits import ProviderReset, describe
 from ..adapters.quota_reset import MAX_RESET_DELAY, RESET_PARSER_VERSION, finite_time, parse_reset, plausible_reset
 
 AVAILABLE, WAITING_QUOTA, WAITING_RATE_LIMIT = 'AVAILABLE', 'WAITING_QUOTA', 'WAITING_RATE_LIMIT'
@@ -28,7 +29,14 @@ class Services:
                                           'tasks': [], 'waited_seconds': 0.0, 'generation': 0})
 
     def status(self, sid):
-        return self.get(sid)['status']
+        s = self.get(sid)
+        if s['status'] in WAITING and s.get('provider_limits'):
+            try:
+                return s['status'] + ' · ' + describe(s['provider_limits'])
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+                # An optional snapshot cannot make legacy service state unusable.
+                pass
+        return s['status']
 
     def usable(self, sid):
         s = self.get(sid)
@@ -54,6 +62,7 @@ class Services:
             s['waited_seconds'] = s.get('waited_seconds', 0.0) + max(0.0, waited)
             self.log.info(sid.upper(), f'{sid}: servizio di nuovo disponibile dopo {int(waited // 60)} minuti',
                           agent=sid, event='service_available')
+            s.pop('provider_limits', None)
             s.update(status=AVAILABLE, reason=None, since=None, until=None, next_attempt=None, attempts=0, tasks=[])
             self.save()
 
@@ -70,7 +79,7 @@ class Services:
             if s.get('status') not in WAITING:
                 continue
             nxt, until = s.get('next_attempt'), s.get('until')
-            plausible = (finite_time(nxt) and nxt <= now + MAX_RESET_DELAY + 30
+            plausible = (finite_time(nxt) and nxt <= now + MAX_RESET_DELAY + 60
                          and (until is None or finite_time(until) and until <= now + MAX_RESET_DELAY))
             if s.get('reset_parser') == RESET_PARSER_VERSION and plausible:
                 continue
@@ -78,12 +87,13 @@ class Services:
                 # Old fallback waits have no untrusted provider timestamp.
                 continue
             origin = s.get('reset_observed_at') or s.get('since') or s.get('last_attempt')
-            parsed = parse_reset(s.get('reason') or '', origin) if finite_time(origin) and origin <= now else None
+            parsed = parse_reset(s.get('reason') or '', origin, scheduling=True) if finite_time(origin) and origin <= now else None
             if parsed is not None:
                 new = max(now, parsed + 30)
             else:
                 delays = backoffs.get(sid) or [900]
                 new = now + min(7200, max(1, delays[0]))
+            s.pop('provider_limits', None)
             s.update(until=parsed, next_attempt=new, reset_parser=RESET_PARSER_VERSION,
                      generation=s.get('generation', 0) + 1)
             changed = True
@@ -104,13 +114,16 @@ class Services:
             s['since'] = now
             s['attempts'] = 0
         s['attempts'] += 1
+        windows = reset_at.windows if isinstance(reset_at, ProviderReset) else None
+        if windows:
+            reset_at = float(reset_at)
         if reset_at is not None and not plausible_reset(reset_at, now):
             self.log.emit('WARN', sid.upper(), f'{sid}: ignored implausible reset time; using backoff',
                           agent=sid, task=task, event='service_reset_rejected')
-            reset_at = None
+            reset_at = windows = None
         if reset_at is not None:
             # piccolo margine: non riprendere prima del ripristino effettivo; se è già passato, subito
-            nxt = max(reset_at + 30, now)
+            nxt = max(reset_at + (60 if windows else 30), now)
             source = 'orario dichiarato dal servizio'
         else:
             delays = backoff or [900]
@@ -118,10 +131,21 @@ class Services:
             source = 'backoff'
         old_next = s.get('next_attempt')
         old_until = s.get('until')
-        if s['status'] in WAITING and s.get('reset_parser') == RESET_PARSER_VERSION and finite_time(old_next) and now < old_next <= now + MAX_RESET_DELAY + 30:
-            if old_next > nxt:
+        previous = s.pop('provider_limits', None)
+        if (s['status'] in WAITING and s.get('reset_parser') == RESET_PARSER_VERSION
+                and finite_time(old_next) and now < old_next <= now + MAX_RESET_DELAY + 60):
+            # Concurrent failures can arrive in either order. Prefer provider
+            # evidence over fallback, then the later of equally reliable waits.
+            if (bool(previous), old_next) > (bool(windows), nxt):
                 nxt, reset_at = old_next, old_until
+                windows = None
+                if previous:
+                    s['provider_limits'] = previous
+                    reason = s.get('reason') or reason
                 source = 'previous verified wait'
+        if windows:
+            s['provider_limits'] = windows
+            reason = describe(windows) + ' · ' + reason
         s.update(status=status, reason=reason[:500], until=reset_at, next_attempt=nxt, reset_parser=RESET_PARSER_VERSION, reset_observed_at=now,
                  generation=s.get('generation', 0) + 1)
         if task and task not in s['tasks']:
@@ -152,6 +176,7 @@ class Services:
     def set_enabled(self, sid, enabled, who):
         s = self.get(sid)
         s['generation'] = s.get('generation', 0) + 1
+        s.pop('provider_limits', None)
         if enabled:
             s.update(status=AVAILABLE, reason=None, since=None, until=None, next_attempt=None, attempts=0)
         else:

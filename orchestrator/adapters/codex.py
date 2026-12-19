@@ -2,8 +2,8 @@
 
 Review: `--output-schema {schema_file} --output-last-message {output_file}`, sandbox read-only;
 il file di output contiene il JSON {sha, verdict, report}. In sviluppo (ruolo invertibile) il
-messaggio finale contiene la riga STATUS. Codex non restituisce costo né orario di ripristino
-strutturati: l'orario si ricava solo dal testo dell'errore, se presente.
+messaggio finale contiene la riga STATUS. Il reset si legge dai rate_limits locali,
+con fallback sul testo dell'errore.
 """
 import re
 from pathlib import Path
