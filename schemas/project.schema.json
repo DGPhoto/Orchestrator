@@ -178,14 +178,22 @@
           "quota": {
             "type": "object",
             "properties": {
+              "min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 100},
+              "usage_command": {
+                "type": "array",
+                "minItems": 1,
+                "prefixItems": [{"type": "string", "minLength": 1, "pattern": "^[^\\u0000]*$"}],
+                "items": {"type": "string", "pattern": "^[^\\u0000]*$"}
+              },
+              "sessions_dir": {"type": "string", "pattern": "^[^\\u0000]*$"},
+              "usage_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
               "backoff_seconds": {
-                "type": "array"
+                "type": "array",
+                "items": {"type": "number", "exclusiveMinimum": 0}
               },
               "alarm_after_hours": {
-                "type": [
-                  "number",
-                  "null"
-                ]
+                "type": ["number", "null"],
+                "minimum": 0
               }
             }
           },
@@ -327,7 +335,10 @@
       "type": "object"
     },
     "monitoring": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "config_reload_warn_seconds": {"type": "number", "minimum": 0, "default": 300}
+      }
     },
     "scheduling": {
       "type": "object"

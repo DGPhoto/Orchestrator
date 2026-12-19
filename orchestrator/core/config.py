@@ -69,8 +69,12 @@ def _valid_command(command):
             and bool(command[0]))
 
 
+def _nonnegative(value):
+    return type(value) in (int, float) and 0 <= value < float('inf')
+
+
 def _positive(value):
-    return type(value) in (int, float) and 0 < value < float('inf')
+    return _nonnegative(value) and value > 0
 
 
 def _validate_quota(path, quota, errors):
@@ -88,11 +92,11 @@ def _validate_quota(path, quota, errors):
     if 'usage_timeout_seconds' in quota and not _positive(quota['usage_timeout_seconds']):
         errors.append(f'{path}.usage_timeout_seconds: numero positivo richiesto')
     alarm = quota.get('alarm_after_hours')
-    if alarm is not None and not _positive(alarm):
-        errors.append(f'{path}.alarm_after_hours: numero positivo o null')
+    if alarm is not None and not _nonnegative(alarm):
+        errors.append(f'{path}.alarm_after_hours: numero non negativo o null')
     delays = quota['backoff_seconds']
-    if not isinstance(delays, list) or not delays or not all(map(_positive, delays)):
-        errors.append(f'{path}.backoff_seconds: lista non vuota di numeri positivi')
+    if not isinstance(delays, list) or not all(map(_positive, delays)):
+        errors.append(f'{path}.backoff_seconds: lista di numeri positivi')
 
 
 class ProjectConfig:
@@ -187,8 +191,8 @@ class ProjectConfig:
         monitoring = d['monitoring']
         if not isinstance(monitoring, dict):
             errors.append('monitoring: oggetto richiesto')
-        elif not _positive(monitoring.get('config_reload_warn_seconds', 300)):
-            errors.append('monitoring.config_reload_warn_seconds: numero positivo richiesto')
+        elif not _nonnegative(monitoring.get('config_reload_warn_seconds', 300)):
+            errors.append('monitoring.config_reload_warn_seconds: numero non negativo richiesto')
         if d.get('schema_version') != 1:
             errors.append('schema_version deve essere 1')
         proj = d.get('project') or {}

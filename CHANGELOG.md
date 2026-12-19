@@ -6,6 +6,7 @@
 
 - Update parsers for `orchestrator.log`. Lines now use ISO-8601 timestamps with an explicit UTC designator (`YYYY-MM-DDTHH:MM:SSZ`) or time zone offset.
 - Check agent `quota` settings and `monitoring.config_reload_warn_seconds` before restarting. Invalid types and ranges now prevent startup. Rejected reloads leave the last valid configuration in effect. Omit optional settings to use defaults.
+- Keep rc7 settings unchanged. `quota.alarm_after_hours: 0` or `null` disables the quota alarm. With `quota.backoff_seconds: []`, retries without a known reset use 900 seconds each. Omitting the list uses the increasing default schedule. Set `monitoring.config_reload_warn_seconds: 0` to disable the timed warning while retaining pending reload status. See [R88](docs/RC8-R88.md).
 - On Windows, put Git for Windows' Bash directory ahead of the WSL launcher in the **service account's PATH**. Restart the service with that environment.
 
 ### Correzioni review rc8.7

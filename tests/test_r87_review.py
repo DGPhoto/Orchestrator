@@ -124,8 +124,8 @@ class Review(Env):
         cases = dict(min_remaining_percent=[-1, 101, True, '10', None],
                      usage_command=[[], [1], [''], 'cmd', ['cmd', False]],
                      usage_timeout_seconds=[False, 0, -1], sessions_dir=[[], None],
-                     alarm_after_hours=[-1, '1'], backoff_seconds=[[], [0], [True], '1'],
-                     config_reload_warn_seconds=[0, -1, True, '10', None],
+                     alarm_after_hours=[-1, '1'], backoff_seconds=[[0], [True], '1'],
+                     config_reload_warn_seconds=[-1, True, '10', None],
                      quota=[None, []], monitoring=[None])
         for key, values in cases.items():
             for value in values:

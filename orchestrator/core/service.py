@@ -579,7 +579,7 @@ class Service:
                 previous['digest'] = digest
                 self.log.info('CONFIG', message, event='config_reload_pending', digest=digest, jobs=jobs)
             delay = self.config.data['monitoring'].get('config_reload_warn_seconds', 300)
-            if not previous['warned'] and now - previous['since'] >= delay:
+            if delay and not previous['warned'] and now - previous['since'] >= delay:
                 self.log.warn('CONFIG', message, event='config_reload_warning', digest=digest, jobs=jobs)
                 previous['warned'] = True
             message = ('AVVISO: ' if previous['warned'] else '') + message
