@@ -1187,6 +1187,9 @@ class Service:
         if cmd in ('plan-apply', 'scope-add', 'priority-set', 'task-suspend', 'task-reactivate'):
             need(cfg.can_approve_plan(who), 'modifica del piano')
             return self.cmd_plan_change(who, cmd, a)
+        if cmd == 'task-redevelop':
+            need(op, 'operatore')
+            return self.cmd_redevelop(a['task'], a.get('reason'))
         if cmd == 'task-complete-manual':
             need(op, 'operatore')
             t = self.task(a['task'])
@@ -1290,6 +1293,47 @@ class Service:
         self.save_svc()
         (self.store.state_dir / 'answer-journal.json').unlink(missing_ok=True)
         return {'ok': True, 'message': f"ripresi: {', '.join(resumed) or 'nessuno'}"}
+
+    def cmd_redevelop(self, tid, reason):
+        task = self.task(tid)
+        if not task:
+            return {'ok': False, 'error': 'task inesistente'}
+        if not isinstance(reason, str) or not reason.strip():
+            return {'ok': False, 'error': 'motivo obbligatorio'}
+        if task.get('status') in ('manual', 'proposed'):
+            return {'ok': False, 'error': 'task non eseguibile'}
+        if tid in self._process_holds:
+            return {'ok': False, 'error': 'processi da riconciliare'}
+        t = self.store.task(tid) or new_task_state(tid)
+        job = self.jobs.get(tid)
+        if t.get('status') == DONE or t.get('integrated_sha'):
+            return {'ok': False, 'error': f'{tid} già completato'}
+        if (t.get('step') == STEP_INTEGRATE or t.get('status') == RUNNING_STATUS[STEP_INTEGRATE]
+                or t.get('integration_journal') or (job and job.step == STEP_INTEGRATE)):
+            return {'ok': False, 'error': f'{tid} in integrazione'}
+        if job:
+            self._held.add(tid)
+            return {'ok': True, 'deferred': True}
+        if t.get('publish_journal') or t.get('refresh_journal'):
+            return {'ok': False, 'error': 'operazione Git da riconciliare'}
+
+        # Preserve the clone, expected HEAD, decisions and pending human controls.
+        t.update(step=STEP_DEVELOP, mandate_changed=True, candidate=None, agent_status=None,
+                 validation=[], validation_ok=False, validation_mandate=None, verdict=None,
+                 last_review=None, gate_mandate=None, report='', regate=False,
+                 feedback='Mandato modificato: rivalutare il lavoro esistente. ' + reason.strip())
+        for key in ('protocol_recovery', 'failed_test_retry', 'validation_progress', 'gate_file',
+                    'gate_publish_error', 'regate_sha', 'summary'):
+            t.pop(key, None)
+        t['counters'].update(protocol_errors=0, validation_failures=0, fix_rounds=0,
+                             no_change=0, stalls=0, regates=0)
+        if t.get('blocked'):
+            t['blocked']['resume_step'] = STEP_DEVELOP
+        if t.get('status') not in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED):
+            t.update(status=READY)
+            t.pop('waiting_reason', None)
+        self.store.save_task(t)
+        return {'ok': True, 'message': f'{tid} rimesso in sviluppo: {reason.strip()}'}
 
     def cmd_plan_change(self, who, cmd, a):
         if cmd == 'plan-apply':

@@ -9,7 +9,7 @@
   python -m orchestrator --instance DIR approve APPROVAL_ID --as ID [--note TESTO]
   python -m orchestrator --instance DIR plan validate [FILE] | plan apply FILE --as ID --reason TESTO | plan status
   python -m orchestrator --instance DIR scope add TASK PATH... --as ID --reason TESTO
-  python -m orchestrator --instance DIR task suspend|reactivate TASK --as ID --reason TESTO
+  python -m orchestrator --instance DIR task suspend|reactivate|redevelop TASK --as ID --reason TESTO
   python -m orchestrator --instance DIR task priority TASK P2 --as ID --reason TESTO
   python -m orchestrator --instance DIR task complete-manual TASK --as ID [--note TESTO]
   python -m orchestrator --instance DIR budget set KEY VALUE --as ID
@@ -230,7 +230,7 @@ def main(argv=None):
     sp.add_argument('--reason', required=True)
     who(sp)
     sp = sub.add_parser('task')
-    sp.add_argument('action', choices=['suspend', 'reactivate', 'priority', 'complete-manual'])
+    sp.add_argument('action', choices=['suspend', 'reactivate', 'redevelop', 'priority', 'complete-manual'])
     sp.add_argument('task')
     sp.add_argument('value', nargs='?')
     sp.add_argument('--reason', default='')
