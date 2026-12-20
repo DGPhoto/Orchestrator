@@ -1,0 +1,160 @@
+# Orchestrator 4.0.0-rc1 — design e backlog
+
+Obiettivo della v4: rendere l'Orchestrator usabile da una persona **non esperta di informatica**
+(es. un medico che sviluppa i propri programmi) su **Windows, macOS e Linux**, senza conoscere git,
+la riga di comando o la struttura interna del motore.
+
+Il motore 3.0.0-rc8 resta il nucleo: pipeline, gate, review, integrazione non cambiano semantica.
+La v4 aggiunge uno **strato utente** sopra il motore e un **modo di archiviazione** per chi non usa GitHub.
+
+## Principi vincolanti (validi per tutti i task V4-*)
+
+1. **Solo libreria standard di Python** (3.10+). Nessuna dipendenza esterna, neanche per colori o menu.
+2. **L'utente installa solo Python.** Tutto il resto (copia del motore, git, scorciatoie, cartelle,
+   configurazione) lo fa l'installazione, che spiega ogni passo e chiede conferma prima di installare
+   software di terze parti.
+3. **Git resta necessario internamente** (worktree, rami, integrazione) ma l'utente non lo vede mai:
+   nessun messaggio, comando o guida gli chiede di usare git.
+4. **Testo per l'utente in inglese**, frasi brevi, senza gergo interno (niente "gate", "SHA", "worktree",
+   "quarantine" nei messaggi utente; se serve, una spiegazione tra parentesi). I file interni di stato
+   restano invariati (UTC, formato attuale).
+5. **Compatibilità:** un'istanza 3.x esistente continua a funzionare con i comandi 3.x (`--instance`,
+   `--as`, `supervise`, ecc.). I nuovi comandi si aggiungono, non sostituiscono.
+6. **Nessun nome personale** nel prodotto: l'identità predefinita dell'operatore è `human`.
+7. **Test ermetici:** nessun test lancia i veri `claude`, `codex`, `winget`, `osascript`, terminali,
+   installatori o scarica da Internet; tutto è iniettato o finto. Nessun test scrive fuori da cartelle
+   temporanee (niente home reale, niente Desktop reale).
+8. Ogni comando distruttivo o che installa software chiede conferma (con `--yes` per gli script/test).
+
+## Architettura dello strato utente
+
+```
+orchestrator/ui/            nuovo pacchetto
+  term.py                   colori e livelli (OK verde, ERROR rosso, WARN giallo, QUESTION blu, INFO normale)
+  activity.py               log attività leggibile (ora locale, inglese)
+  home.py                   impostazioni utente: istanza predefinita, cartella di installazione
+  commands.py               comandi semplici (start, stop, status, log, questions, answer, doctor...)
+  menu.py                   menu testuale numerato
+  wizard.py                 creazione guidata di un progetto
+  platform_open.py          apertura di una nuova finestra di terminale per il log
+orchestrator/core/storage.py  modi di archiviazione (github / gdrive / local) e copia nella cartella progetto
+install.py                  installazione (solo Python), alla radice del repository
+launchers/                  orch.cmd, orch (sh), Orchestrator.command (macOS), ecc.
+```
+
+### Identità `human` (V01)
+- `--as` diventa facoltativo in tutti i comandi; se omesso vale l'identità predefinita, che è `human`
+  (o quella scritta in `governance.default_human`, se presente).
+- Un `project.json` senza `governance.humans` riceve `{"human": {"roles": ["operator"]}}`.
+- Esempi, documentazione e test non contengono nomi personali.
+
+### Log attività (V02)
+- Nuovo file `logs/activity.log` nell'istanza, scritto a ogni evento del motore, una riga per evento:
+  `2026-12-21 15:04:05 +01:00  OK        Task T03 "Login page" finished and merged.`
+- Ora **locale del computer con offset**, inclusa l'ora legale; i file di stato restano in UTC.
+- Livelli: `OK`, `INFO`, `WARN`, `ERROR`, `QUESTION`. Messaggi in inglese da un catalogo
+  `tipo di evento → frase`; un evento sconosciuto produce comunque una riga leggibile (livello dedotto).
+- Ogni `QUESTION` dice cosa fare: `Answer with: orch answer Q-007` o "open the menu, option 4".
+- Il catalogo copre almeno: avvio/arresto, task iniziato/finito/bloccato, validazione superata/fallita,
+  review approvata/da correggere, integrazione, domanda aperta, limite dell'abbonamento AI raggiunto
+  e ripresa prevista (con ora locale), errori di rete, errori di configurazione.
+- `term.py`: colori ANSI solo se l'uscita è un terminale e `NO_COLOR` non è impostata; su Windows 10+
+  abilita la modalità VT con `ctypes`, e se non riesce stampa senza colori. Il file su disco non
+  contiene codici colore.
+
+### Comandi semplici e finestra di log (V03)
+- Programma di avvio `orch` (Linux/macOS) e `orch.cmd` (Windows) installati nella cartella del motore.
+- L'istanza predefinita è salvata in un file di impostazioni utente (`home.py`: Windows
+  `%APPDATA%\Orchestrator\settings.json`, macOS `~/Library/Application Support/Orchestrator/`,
+  Linux `$XDG_CONFIG_HOME/orchestrator/`); `--instance` resta disponibile.
+- Comandi: `orch start`, `orch stop`, `orch pause`, `orch resume`, `orch status`, `orch log`
+  (segue `activity.log` a colori), `orch questions`, `orch answer Q-xxx "testo"`, `orch doctor`
+  (controlla Python, git, agenti AI, connessione, cartelle; dice in chiaro cosa manca e come risolvere),
+  `orch menu`, `orch new-project`, `orch version`, `orch help`.
+- `orch start` avvia il motore in background (stesso meccanismo di `supervise`), registra il PID,
+  e **apre automaticamente una nuova finestra con il log** (`--no-log-window` per disattivarlo):
+  Windows nuova console; macOS Terminal via `osascript`; Linux primo disponibile tra
+  `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `xterm`; se nessuno, stampa
+  il comando da usare. Se il motore è già attivo lo dice e non ne avvia un secondo.
+- `orch stop` ferma in modo ordinato (comando `stop` esistente), attende, e conferma l'arresto.
+- `orch status` mostra in poche righe colorate: motore attivo/fermo, task fatti/in corso/bloccati,
+  domande aperte, limiti degli abbonamenti AI, ultimo errore.
+
+### Menu interattivo (V04)
+- `orch` senza argomenti (o doppio clic sull'icona) apre il menu numerato:
+  `1) Start  2) Stop  3) Status  4) Questions to answer (n)  5) Show log  6) New task
+   7) Project settings  8) New project  9) Check my computer (doctor)  0) Exit`
+- Solo `input()`/`print()`; nessun curses. Ogni scelta spiega in una riga cosa fa; nessuna scelta
+  distruttiva senza conferma; errori mostrati in rosso con il suggerimento per risolverli.
+- "New task" è una procedura guidata: titolo, descrizione in parole semplici, criteri di accettazione,
+  file/cartelle che il task può modificare (con predefinito sensato), priorità; aggiorna il piano
+  con il meccanismo esistente (`plan apply`) e mostra il risultato.
+- Il menu è testabile con input e output iniettati.
+
+### Archiviazione: GitHub, Google Drive, cartella locale (V05)
+L'utente ha **una cartella di progetto** (es. `C:\Progetto_Clinica`) che contiene sempre l'ultima
+versione approvata del programma, come **file normali, senza cartella `.git`**.
+- `storage.mode = "github"` (consigliato): il remoto è un repository GitHub, come oggi.
+- `storage.mode = "gdrive"`: se Google Drive per desktop è presente, la cartella di progetto si trova
+  dentro Drive. La storia git resta **solo nel disco locale** (repository nudo nella cartella
+  dell'istanza); dopo ogni integrazione il motore aggiorna i file della cartella di progetto e salva
+  un backup completo della storia (`git bundle`) in `<cartella progetto>/.orchestrator-backup/`.
+  Nessun repository git dentro Drive.
+- `storage.mode = "local"`: come `gdrive`, con cartella di progetto locale qualsiasi.
+- Rilevamento di Google Drive per desktop: Windows (lettere di unità con `My Drive`/`Il mio Drive`,
+  percorsi in `%USERPROFILE%`), macOS (`~/Library/CloudStorage/GoogleDrive-*`), Linux (nessuno di
+  serie: segnalarlo). Rilevamento iniettabile nei test.
+- Prima importazione: se la cartella di progetto contiene già file, diventano il primo commit.
+- **Modifiche a mano:** se l'utente cambia file nella cartella di progetto, il motore non sovrascrive
+  nulla: apre una domanda (QUESTION) con le scelte "importa le mie modifiche come nuova versione" /
+  "scarta le mie modifiche" / "lascia tutto e metti in pausa".
+- Aggiornamento della cartella di progetto atomico per quanto possibile (prima copia in cartella
+  temporanea accanto, poi sostituzione file per file; mai cancellare file dell'utente non tracciati
+  senza domanda).
+- Esclusioni dalla copia: `.git`, cartelle di stato dell'istanza, file segreti (`.env`, `.pem`, `.key`).
+
+### Creazione guidata del progetto (V06)
+`orch new-project` (anche dal menu) chiede, con predefiniti:
+1. nome del progetto; 2. cartella di progetto (esistente o nuova); 3. archiviazione: GitHub
+(predefinito consigliato se `gh` autenticato o se l'utente incolla un URL valido), Google Drive
+(proposto se rilevato), cartella locale; 4. agenti AI: rileva `claude` e `codex` sul PATH e se hanno
+fatto il login (senza lanciare richieste a pagamento; usare comandi di versione/stato); se ne trova
+due: coder ChatGPT/Codex, reviewer Claude; se ne trova uno solo: due agenti distinti con la stessa
+CLI (es. `claude-coder` e `claude-reviewer`), così la regola "coder ≠ reviewer" resta rispettata;
+se nessuno: spiega come installarne uno e si ferma senza errori; 5. comando di validazione: propone
+`pytest`/`unittest` se trova test, altrimenti controllo di sintassi `compileall`.
+Crea la cartella dell'istanza (in `<cartella motore>/instances/<nome>` o percorso scelto),
+`project.json`, `plan.json` vuoto, i template di istruzioni coder/reviewer, imposta l'istanza come
+predefinita. Ogni file generato passa la validazione di configurazione esistente.
+
+### Installazione (V07)
+- L'utente scarica lo zip della release da GitHub, lo estrae, e fa doppio clic su
+  `install.cmd` (Windows) / `install.command` (macOS) o lancia `python3 install.py` (Linux).
+  Se Python manca, `install.cmd`/`install.command` lo dicono in chiaro e aprono la pagina di download
+  ufficiale (`https://www.python.org/downloads/`); su Windows propongono `winget install Python.Python.3.12`.
+- `install.py`: controlla la versione di Python; copia il motore in una cartella dedicata
+  (predefinito Windows `C:\Orchestrator`, macOS/Linux `~/Orchestrator`, modificabile);
+  se git manca, propone di installarlo (Windows `winget install --id Git.Git -e`, macOS
+  `xcode-select --install`, Linux mostra il comando per il gestore di pacchetti rilevato) e attende;
+  crea i programmi di avvio e un'icona sul Desktop/menu (Windows `.lnk` via PowerShell, macOS
+  `.command`, Linux `.desktop`); aggiunge la cartella al PATH dell'utente solo se l'utente accetta;
+  alla fine lancia `orch doctor` e propone `orch new-project`.
+- Rilevamento degli agenti AI: se mancano, mostra i comandi ufficiali di installazione e il link
+  alla documentazione, chiede conferma prima di eseguirli. Nessun login automatico: spiega come farlo.
+- Reinstallazione/aggiornamento: rilancia `install.py` sopra una cartella esistente senza toccare
+  `instances/` né le impostazioni; rifiuta l'aggiornamento se un motore è attivo (dire "stop first").
+- Disinstallazione: `install.py --uninstall` rimuove motore, icone e voce PATH, **non** le cartelle
+  di progetto né le istanze (dice dove sono).
+
+### Guide (V08)
+- `docs/guide/QUICKSTART-EN.md` e `docs/guide/GUIDA-RAPIDA-IT.md`: "per principianti", passo-passo
+  con cosa si vede sullo schermo, dall'installazione di Python al primo task completato; sezione
+  "Problemi comuni" (manca git, agente non autenticato, limite abbonamento, domanda aperta, PC spento
+  durante il lavoro); sezione **privacy**: non mettere mai dati di pazienti o dati personali nella
+  cartella di progetto né nelle descrizioni dei task, perché vengono inviati ai servizi AI.
+- README in testa con "Start here" per l'utente finale; la documentazione tecnica resta.
+
+### Release 4.0.0-rc1 (V09)
+- Versione `4.0.0-rc1`, CHANGELOG, note di aggiornamento da 3.x, test end-to-end ermetico:
+  installazione in cartella temporanea → `new-project` in modo `local` con agenti finti → `start` →
+  un task completato → cartella di progetto aggiornata → `stop`.
