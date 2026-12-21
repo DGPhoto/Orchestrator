@@ -61,6 +61,138 @@ def linux_group_live(pid):
     return False
 
 
+# --- macOS (Darwin) -------------------------------------------------------
+# Standard library only: ctypes over sysctl(3). No subprocess per poll, no
+# locale/time-zone parsing, microsecond start time. The kernel record layout is
+# validated on every read (exact size, PID echo); any mismatch means "unknown",
+# which keeps the caller fail-closed exactly like a missing /proc on Linux.
+_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, _KERN_PROC_PGRP = 1, 14, 1, 2
+_KINFO_PROC_SIZE = 648           # sizeof(struct kinfo_proc), 64-bit macOS
+_OFF_STARTTIME, _OFF_STAT, _OFF_PID = 0, 36, 40   # kp_proc.p_un.p_starttime, p_stat, p_pid
+_SZOMB = 5
+_darwin_libc = None
+
+
+def _is_darwin():
+    return sys.platform == 'darwin'
+
+
+def _darwin_call(fn, *args):
+    """Size-probe then read; retry when the table grows in between. None on error."""
+    import ctypes
+    import errno
+    for _ in range(5):
+        size = ctypes.c_size_t(0)
+        if fn(*args, None, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+            return None
+        if size.value == 0:
+            return b''
+        size = ctypes.c_size_t(size.value + 8 * _KINFO_PROC_SIZE)
+        buf = ctypes.create_string_buffer(size.value)
+        if fn(*args, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+            return buf.raw[:size.value]
+        if ctypes.get_errno() != errno.ENOMEM:
+            return None
+    return None
+
+
+def _darwin_lib():
+    global _darwin_libc
+    if _darwin_libc is None:
+        import ctypes
+        import ctypes.util
+        _darwin_libc = ctypes.CDLL(ctypes.util.find_library('c') or '/usr/lib/libc.dylib', use_errno=True)
+    return _darwin_libc
+
+
+def _darwin_sysctl(mib):
+    """Raw bytes of sysctl(mib), b'' when the kernel returns nothing, None on error."""
+    try:
+        import ctypes
+        arr = (ctypes.c_int * len(mib))(*mib)
+        return _darwin_call(_darwin_lib().sysctl, arr, ctypes.c_uint(len(mib)))
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _darwin_sysctlbyname(name):
+    try:
+        return _darwin_call(_darwin_lib().sysctlbyname, name.encode('ascii'))
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _darwin_records(data):
+    """Split a kinfo_proc array into (pid, p_stat, sec, usec); None if the layout is not the expected one."""
+    import struct
+    if not isinstance(data, (bytes, bytearray)) or len(data) % _KINFO_PROC_SIZE:
+        return None
+    out = []
+    for base in range(0, len(data), _KINFO_PROC_SIZE):
+        sec, usec = struct.unpack_from('<qi', data, base + _OFF_STARTTIME)
+        stat, = struct.unpack_from('<b', data, base + _OFF_STAT)
+        pid, = struct.unpack_from('<i', data, base + _OFF_PID)
+        if pid <= 0 or not 1 <= stat <= 5 or sec <= 0 or not 0 <= usec < 1_000_000:
+            return None
+        out.append((pid, stat, sec, usec))
+    return out
+
+
+def darwin_boot_session():
+    """Per-boot UUID (kern.bootsessionuuid): the macOS counterpart of Linux boot_id.
+
+    kern.boottime is not used as identity: XNU shifts it when the wall clock is
+    stepped, which would make a live group look like it belonged to a past boot.
+    """
+    raw = _darwin_sysctlbyname('kern.bootsessionuuid')
+    if not raw:
+        return None
+    value = raw.split(b'\0', 1)[0].decode('ascii', 'replace').strip()
+    return value if re.fullmatch(r'[0-9A-Fa-f-]{32,36}', value) else None
+
+
+def darwin_identity(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    recs = _darwin_records(_darwin_sysctl([_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid]))
+    if not recs or len(recs) != 1 or recs[0][0] != pid:
+        return None
+    boot = darwin_boot_session()
+    if boot is None:
+        return None
+    _, _, sec, usec = recs[0]
+    return {'start_time': f'{sec}.{usec:06d}', 'boot_session': boot}
+
+
+def darwin_group_live(pgid):
+    """True if a non-zombie process is in the group (leader may have exited), False if none, None if unknown."""
+    if not isinstance(pgid, int) or pgid <= 0:
+        return None
+    recs = _darwin_records(_darwin_sysctl([_CTL_KERN, _KERN_PROC, _KERN_PROC_PGRP, pgid]))
+    if recs is None:
+        return None
+    return any(stat != _SZOMB for _, stat, _, _ in recs)
+
+
+def process_identity(pid):
+    return darwin_identity(pid) if _is_darwin() else linux_identity(pid)
+
+
+def group_live(pgid):
+    return darwin_group_live(pgid) if _is_darwin() else linux_group_live(pgid)
+
+
+def _darwin_same_boot(identity):
+    """True same boot, False proven different boot, None unknown (stay fail-closed)."""
+    if not isinstance(identity, dict) or not isinstance(identity.get('boot_session'), str) \
+            or not isinstance(identity.get('start_time'), str):
+        return None
+    current = darwin_boot_session()
+    if current is None:
+        return None
+    return current.lower() == identity['boot_session'].lower()
+
+
 # Serialise marker I/O within the coordinator. External sharing violations
 # (indexer/antivirus/diagnostics) are retried too. Do not scan live markers.
 _registry_lock = threading.RLock()
@@ -95,12 +227,12 @@ def _marker_remove(path):
 def _drain_group(pid, identity, *, grace=.15, timeout=3):
     """Only called for a group we created, or a recovered matching leader."""
     end = time.monotonic() + grace
-    while linux_group_live(pid) is True and time.monotonic() < end:
+    while group_live(pid) is True and time.monotonic() < end:
         time.sleep(.025)
-    live = linux_group_live(pid)
+    live = group_live(pid)
     if live is not True:
         return live is False
-    current = linux_identity(pid)
+    current = process_identity(pid)
     if current and current != identity:
         return False  # possible reuse: never signal an unrelated group
     try:
@@ -110,9 +242,9 @@ def _drain_group(pid, identity, *, grace=.15, timeout=3):
     except PermissionError:
         return False
     end = time.monotonic() + timeout
-    while linux_group_live(pid) is True and time.monotonic() < end:
+    while group_live(pid) is True and time.monotonic() < end:
         time.sleep(.025)
-    return linux_group_live(pid) is False
+    return group_live(pid) is False
 
 
 def _ended(rec, recover=False):
@@ -135,12 +267,19 @@ def _ended(rec, recover=False):
         # The launcher cannot execute the command before durable registration.
         return os.name != 'nt'
     if os.name != 'nt' and isinstance(pid, int) and pid > 0 and identity:
-        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-        if boot != identity['boot_id']:
+        if _is_darwin():
+            same = _darwin_same_boot(identity)
+            if same is None:
+                return False  # foreign/unknown identity or unreadable boot: no evidence
+            if same is False:
+                return True   # rebooted: the recorded group cannot exist any more
+        else:
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            if boot != identity['boot_id']:
+                return True
+        if group_live(pid) is False:
             return True
-        if linux_group_live(pid) is False:
-            return True
-        if recover and linux_identity(pid) == identity:
+        if recover and process_identity(pid) == identity:
             return _drain_group(pid, identity, grace=0)
     return False
 
@@ -198,7 +337,7 @@ def confirm_ended(registry, marker, archive, who, reason):
         pid = rec.get('pid')
         if isinstance(pid, int) and pid > 0 and not _ended(rec):
             from .util import pid_alive
-            if pid_alive(pid) or (os.name != 'nt' and linux_group_live(pid) is not False):
+            if pid_alive(pid) or (os.name != 'nt' and group_live(pid) is not False):
                 raise ProcessRegistryError('PID o gruppo ancora presente')
         dst = Path(archive) / f'{stamp()}-{marker}'
         # Archive the original record and attestation before removing it.
@@ -241,7 +380,7 @@ def tracked_popen(command, **kwargs):
             job.assign(proc)
             proc._orch_job = job
         elif scope:
-            identity = linux_identity(proc.pid)
+            identity = process_identity(proc.pid)
             if identity is None:
                 raise ProcessRegistryError('Identità del processo non verificabile prima del lancio')
         if marker:
