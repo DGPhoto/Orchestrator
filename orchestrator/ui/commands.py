@@ -1,0 +1,701 @@
+"""Simple commands for the ``orch`` launchers.
+
+  orch start [--no-log-window] [--approve-plan]   orch stop [--now] [--wait SECONDS]
+  orch pause | resume | status | questions | doctor | version | help
+  orch log [--lines N] [--no-follow]              orch answer Q-007 "text" | --file FILE
+  orch menu | new-project                         (available in a later version)
+
+Every command works on the default project saved in the user settings, or on the
+folder given with ``--instance``. The engine commands of version 3 stay unchanged.
+Processes, windows, PATH lookups, clock and streams come from ``System`` so tests
+never start a real engine, terminal or AI assistant.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .. import __version__
+from ..core.config import ConfigError, load_config
+from ..core.util import ProcessLock, iso, is_locked, pid_alive as _pid_alive, read_json, write_json
+from . import home, platform_open
+from .activity import local_time
+from .term import colorize
+
+LAUNCHER_RECORD = 'launcher.json'      # state/launcher.json: PID of the last background start
+STARTING_GRACE_SECONDS = 120           # a fresh background start counts as running before it locks
+START_CONFIRM_SECONDS = 20
+REQUEST_WAIT_SECONDS = 10
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+EXIT_BUSY = 3
+NO_PROJECT = ('No project is selected. Create one with: orch new-project '
+              '(or choose an existing project folder with --instance FOLDER).')
+LEVEL_NAMES = ('OK', 'INFO', 'WARN', 'ERROR', 'QUESTION')
+
+
+class System:
+    """Everything that touches the computer. Tests replace any part of it."""
+
+    def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
+                 sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
+                 open_window=None, pid_alive=None, tz=None, engine=None):
+        self.platform = sys.platform if platform is None else platform
+        self.env = os.environ if env is None else env
+        self._home = home_dir
+        self.which = which or shutil.which
+        self.popen = popen or subprocess.Popen
+        self.run = run or subprocess.run
+        self.sleep = sleep or time.sleep
+        self.now = now or time.time
+        self.python = python or sys.executable
+        self.version_info = version_info or sys.version_info
+        self.stdout = stdout or sys.stdout
+        self.stderr = stderr or sys.stderr
+        self.open_window = open_window or platform_open.open_log_window
+        self.pid_alive = pid_alive or _pid_alive
+        self.tz = tz
+        self.engine = Path(engine) if engine else home.ENGINE_DIR
+
+    @property
+    def home(self):
+        return Path.home() if self._home is None else Path(self._home)
+
+    @property
+    def settings(self):
+        return home.settings_path(self.platform, self.env, self.home)
+
+    def write(self, text, level=None, err=False, end='\n'):
+        stream = self.stderr if err else self.stdout
+        if level and 'NO_COLOR' not in self.env:
+            text = colorize(text, level, stream)
+        try:
+            stream.write(text + end)
+        except UnicodeEncodeError:
+            encoding = getattr(stream, 'encoding', None) or 'ascii'
+            stream.write((text + end).encode(encoding, 'replace').decode(encoding))
+        stream.flush()
+
+
+class Stop(Exception):
+    """A user-facing error with its exit code."""
+
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+# --- project and engine state ------------------------------------------------------------------
+
+def _read(path, default):
+    try:
+        data = read_json(path, default)
+    except (OSError, ValueError):
+        return default
+    return data if isinstance(data, type(default)) else default
+
+
+def one_line(error, limit=400):
+    text = ' '.join(str(error).split())
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
+def find_instance(a, ctx):
+    if getattr(a, 'instance', None):
+        path = Path(a.instance)
+    elif ctx.env.get('ORCH_INSTANCE'):
+        path = Path(ctx.env['ORCH_INSTANCE'])
+    else:
+        path = home.default_instance(ctx.settings)
+        if path is None:
+            raise Stop(NO_PROJECT)
+    path = path.expanduser().resolve()
+    if not (path / 'project.json').is_file():
+        raise Stop(f'No project was found in {path}. Create one with: orch new-project '
+                   '(or choose another project folder with --instance FOLDER).')
+    return path
+
+
+def engine_state(instance, ctx):
+    """'running', 'starting' (background start not yet locked) or 'stopped'."""
+    if is_locked(instance / 'instance.lock') or is_locked(instance / 'supervisor.lock'):
+        return 'running'
+    record = _read(instance / 'state' / LAUNCHER_RECORD, {})
+    epoch = record.get('epoch')
+    if (type(epoch) in (int, float) and 0 <= ctx.now() - epoch < STARTING_GRACE_SECONDS
+            and ctx.pid_alive(record.get('pid'))):
+        return 'starting'
+    return 'stopped'
+
+
+def identity(instance, group):
+    try:
+        return load_config(instance).resolve_human(None, group)
+    except ConfigError as ex:
+        raise Stop(f'The project settings have a problem: {one_line(ex)} Check your computer with: orch doctor') from ex
+    except (OSError, ValueError) as ex:
+        raise Stop(f'The project settings could not be read ({type(ex).__name__}). '
+                   'Check your computer with: orch doctor') from ex
+
+
+def request(ctx, instance, cmd, args, group, done, queued):
+    """Send an operator request; wait briefly for the engine to apply it."""
+    from .. import cli
+    who = identity(instance, group)
+    running = engine_state(instance, ctx) != 'stopped'
+    rid = cli.post(instance, cmd, who, args)
+    if not running:
+        ctx.write(queued)
+        return 0
+    end = ctx.now() + REQUEST_WAIT_SECONDS
+    while ctx.now() < end:
+        result = cli.processed_result(instance, rid)
+        if result is not None:
+            if result.get('ok'):
+                ctx.write(done, 'OK')
+                return 0
+            ctx.write(f"The request was refused: {result.get('error') or 'no reason given'}", 'ERROR')
+            return 1
+        ctx.sleep(0.5)
+    ctx.write('The request was received. It will be applied when the current step ends.')
+    return 0
+
+
+# --- start / stop ------------------------------------------------------------------------------
+
+def spawn_engine(ctx, command, log):
+    options = {'cwd': str(ctx.engine), 'stdin': subprocess.DEVNULL, 'stdout': log, 'stderr': subprocess.STDOUT,
+               'env': {**ctx.env, 'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8'}}
+    if ctx.platform == 'win32':
+        # Hidden console shared by git and the AI tools; survives closing this window.
+        flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        try:
+            return ctx.popen(command, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB, **options)
+        except OSError:
+            # Some terminals forbid leaving their job; the engine still runs in the background.
+            return ctx.popen(command, creationflags=flags, **options)
+    return ctx.popen(command, start_new_session=True, **options)
+
+
+def _tail(path, count=3):
+    try:
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return []
+    return [x.strip() for x in lines if x.strip()][-count:]
+
+
+def cmd_start(a, ctx):
+    instance = find_instance(a, ctx)
+    guard = ProcessLock(instance / 'state' / 'launcher.lock')
+    if not guard.try_acquire():
+        ctx.write('Orchestrator is already starting. No second copy was started.', 'WARN')
+        return EXIT_BUSY
+    try:
+        if engine_state(instance, ctx) != 'stopped':
+            ctx.write('Orchestrator is already running. No second copy was started.', 'WARN')
+            ctx.write('See what it is doing with: orch status')
+            return EXIT_BUSY
+        svc = _read(instance / 'state' / 'service.json', {})
+        approve = a.approve_plan or not svc.get('plan')
+        identity(instance, 'plan_approvers' if approve else 'operator_roles')
+        command = [ctx.python, '-m', 'orchestrator', '--instance', str(instance), 'supervise']
+        if approve:
+            command.append('--approve-plan')
+            ctx.write('The project plan will be approved and installed at the first start.')
+        console = instance / 'logs' / 'engine-console.log'
+        console.parent.mkdir(parents=True, exist_ok=True)
+        started = ctx.now()
+        with open(console, 'ab') as log:
+            log.write(f'--- {iso(started)} orch start ---\n'.encode('utf-8'))
+            log.flush()
+            try:
+                proc = spawn_engine(ctx, command, log)
+            except OSError as ex:
+                raise Stop(f'Orchestrator could not start ({type(ex).__name__}: {ex}). '
+                           'Check your computer with: orch doctor', 1) from ex
+        write_json(instance / 'state' / LAUNCHER_RECORD,
+                   {'pid': proc.pid, 'started': iso(started), 'epoch': started, 'command': command[4:]})
+        ctx.write('Starting Orchestrator', end='')
+        outcome = 'pending'
+        while ctx.now() - started < START_CONFIRM_SECONDS:
+            beat = _read(instance / 'state' / 'heartbeat.json', {}).get('epoch')
+            if type(beat) in (int, float) and beat >= started:
+                outcome = 'running'
+                break
+            if proc.poll() is not None:
+                outcome = 'failed'
+                break
+            ctx.write('.', end='')
+            ctx.sleep(0.5)
+        ctx.write('')
+    finally:
+        guard.release()
+    if outcome == 'failed':
+        ctx.write('Orchestrator could not start.', 'ERROR')
+        for line in _tail(console):
+            ctx.write('  ' + line)
+        ctx.write(f'Details are in {console}. Check your computer with: orch doctor')
+        return 1
+    if outcome == 'running':
+        ctx.write(f'Orchestrator is running in the background (process {proc.pid}).', 'OK')
+    else:
+        ctx.write(f'Orchestrator is still starting (process {proc.pid}). Check with: orch status', 'WARN')
+    if a.no_log_window:
+        ctx.write('Follow the activity with: orch log')
+    else:
+        opened, message = ctx.open_window(instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen,
+                                          env=ctx.env, python=ctx.python, engine=ctx.engine)
+        ctx.write(message, None if opened else 'WARN')
+        if opened:
+            ctx.write('If no window appears, follow the activity with: orch log')
+    ctx.write('Stop it with: orch stop')
+    return 0
+
+
+def cmd_stop(a, ctx):
+    from .. import cli
+    instance = find_instance(a, ctx)
+    if engine_state(instance, ctx) == 'stopped':
+        ctx.write('Orchestrator is not running.')
+        return 0
+    rid = cli.post(instance, 'stop', identity(instance, 'operator_roles'), {'now': a.now})
+    ctx.write('Stopping now. Unfinished work is kept for later.' if a.now
+              else 'Stopping. Work in progress finishes first; this can take a while.')
+    ctx.write('Waiting', end='')
+    end = ctx.now() + a.wait
+    try:
+        while ctx.now() < end:
+            if engine_state(instance, ctx) == 'stopped':
+                ctx.write('')
+                ctx.write('Orchestrator stopped.', 'OK')
+                return 0
+            result = cli.processed_result(instance, rid)
+            if result is not None and not result.get('ok'):
+                ctx.write('')
+                ctx.write(f"The stop request was refused: {result.get('error') or 'no reason given'}", 'ERROR')
+                return 1
+            ctx.write('.', end='')
+            ctx.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    ctx.write('')
+    ctx.write('Orchestrator is still finishing its current work and will stop by itself. '
+              'Check with: orch status', 'WARN')
+    return 0
+
+
+def cmd_pause(a, ctx):
+    return request(ctx, find_instance(a, ctx), 'pause', {}, 'operator_roles',
+                   'Work is paused. Running steps finish first. Continue with: orch resume',
+                   'Orchestrator is not running. Work will stay paused when it starts.')
+
+
+def cmd_resume(a, ctx):
+    return request(ctx, find_instance(a, ctx), 'resume', {}, 'operator_roles',
+                   'Work continues.', 'Orchestrator is not running. Work will continue when it starts.')
+
+
+# --- questions ---------------------------------------------------------------------------------
+
+def _questions(instance):
+    items = _read(instance / 'questions' / 'questions.json', {}).get('items')
+    return [q for q in items or [] if isinstance(q, dict)]
+
+
+def _when(value, ctx):
+    try:
+        return local_time(value, ctx.tz)
+    except (ValueError, TypeError, OverflowError, OSError, AttributeError):
+        return str(value)
+
+
+def cmd_questions(a, ctx):
+    instance = find_instance(a, ctx)
+    items = [q for q in _questions(instance) if q.get('status') == 'open']
+    if not items:
+        ctx.write('No questions are waiting for your answer.', 'OK')
+        return 0
+    ctx.write(f'{len(items)} question(s) waiting for your answer:', 'QUESTION')
+    for q in items:
+        about = f"Task {q['task']}" if q.get('task') else 'General'
+        ctx.write('')
+        ctx.write(f"{q.get('id')}  {about}  (asked {_when(q.get('created'), ctx)})", 'QUESTION')
+        ctx.write('   ' + str(q.get('problem') or '')[:800].replace('\n', '\n   '))
+        if q.get('recommendation'):
+            ctx.write('   Suggested answer: ' + str(q['recommendation'])[:400])
+        ctx.write(f'   Answer with: orch answer {q.get("id")} "your answer"')
+    return 0
+
+
+def cmd_answer(a, ctx):
+    instance = find_instance(a, ctx)
+    if a.file:
+        try:
+            text = Path(a.file).read_text(encoding='utf-8')
+        except OSError as ex:
+            raise Stop(f'The file {a.file} could not be read ({type(ex).__name__}).') from ex
+    else:
+        text = a.text
+    if not text or not text.strip():
+        raise Stop(f'Write the answer after the question number, for example: orch answer {a.question} "Yes, go ahead"')
+    match = [q for q in _questions(instance) if q.get('id') == a.question]
+    if not match:
+        raise Stop(f'Question {a.question} was not found. See the open questions with: orch questions', 1)
+    if match[0].get('status') != 'open':
+        raise Stop(f'Question {a.question} was already answered or closed.', 1)
+    return request(ctx, instance, 'answer', {'question': a.question, 'text': text, 'lift_quarantine': False}, None,
+                   'Your answer was saved.', 'Your answer was saved. It will be used when Orchestrator starts.')
+
+
+# --- log ---------------------------------------------------------------------------------------
+
+def _level(line):
+    parts = line.split(None, 4)
+    return parts[3] if len(parts) > 3 and parts[3] in LEVEL_NAMES else None
+
+
+def _show(ctx, line):
+    ctx.write(line, _level(line))
+
+
+def cmd_log(a, ctx):
+    instance = find_instance(a, ctx)
+    path = instance / 'logs' / 'activity.log'
+    def identity_of(st):
+        return (st.st_dev, st.st_ino)
+
+    position, pending, ident = 0, b'', None
+    try:
+        try:
+            with open(path, 'rb') as f:
+                ident = identity_of(os.fstat(f.fileno()))
+                data = f.read()
+        except FileNotFoundError:
+            data = b''
+            ctx.write('No activity yet.')
+        position = len(data)
+        lines = data.decode('utf-8', 'replace').splitlines()
+        for line in lines[-a.lines:] if a.lines > 0 else []:
+            _show(ctx, line)
+        if a.no_follow:
+            return 0
+        ctx.write('Following the activity. Press Ctrl+C to close.')
+        while True:
+            ctx.sleep(1)
+            try:
+                with open(path, 'rb') as f:
+                    st = os.fstat(f.fileno())
+                    if identity_of(st) != ident or st.st_size < position:  # new or truncated file
+                        ident, position, pending = identity_of(st), 0, b''
+                    if st.st_size == position:
+                        continue
+                    f.seek(position)
+                    chunk = f.read()
+            except OSError:
+                continue
+            position += len(chunk)
+            pending += chunk
+            *complete, pending = pending.split(b'\n')
+            for raw in complete:
+                _show(ctx, raw.decode('utf-8', 'replace').rstrip('\r'))
+    except KeyboardInterrupt:
+        ctx.write('')
+        return 0
+
+
+# --- status ------------------------------------------------------------------------------------
+
+IN_PROGRESS = ('DEVELOPING', 'VALIDATING', 'REVIEWING', 'FIXING', 'INTEGRATING')
+BLOCKED = ('BLOCKED_HUMAN', 'BLOCKED_TECHNICAL', 'SUSPENDED')
+
+
+def last_error(instance, size=262144):
+    path = instance / 'logs' / 'activity.log'
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(0, path.stat().st_size - size))
+            text = f.read().decode('utf-8', 'replace')
+    except OSError:
+        return None
+    for line in reversed(text.splitlines()):
+        if _level(line) == 'ERROR':
+            return line
+    return None
+
+
+def cmd_status(a, ctx):
+    instance = find_instance(a, ctx)
+    svc = _read(instance / 'state' / 'service.json', {})
+    state = engine_state(instance, ctx)
+    if state == 'running' and svc.get('paused'):
+        ctx.write('Orchestrator: running, work is paused (continue with: orch resume)', 'WARN')
+    elif state == 'running':
+        ctx.write('Orchestrator: running', 'OK')
+    elif state == 'starting':
+        ctx.write('Orchestrator: starting', 'WARN')
+    else:
+        ctx.write('Orchestrator: stopped (start it with: orch start)')
+    ctx.write(f"Project: {svc.get('project_name') or instance.name} ({instance})")
+    if svc.get('safe_mode'):
+        ctx.write('Work is paused for safety. See the open questions with: orch questions', 'ERROR')
+
+    plan = _read(instance / 'state' / 'plan' / 'current.json', {}).get('tasks') or []
+    counts = {'done': 0, 'in progress': 0, 'blocked': 0, 'waiting': 0}
+    for task in plan:
+        if not isinstance(task, dict) or task.get('status', 'approved') != 'approved':
+            continue
+        status = _read(instance / 'state' / 'tasks' / f"{task.get('id')}.json", {}).get('status')
+        key = ('done' if status == 'DONE' else 'in progress' if status in IN_PROGRESS
+               else 'blocked' if status in BLOCKED else 'waiting')
+        counts[key] += 1
+    if plan:
+        ctx.write('Tasks: ' + ', '.join(f'{n} {k}' for k, n in counts.items()),
+                  'ERROR' if counts['blocked'] else None)
+    else:
+        ctx.write('Tasks: none yet')
+
+    waiting = [q for q in _questions(instance) if q.get('status') == 'open']
+    if waiting:
+        ctx.write(f'Questions: {len(waiting)} waiting for your answer. See them with: orch questions', 'QUESTION')
+    else:
+        ctx.write('Questions: none')
+
+    problems = 0
+    for sid, s in sorted(_read(instance / 'state' / 'services.json', {}).items()):
+        if not isinstance(s, dict) or s.get('status') in (None, 'AVAILABLE'):
+            continue
+        problems += 1
+        if s['status'] in ('WAITING_QUOTA', 'WAITING_RATE_LIMIT', 'TEMPORARILY_UNAVAILABLE'):
+            text = 'subscription limit reached' if s['status'] == 'WAITING_QUOTA' else 'temporarily unavailable'
+            when = s.get('next_attempt') or s.get('until')
+            ctx.write(f'AI {sid}: {text}.' + (f' Next attempt at {_when(when, ctx)}.' if when else ''), 'WARN')
+        else:
+            ctx.write(f'AI {sid}: needs your attention. See: orch questions', 'ERROR')
+    if not problems:
+        ctx.write('AI limits: none reached')
+
+    error = last_error(instance)
+    ctx.write(f'Last error: {error}' if error else 'Last error: none', 'ERROR' if error else None)
+    return 0
+
+
+# --- doctor ------------------------------------------------------------------------------------
+
+GIT_FIX = {'win32': 'Install it with: winget install --id Git.Git -e (or from https://git-scm.com)',
+           'darwin': 'Install it with: xcode-select --install'}
+GIT_FIX_DEFAULT = 'Install it with your package manager, for example: sudo apt install git'
+AGENT_FIX = ('Install Claude Code (https://docs.claude.com/en/docs/claude-code) or Codex CLI '
+             '(https://github.com/openai/codex), then sign in once.')
+
+
+def _writable(path):
+    """True if a file can be created in ``path`` (or in its nearest existing parent)."""
+    path = Path(path)
+    while not path.exists():
+        if path.parent == path:
+            return False
+        path = path.parent
+    probe = path / f'.orch-doctor-{os.getpid()}.tmp'
+    try:
+        probe.write_bytes(b'')
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _available(ctx, program):
+    if Path(program).is_absolute() or os.sep in program or (os.altsep and os.altsep in program):
+        return Path(program).is_file()
+    return bool(ctx.which(program))
+
+
+def doctor_checks(ctx, instance=None, project_error=None):
+    """Yield (level, message, fix). Never sends requests to the AI assistants."""
+    v = ctx.version_info
+    if tuple(v[:2]) >= (3, 10):
+        yield 'OK', f'Python {v[0]}.{v[1]}.{v[2]}', None
+    else:
+        yield 'ERROR', f'Python {v[0]}.{v[1]} is too old.', 'Install Python 3.10 or newer from https://www.python.org/downloads/'
+
+    git = ctx.which('git')
+    if not git:
+        yield 'ERROR', 'git is missing (Orchestrator uses it internally to keep versions).', \
+            GIT_FIX.get(ctx.platform, GIT_FIX_DEFAULT)
+    else:
+        try:
+            out = ctx.run([git, '--version'], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+            ok = out.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if ok:
+            yield 'OK', 'git is installed', None
+        else:
+            yield 'ERROR', 'git is installed but does not work.', 'Reinstall it. ' + GIT_FIX.get(ctx.platform, GIT_FIX_DEFAULT)
+
+    found = [name for name in ('claude', 'codex') if ctx.which(name)]
+    if found:
+        yield 'OK', 'AI assistants found: ' + ', '.join(found), None
+    else:
+        yield 'ERROR', 'No AI assistant was found on this computer.', AGENT_FIX
+
+    settings = ctx.settings
+    if _writable(settings.parent):
+        yield 'OK', f'Settings folder can be written ({settings.parent})', None
+    else:
+        yield 'ERROR', f'The settings folder cannot be written ({settings.parent}).', \
+            'Check the folder permissions, or ask the computer administrator.'
+
+    if instance is None:
+        yield 'WARN', project_error or 'No project is selected.', 'Create a project with: orch new-project'
+        return
+    yield 'OK', f'Project folder: {instance}', None
+    for folder in (instance, instance / 'logs', instance / 'state'):
+        if not _writable(folder):
+            yield 'ERROR', f'The folder {folder} cannot be written.', \
+                'Check the folder permissions, or move the project to a folder you own.'
+    try:
+        cfg = load_config(instance)
+    except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
+        yield 'ERROR', f'The project settings have a problem: {one_line(ex)}', \
+            f'Correct {instance / "project.json"} or create the project again with: orch new-project'
+        return
+    yield 'OK', 'Project settings are valid', None
+    for aid, agent in sorted(cfg.agents.items()):
+        command = agent.get('command') or []
+        program = str(command[0]) if command else ''
+        if program and not _available(ctx, program):
+            yield 'ERROR', f'The AI assistant "{aid}" needs the program "{program}", which was not found.', AGENT_FIX
+    if (cfg.data.get('storage') or {}).get('mode', 'github') != 'github':
+        return
+    env = {**ctx.env, 'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never'}
+    for rid, repo in sorted(cfg.data.get('repositories', {}).items()):
+        if not git or not repo.get('url'):
+            continue
+        try:
+            out = ctx.run([git, 'ls-remote', '--heads', repo['url']], capture_output=True, text=True,
+                          timeout=60, stdin=subprocess.DEVNULL, env=env)
+            ok = out.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if ok:
+            yield 'OK', f'Online project copy "{rid}" can be reached', None
+        else:
+            yield 'ERROR', f'The online project copy "{rid}" cannot be reached.', \
+                'Check the internet connection and that you are signed in to GitHub on this computer.'
+
+
+def cmd_doctor(a, ctx):
+    instance, project_error = None, None
+    try:
+        instance = find_instance(a, ctx)
+    except Stop as ex:
+        project_error = str(ex).split(' Create one')[0]
+    errors = warnings = 0
+    for level, message, fix in doctor_checks(ctx, instance, project_error):
+        ctx.write(f'{level:<6} {message}', level)
+        if fix:
+            ctx.write(f'       Fix: {fix}')
+        errors += level == 'ERROR'
+        warnings += level == 'WARN'
+    ctx.write('')
+    if errors:
+        ctx.write(f'{errors} problem(s) found. Follow the "Fix" lines above, then run: orch doctor', 'ERROR')
+        return 1
+    ctx.write('Everything needed is in place.' + (' See the notes above.' if warnings else ''), 'OK')
+    return 0
+
+
+# --- version, help and later commands ----------------------------------------------------------
+
+HELP = """Orchestrator commands:
+  orch start          Start working in the background and open the activity window
+                      (--no-log-window: do not open the window)
+  orch stop           Stop after the current work (--now: stop immediately, work is kept)
+  orch pause          Pause new work            orch resume    Continue the work
+  orch status         Show what is happening
+  orch log            Follow the activity (--lines N: lines shown first; Ctrl+C closes)
+  orch questions      Show the questions waiting for your answer
+  orch answer Q-007 "your answer"
+  orch doctor         Check this computer and tell how to fix problems
+  orch menu           Menu with numbered choices (coming in a later version)
+  orch new-project    Create a new project (coming in a later version)
+  orch version        Show the version
+  orch help           Show this help
+Every command uses your default project; add --instance FOLDER to use another project folder."""
+
+
+def cmd_version(a, ctx):
+    v = ctx.version_info
+    ctx.write(f'Orchestrator {__version__} (Python {v[0]}.{v[1]}.{v[2]})')
+    return 0
+
+
+def cmd_help(a, ctx):
+    ctx.write(HELP)
+    return 0
+
+
+def not_available(feature):
+    def command(a, ctx):
+        ctx.write(f'{feature} is not available in this version yet. See the available commands with: orch help', 'WARN')
+        return 2
+    return command
+
+
+# Later versions plug the menu and the project wizard in here.
+COMMANDS = {
+    'start': cmd_start, 'stop': cmd_stop, 'pause': cmd_pause, 'resume': cmd_resume, 'status': cmd_status,
+    'log': cmd_log, 'questions': cmd_questions, 'answer': cmd_answer, 'doctor': cmd_doctor,
+    'version': cmd_version, 'help': cmd_help,
+    'menu': not_available('The menu'), 'new-project': not_available('Creating a new project'),
+}
+DEFAULT_COMMAND = 'help'
+
+
+def parser():
+    p = argparse.ArgumentParser(prog='orch', description='Orchestrator simple commands.', add_help=False)
+    p.add_argument('--instance', metavar='FOLDER', help='project folder (default: your default project)')
+    p.add_argument('-h', '--help', action='store_true', help=argparse.SUPPRESS)
+    sub = p.add_subparsers(dest='cmd', metavar='COMMAND')
+
+    def add(name):
+        sp = sub.add_parser(name, add_help=False)
+        sp.add_argument('--instance', metavar='FOLDER', default=argparse.SUPPRESS)
+        return sp
+
+    sp = add('start')
+    sp.add_argument('--no-log-window', action='store_true')
+    sp.add_argument('--approve-plan', action='store_true')
+    sp = add('stop')
+    sp.add_argument('--now', action='store_true')
+    sp.add_argument('--wait', type=float, default=600, metavar='SECONDS')
+    for name in ('pause', 'resume', 'status', 'questions', 'doctor', 'version', 'help', 'menu', 'new-project'):
+        add(name)
+    sp = add('log')
+    sp.add_argument('--lines', type=int, default=20, metavar='N')
+    sp.add_argument('--no-follow', action='store_true')
+    sp = add('answer')
+    sp.add_argument('question')
+    sp.add_argument('text', nargs='?')
+    sp.add_argument('--file')
+    return p
+
+
+def main(argv=None, ctx=None):
+    ctx = ctx or System()
+    a = parser().parse_args(sys.argv[1:] if argv is None else argv)
+    name = 'help' if a.help else (a.cmd or DEFAULT_COMMAND)
+    try:
+        return COMMANDS[name](a, ctx)
+    except Stop as ex:
+        ctx.write(str(ex), 'ERROR', err=True)
+        return ex.code
+    except KeyboardInterrupt:
+        ctx.write('')
+        return 130

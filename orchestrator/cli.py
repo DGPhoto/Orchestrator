@@ -16,6 +16,8 @@
   python -m orchestrator --instance DIR service enable|disable|retry SERVICE [--as ID]
   python -m orchestrator --instance DIR integration accept REPO BRANCH [--as ID]
   python -m orchestrator --instance DIR migrate-v2 --v2-home DIR [--apply --confirm-v2-stopped] [--as ID]
+  python -m orchestrator orch [--instance DIR] start|stop|pause|resume|status|log|questions|answer|doctor|...
+      (comandi semplici dei lanciatori orch / orch.cmd: vedi orchestrator/ui/commands.py)
 
 I comandi di modifica non scrivono lo stato: depositano una richiesta in control/inbox che il servizio
 valida, applica al primo punto sicuro e registra. Se il servizio è fermo, la richiesta resta in coda.
@@ -37,11 +39,22 @@ from .core import controlauth
 from .core.util import iso, is_locked, read_json, stamp, write_json
 
 
-def send(instance, cmd, who, args, wait=10.0):
+def post(instance, cmd, who, args):
+    """Deposit a signed operator request in control/inbox and return its id."""
     inbox = instance / 'control' / 'inbox'
     inbox.mkdir(parents=True, exist_ok=True)
     rid = f'{stamp()}-{uuid.uuid4().hex[:8]}'
     write_json(inbox / f'{rid}.json', controlauth.sign(instance, {'id': rid, 'cmd': cmd, 'by': who, 'args': args, 'ts': iso()}))
+    return rid
+
+
+def processed_result(instance, rid):
+    out = instance / 'control' / 'processed' / f'{rid}.json'
+    return read_json(out)['result'] if out.exists() else None
+
+
+def send(instance, cmd, who, args, wait=10.0):
+    rid = post(instance, cmd, who, args)
     running = service_running(instance)
     if not running:
         print(f'Richiesta {rid} in coda: il servizio non è in esecuzione, sarà applicata al prossimo avvio.')
@@ -193,6 +206,11 @@ def cmd_plan(instance, a):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ['orch']:
+        # Simple commands of the orch launchers (start, stop, status, log, doctor...).
+        from .ui.commands import main as orch_main
+        return orch_main(argv[1:])
     p = argparse.ArgumentParser(prog='orchestrator', description='Orchestratore generico per lo sviluppo assistito da agenti')
     p.add_argument('--instance', default=os.environ.get('ORCH_INSTANCE', '.'), help='directory dell\'istanza (project.json, plan.json, stato)')
     p.add_argument('--version', action='version', version=__version__)
