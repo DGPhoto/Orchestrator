@@ -14,15 +14,22 @@ di toccare un file: un'interruzione si riprende al giro successivo senza perdere
 Un file la cui impronta non è né quella dell'ultima esportazione né quella di destinazione è
 una modifica a mano: non si sovrascrive, si apre una domanda (importa / scarta / pausa).
 Assenza di `storage` in project.json: nessuna di queste funzioni fa qualcosa (comportamento 3.x).
+
+Esclusioni: un unico insieme (`Exclusions`) vale per il rilevamento delle modifiche a mano, per
+l'importazione e per l'aggiornamento della cartella. Predefiniti in sintassi `.gitignore`
+(`DEFAULT_IGNORE`), estesi dal `.gitignore` del repository e della cartella e da `storage.ignore`.
 """
 import hashlib
+import json
 import ntpath
 import os
 import platform
+import re
 import shutil
 import string
 import sys
 import tarfile
+import time
 import unicodedata
 from pathlib import Path, PurePosixPath
 
@@ -46,6 +53,42 @@ CHOICES = {
     'pause': ('3', 'pause', 'pausa'),
 }
 OTHER = '<not a regular file>'
+# Predefiniti, sintassi .gitignore (documentati in docs/V4-V05.md). Mai copiati, importati, cancellati,
+# sovrascritti o segnalati come modifiche a mano. I `.gitignore` e `storage.ignore` li estendono (anche `!`).
+DEFAULT_IGNORE = r"""
+# Files that the operating system creates by itself
+.DS_Store
+._*
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+.TemporaryItems/
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+# Lock and temporary files of Office and LibreOffice
+~$*
+.~lock.*#
+# Editor swap and backup files
+*.swp
+*.swo
+*~
+.#*
+# Google Drive and other sync programs (temporary transfer folders)
+.tmp.drivedownload/
+.tmp.driveupload/
+# Caches
+__pycache__/
+*.pyc
+"""
+# Scorciatoie di Google Drive (piccoli JSON che puntano a un documento online): escluse solo se lo sono.
+DRIVE_SHORTCUT_SUFFIXES = ('.gdoc', '.gsheet', '.gslides', '.gdraw', '.gform', '.gmap', '.gsite',
+                           '.gjam', '.gtable', '.gscript', '.gnote')
+SHORTCUT_MAX_BYTES = 64 * 1024
+GITIGNORE_MAX_BYTES = 1 << 20
+RACY_NS = 2 * 10 ** 9  # un file cambiato da meno di 2 s rispetto alla lettura si rilegge sempre
+_ICASE = os.name == 'nt' or sys.platform == 'darwin'  # file system di solito insensibile alle maiuscole
 _replace = os.replace  # unico punto di sostituzione (i test simulano qui uno spegnimento)
 
 
@@ -59,6 +102,10 @@ class StorageBusy(StorageError):
 
 class ImportConflict(StorageError):
     pass
+
+
+class FolderUnavailable(StorageError):
+    """Cartella di progetto assente a runtime (Drive non avviato, disco staccato): si riprova dopo."""
 
 
 # ------------------------------------------------------------------ configurazione
@@ -82,42 +129,49 @@ def apply_defaults(data, root):
         return []
     errors = []
     if not isinstance(st, dict):
-        return ['storage: oggetto richiesto']
+        return ['storage: write an object, for example {"mode": "local", "project_dir": "My Project"}']
     mode = st.get('mode')
     if mode not in MODES:
-        errors.append('storage.mode: github, gdrive o local')
+        errors.append('storage.mode: use "github", "gdrive" or "local"')
     pdir = st.get('project_dir')
     if pdir is not None and (not isinstance(pdir, str) or not pdir.strip() or '\x00' in pdir):
-        errors.append('storage.project_dir: percorso non vuoto')
+        errors.append('storage.project_dir: write the path of a folder, for example "My Project"')
     if mode == 'local' and pdir is None:
-        errors.append('storage.project_dir obbligatorio con mode "local"')
+        errors.append('storage.project_dir is required with mode "local": '
+                      'add the path of the folder that should hold your project')
     keep = st.get('backup_keep', DEFAULT_KEEP)
     if type(keep) is not int or keep < 1:
-        errors.append('storage.backup_keep: intero >= 1')
+        errors.append('storage.backup_keep: use a whole number, 1 or more (default 5)')
     scan = st.get('scan_seconds', DEFAULT_SCAN_SECONDS)
     if type(scan) not in (int, float) or not 0 <= scan < float('inf'):
-        errors.append('storage.scan_seconds: numero non negativo')
+        errors.append('storage.scan_seconds: use a number of seconds, 0 or more (default 300)')
+    ignore = st.get('ignore', [])
+    if not isinstance(ignore, list) or any(not isinstance(x, str) or any(c in x for c in '\r\n\x00')
+                                           for x in ignore):
+        errors.append('storage.ignore: use a list of patterns, one per entry, for example ["build/", "*.log"]')
     repos = data.get('repositories')
     if mode in LOCAL_MODES and repos is None:
         repos = data['repositories'] = {'app': {}}
     rid = storage_repository(data)
     if not isinstance(repos, dict) or rid not in repos or not isinstance(repos.get(rid), dict):
-        errors.append('storage.repository: indicare un repository configurato')
+        errors.append('storage.repository: write the id of one of the repositories in "repositories"')
         return errors
     repo = repos[rid]
     if mode in LOCAL_MODES:
         url = str(origin_path(root, rid))
         if repo.get('url') not in (None, url):
-            errors.append(f'repositories.{rid}.url: con storage "{mode}" il remoto è la copia locale '
-                          'del motore; togliere url')
+            errors.append(f'repositories.{rid}.url: remove this field. With storage mode "{mode}" the history '
+                          'is kept inside the instance folder and Orchestrator sets the address itself')
         repo['url'] = url
         if repo.get('push', True) is not True:
-            errors.append(f'repositories.{rid}.push: deve restare true con storage "{mode}"')
+            errors.append(f'repositories.{rid}.push: remove this field or set it to true; '
+                          f'storage mode "{mode}" needs it')
         repo.setdefault('integration_branches', {st.get('branch') or DEFAULT_BRANCH: {}})
     branches = repo.get('integration_branches')
     branch = st.get('branch')
     if branch is not None and (not isinstance(branches, dict) or branch not in branches):
-        errors.append('storage.branch: deve essere un branch di integrazione')
+        names = ', '.join(branches) if isinstance(branches, dict) and branches else 'none configured'
+        errors.append(f'storage.branch: use one of the integration branches of the repository ({names})')
     return errors
 
 
@@ -200,18 +254,157 @@ def _key(rel):
     return unicodedata.normalize('NFC', rel) if sys.platform == 'darwin' else rel
 
 
-def is_excluded(rel, extra=()):
-    """Mai copiati né importati: .git, cartelle del motore, file segreti, istanza nella cartella."""
-    parts = PurePosixPath(rel).parts
-    if not parts:
-        return True
-    low = [p.lower() for p in parts]
-    if '.git' in low or low[0] in (BACKUP_DIR, UPDATE_DIR):
-        return True
-    name = low[-1]
-    if name == '.env' or name.startswith('.env.') or name.endswith(('.pem', '.key')):
-        return True
-    return any(rel == x or rel.startswith(x + '/') for x in extra)
+def _glob_regex(pat):
+    """Traduce un modello .gitignore (senza `!` e senza `/` iniziale o finale) in espressione regolare."""
+    out, i, n = [], 0, len(pat)
+    while i < n:
+        c = pat[i]
+        if c == '*':
+            if pat.startswith('**', i) and (i == 0 or pat[i - 1] == '/'):
+                if pat[i + 2:i + 3] == '/':
+                    out.append('(?:[^/]*/)*')
+                    i += 3
+                    continue
+                if i + 2 == n:
+                    out.append('.*')
+                    i += 2
+                    continue
+            while i < n and pat[i] == '*':
+                i += 1
+            out.append('[^/]*')
+            continue
+        if c == '?':
+            out.append('[^/]')
+        elif c == '[':
+            j = i + 1
+            if j < n and pat[j] in '!^':
+                j += 1
+            if j < n and pat[j] == ']':
+                j += 1
+            j = pat.find(']', j)
+            if j < 0:
+                out.append(re.escape(c))
+            else:
+                body = pat[i + 1:j].replace('\\', '\\\\')
+                out.append('[^/' + body[1:] + ']' if body[:1] in ('!', '^') else '[' + body + ']')
+                i = j + 1
+                continue
+        elif c == '\\' and i + 1 < n:
+            out.append(re.escape(pat[i + 1]))
+            i += 2
+            continue
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return ''.join(out)
+
+
+def parse_ignore_line(line, icase=_ICASE):
+    """Una riga in sintassi .gitignore -> (regex, negazione, solo cartelle) oppure None."""
+    s = line.rstrip('\r\n')
+    while s.endswith(' ') and not s.endswith('\\ '):
+        s = s[:-1]
+    if not s or s.startswith('#'):
+        return None
+    neg = s.startswith('!')
+    if neg:
+        s = s[1:]
+    elif s.startswith(('\\!', '\\#')):
+        s = s[1:]
+    dir_only = s.endswith('/')
+    s = s.rstrip('/')
+    if not s:
+        return None
+    anchored = '/' in s
+    s = s.lstrip('/')
+    rx = _glob_regex(s)
+    if not anchored:
+        rx = '(?:.*/)?' + rx
+    try:
+        return re.compile('^' + rx + '$', re.S | (re.I if icase else 0)), neg, dir_only
+    except re.error:
+        return None  # modello non valido: ignorato, come fa Git
+
+
+def _rules(lines, icase=_ICASE):
+    return [r for r in (parse_ignore_line(x, icase) for x in lines) if r]
+
+
+_DEFAULT_RULES = _rules(DEFAULT_IGNORE.splitlines(), icase=True)
+
+
+def is_drive_shortcut(rel, data):
+    """Scorciatoia di Google Drive (`*.gdoc`, `*.gsheet`, ...): piccolo JSON che punta al documento online."""
+    if not rel.lower().endswith(DRIVE_SHORTCUT_SUFFIXES) or len(data) > SHORTCUT_MAX_BYTES:
+        return False
+    try:
+        obj = json.loads(data.decode('utf-8-sig'))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(obj, dict) and any(k in obj for k in ('doc_id', 'resource_id', 'url'))
+
+
+class Exclusions:
+    """Un unico insieme di esclusioni per rilevamento, importazione e aggiornamento della cartella.
+
+    Fissi e non annullabili: `.git`, cartelle del motore, segreti, istanza dentro la cartella.
+    Poi i predefiniti (`DEFAULT_IGNORE`) e i modelli aggiuntivi in sintassi .gitignore, nell'ordine
+    dato: decide l'ultimo modello che corrisponde; un file dentro una cartella esclusa è escluso.
+    Le scorciatoie di Google Drive sono escluse in base al contenuto (`shortcut`).
+    """
+
+    def __init__(self, patterns=(), extra=()):
+        self.extra = tuple(extra)
+        self.patterns = tuple(patterns)
+        self.rules = list(_DEFAULT_RULES) + _rules(self.patterns)
+
+    def fixed(self, rel):
+        parts = PurePosixPath(rel).parts
+        if not parts:
+            return True
+        low = [p.lower() for p in parts]
+        if '.git' in low or low[0] in (BACKUP_DIR, UPDATE_DIR):
+            return True
+        name = low[-1]
+        if name == '.env' or name.startswith('.env.') or name.endswith(('.pem', '.key')):
+            return True
+        return any(rel == x or rel.startswith(x + '/') for x in self.extra)
+
+    def _match(self, rel, is_dir):
+        hit = False
+        for rx, neg, dir_only in self.rules:
+            if (is_dir or not dir_only) and rx.match(rel):
+                hit = not neg
+        return hit
+
+    def excluded(self, rel, is_dir=False, parents=True):
+        rel = rel.replace('\\', '/').strip('/')
+        if self.fixed(rel):
+            return True
+        if parents:
+            parts = rel.split('/')
+            for i in range(1, len(parts)):
+                sub = '/'.join(parts[:i])
+                if self.fixed(sub) or self._match(sub, True):
+                    return True
+        return self._match(rel, is_dir)
+
+    @staticmethod
+    def shortcut(rel, data):
+        return is_drive_shortcut(rel, data)
+
+    def keep(self, files):
+        """Le sole voci non escluse di un elenco {percorso: impronta}."""
+        return {k: v for k, v in files.items() if not self.excluded(k)}
+
+
+_DEFAULT_EXCLUSIONS = Exclusions()
+
+
+def is_excluded(rel, extra=(), exclusions=None):
+    """Mai copiati, importati, cancellati né segnalati: vedi `Exclusions`."""
+    ex = exclusions or (Exclusions(extra=extra) if extra else _DEFAULT_EXCLUSIONS)
+    return ex.excluded(rel)
 
 
 def file_hash(path):
@@ -229,29 +422,68 @@ def file_hash(path):
         return None
 
 
-def scan(root, extra=()):
-    """Impronte dei file regolari della cartella (link simbolici e esclusioni ignorati)."""
+def scan(root, exclusions=None, cache=None):
+    """Impronte dei file regolari della cartella (link simbolici ed esclusioni ignorati).
+
+    `cache` (facoltativa) evita di rileggere i file con dimensione, date e inode invariati: un file di
+    Drive solo online non viene scaricato a ogni controllo. Un file cambiato da meno di `RACY_NS`
+    rispetto alla lettura non entra nella cache e viene sempre riletto (stessa regola di Git).
+    """
+    ex = exclusions or _DEFAULT_EXCLUSIONS
     base = _fs(root)
     out = {}
     if not os.path.isdir(base):
         return out
+    seen = set()
     for dirpath, dirnames, filenames in os.walk(base):
         rel_dir = os.path.relpath(dirpath, base)
         rel_dir = '' if rel_dir == '.' else _key(rel_dir) + '/'
         keep = []
         for d in dirnames:
-            if not os.path.islink(os.path.join(dirpath, d)) and not is_excluded(rel_dir + _key(d), extra):
+            if (not os.path.islink(os.path.join(dirpath, d))
+                    and not ex.excluded(rel_dir + _key(d), True, parents=False)):
                 keep.append(d)
         dirnames[:] = keep
         for f in filenames:
             rel = rel_dir + _key(f)
             full = os.path.join(dirpath, f)
-            if is_excluded(rel, extra) or os.path.islink(full):
+            if ex.excluded(rel, parents=False) or os.path.islink(full):
                 continue
-            h = file_hash(full)
-            if h not in (None, OTHER):
-                out[rel] = h
+            h = _cached_hash(full, cache, seen)
+            if h in (None, OTHER):
+                continue
+            if rel.lower().endswith(DRIVE_SHORTCUT_SUFFIXES):
+                try:
+                    if os.path.getsize(full) <= SHORTCUT_MAX_BYTES and ex.shortcut(rel, _read(full)):
+                        continue
+                except OSError:
+                    continue
+            out[rel] = h
+    if cache is not None:
+        for k in set(cache) - seen:
+            del cache[k]
     return out
+
+
+def _cached_hash(full, cache, seen):
+    if cache is None:
+        return file_hash(full)
+    try:
+        st = os.stat(full, follow_symlinks=False)
+    except OSError:
+        return file_hash(full)
+    sig = (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+    seen.add(full)
+    hit = cache.get(full)
+    if hit and hit[0] == sig:
+        return hit[1]
+    started = time.time_ns()
+    h = file_hash(full)
+    if h not in (None, OTHER) and max(st.st_mtime_ns, st.st_ctime_ns) < started - RACY_NS:
+        cache[full] = (sig, h)
+    else:
+        cache.pop(full, None)
+    return h
 
 
 def _remove_empty_parents(root, rel):
@@ -293,7 +525,9 @@ class Storage:
         self.ready = False
         self._last_scan = None
         self._reported = None
-
+        self._hashes = {}  # prefiltro su dimensione/date: nessuna rilettura dei file invariati
+        self._repo_ignore = {}  # commit -> righe del .gitignore del repository
+        self._ex = None  # esclusioni del giro in corso: le stesse per rilevare, preparare, applicare
     # --- configurazione
     @property
     def cfg(self):
@@ -351,6 +585,42 @@ class Storage:
             return ()
         return (_key(rel.as_posix()),)
 
+    def exclusions(self, commit=None):
+        """Insieme unico di esclusioni: predefiniti, `.gitignore` del repository (al commit dato) e della
+        cartella, `storage.ignore`. Lo stesso oggetto serve a rilevare, importare e aggiornare."""
+        patterns = list(self._repo_gitignore(commit)) if commit else []
+        try:
+            p = _fs(self.project_dir / '.gitignore')
+            if os.path.isfile(p) and not os.path.islink(p) and os.path.getsize(p) <= GITIGNORE_MAX_BYTES:
+                patterns += _read(p).decode('utf-8', 'replace').splitlines()
+        except OSError:
+            pass
+        patterns += list(self.cfg.get('ignore') or [])
+        return Exclusions(patterns, self.extra_excluded())
+
+    def _repo_gitignore(self, commit):
+        if commit not in self._repo_ignore:
+            d = self.ctx.pipeline.integration_dir(self.rid, self.branch)
+            lines = []
+            if d.exists():
+                r = self.ctx.pipeline.git('_integration')._run_result(d, 'show', f'{commit}:.gitignore', check=False)
+                if r.returncode == 0 and not r.timed_out:
+                    lines = r.stdout.splitlines()
+            self._repo_ignore = {commit: lines}  # solo l'ultimo: la testa cambia raramente
+        return self._repo_ignore[commit]
+
+    def scan(self, ex):
+        return scan(self.project_dir, ex, self._hashes)
+
+    def available(self):
+        return os.path.isdir(_fs(self.project_dir))
+
+    def require_folder(self):
+        if not self.available():
+            raise FolderUnavailable(
+                f'The project folder {self.project_dir} is not available (for example Google Drive is not '
+                'running or a disk is disconnected). Nothing was changed. Orchestrator will check again.')
+
     # --- avvio
     def resolve_project_dir(self):
         st = self.cfg
@@ -369,7 +639,7 @@ class Storage:
             if not roots:
                 raise StorageError(drive_note(system))
             return Path(roots[0]) / folder_name(self.ctx.config.project_name, self.ctx.config.project_id)
-        raise StorageError('storage.project_dir is missing')
+        raise StorageError('storage.project_dir is missing: add the path of the folder that should hold your project')
 
     def prepare(self):
         if not self.enabled:
@@ -379,10 +649,16 @@ class Storage:
         if Path(os.path.abspath(self.project_dir)) == instance or _inside(self.project_dir, [instance]):
             raise StorageError('The project folder must not be the instance folder or inside it. '
                                'Choose another folder in storage.project_dir.')
-        _mkdirs(self.project_dir)
         if self.work.exists():
             _rmtree(self.work)  # residui di un'operazione interrotta: solo file del motore
         st = self.load()
+        used = st.get('project_dir') == str(self.project_dir) and (st.get('exported') or {}).get('commit')
+        if used and not self.available():
+            # Cartella già usata e ora assente (Drive non avviato, disco staccato): non ricrearla vuota.
+            self.ctx.log.warn('STORAGE', f'Project folder {self.project_dir} is not available; will check again',
+                              event='storage_unavailable')
+        else:
+            _mkdirs(self.project_dir)
         if self.mode in LOCAL_MODES and not (self.origin / 'HEAD').exists():
             self._initial_import()
             st = self.load()
@@ -415,7 +691,8 @@ class Storage:
         g.run(self.work, 'init', '-q', str(work))
         g.run(work, 'symbolic-ref', 'HEAD', f'refs/heads/{self.branch}')
         files = {}
-        for rel in sorted(scan(self.project_dir, self.extra_excluded())):
+        # Stesse esclusioni del rilevamento: file di sistema, temporanei, .gitignore e storage.ignore restano fuori.
+        for rel in sorted(scan(self.project_dir, self.exclusions())):
             data = _read(self.project_dir / rel)
             files[rel] = hashlib.sha256(data).hexdigest()
             _write(work / rel, data)
@@ -447,14 +724,18 @@ class Storage:
         lk = p.clone_lock(p.integration_dir(self.rid, self.branch))
         if not lk.acquire(blocking=False):
             return
+        self._ex = None
         try:
             self._sync()
             self._reported = None
+        except FolderUnavailable as ex:
+            self._report('unavailable', ex)
         except StorageBusy as ex:
             self._report('busy', ex)
         except Exception as ex:  # la cartella di progetto non ferma mai il coordinatore
             self._report('error', ex)
         finally:
+            self._ex = None
             lk.release()
 
     def _report(self, kind, ex):
@@ -462,7 +743,9 @@ class Storage:
         if self._reported == text:
             return
         self._reported = text
-        if kind == 'busy':
+        if kind == 'unavailable':
+            self.ctx.log.warn('STORAGE', str(ex), event='storage_unavailable')
+        elif kind == 'busy':
             self.ctx.log.warn('STORAGE', text, event='storage_busy')
         else:
             self.ctx.log.error('STORAGE', text, event='storage_error')
@@ -482,9 +765,11 @@ class Storage:
         st = self.load()
         j = st.get('journal')
         if j and j.get('op') == 'import':
-            self._resume_import(st)
+            self._resume_import(st)  # solo storia: non richiede la cartella
             st = self.load()
-        elif j:
+        # Cartella assente (Drive non avviato, disco staccato): niente domande di cancellazione, niente ricreazione.
+        self.require_folder()
+        if (st.get('journal') or {}).get('op') == 'export':
             self._apply(st, recovered=True)
             st = self.load()
         if st.get('decision'):
@@ -500,13 +785,18 @@ class Storage:
             _, rec = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
         target = rec['head']
         if target == st['exported']['commit']:
-            if self._due(st):
+            if not self._due(st):
+                return
+            if not st['exported'].get('incomplete'):
+                self._ex = self.exclusions(target)
                 changes = self.changes(st)
                 if changes:
                     self._ask(st, changes)
-            return
+                return
+            # Alcuni file non erano stati scritti (errore del motore, non dell'utente): nuovo tentativo.
+        ex = self._ex = self.exclusions(target)
         d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
-        new = self._stage(d, target)
+        new = self._stage(d, target, ex)
         changes = self.changes(st, new)
         if changes:
             _rmtree(self.staging)
@@ -515,12 +805,15 @@ class Storage:
         st['journal'] = {'op': 'export', 'commit': target, 'old': st['exported']['files'], 'new': new,
                          'started': iso(self.ctx.clock.now())}
         self.save(st)
-        self._apply(st)
+        self._apply(st, ex=ex)
 
     def changes(self, st, target_files=None):
-        """Percorsi diversi dall'ultima esportazione (e, se data, dalla versione di destinazione)."""
-        old = st['exported']['files']
-        cur = scan(self.project_dir, self.extra_excluded())
+        """Percorsi diversi dall'ultima esportazione (e, se data, dalla versione di destinazione).
+
+        I file esclusi non contano mai: né quelli presenti nella cartella né quelli esportati in passato."""
+        ex = self._ex or self.exclusions(st['exported']['commit'])  # insieme del giro in corso
+        old = ex.keep(st['exported']['files'])
+        cur = self.scan(ex)
         out = []
         for rel in sorted(set(cur) | set(old)):
             h = cur.get(rel)
@@ -547,13 +840,24 @@ class Storage:
         else:
             problem = (f'Some files in the project folder {self.project_dir} were changed by hand: {shown}. '
                        'Nothing was overwritten. Choose what to do.')
+        recommendation = 'Choose 1 if you made these changes on purpose. Answer with the number or the word.'
+        missing = [p for p in paths if file_hash(self.project_dir / p) is None]
+        total = len(st['exported']['files'])
+        if missing and len(missing) >= max(3, (total + 1) // 2):
+            # Molti file spariti insieme: più probabile una cartella non ancora sincronizzata che una scelta.
+            problem += (f' Warning: {len(missing)} of the {total} files of the project are missing from the folder. '
+                        'If the folder is not fully available (for example Google Drive is still syncing or a '
+                        'disk is disconnected), do not choose 1: choosing 1 would delete these files from the '
+                        'project as well.')
+            recommendation = ('Choose 3 and check the folder first, unless you deleted these files on purpose. '
+                              'Answer with the number or the word.')
         q, new = self.ctx.questions.ask(
             task=None, recipient=self.ctx.config.route_question('technical'), kind='storage_changes',
             problem=problem,
             alternatives=['1 import: keep my changes and save them as a new version',
                           f'2 discard: restore the approved version (a copy of my changes is kept in {BACKUP_DIR}/discarded)',
                           '3 pause: leave everything as it is and pause all work'],
-            recommendation='Choose 1 if you made these changes on purpose. Answer with the number or the word.',
+            recommendation=recommendation,
             consequences='The project folder is not updated until you answer. Other work continues.',
             category='technical')
         q['storage'] = self.rid
@@ -566,11 +870,15 @@ class Storage:
         return q
 
     # --- copia nella cartella
-    def _stage(self, d, commit):
-        """Copia completa della versione in .orchestrator-update; restituisce le impronte."""
+    def _stage(self, d, commit, ex=None):
+        """Copia completa della versione in .orchestrator-update; restituisce le impronte.
+
+        I file esclusi (stesso insieme del rilevamento) non vengono preparati, quindi mai scritti."""
+        ex = ex or self.exclusions(commit)
         g = self.ctx.pipeline.git('_integration')
         _rmtree(self.staging)
-        _mkdirs(self.staging)
+        self.require_folder()
+        os.mkdir(_fs(self.staging))  # mai ricreare la cartella di progetto se nel frattempo è sparita
         self.work.mkdir(parents=True, exist_ok=True)
         tar = self.work / 'export.tar'
         g.run(d, *GIT_OPTS, 'archive', '--format=tar', '-o', str(tar), commit)
@@ -582,23 +890,31 @@ class Storage:
                         or (os.name == 'nt' and ':' in rel)):
                     continue
                 rel = _key(rel)
-                if is_excluded(rel, self.extra_excluded()):
+                if ex.excluded(rel):
                     continue
                 data = tf.extractfile(m).read()
+                if ex.shortcut(rel, data):
+                    continue
                 _write(self.staging / rel, data, m.mode & 0o111)
                 files[rel] = hashlib.sha256(data).hexdigest()
         tar.unlink()
         return files
 
-    def _apply(self, st, recovered=False, discard=None):
+    def _apply(self, st, recovered=False, discard=None, ex=None):
         j = st['journal']
+        ex = ex or self.exclusions(j['commit'])
         if recovered:
             d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
-            staged = self._stage(d, j['commit'])
+            staged = self._stage(d, j['commit'], ex)
             if staged != j['new']:
-                raise StorageError('Interrupted update: the prepared copy differs from the journal')
+                # Esclusioni cambiate fra interruzione e ripresa: vale la copia appena preparata. Ogni file
+                # viene comunque sostituito solo se ha l'impronta vecchia o già quella nuova.
+                j['new'] = staged
+                self.save(st)
+        self.require_folder()
         old, new = j['old'], j['new']
         skipped = []
+        failed = {}  # errori di scrittura del motore: non sono modifiche dell'utente
         for rel in sorted(new):
             dest = self.project_dir / rel
             cur = file_hash(dest)
@@ -610,11 +926,13 @@ class Storage:
             try:
                 os.makedirs(os.path.dirname(_fs(dest)), exist_ok=True)
                 _replace(_fs(self.staging / rel), _fs(dest))
-            except PermissionError as ex:
-                raise StorageBusy(f'{rel}: {ex}')
-            except OSError:
-                skipped.append(rel)
+            except PermissionError as err:
+                raise StorageBusy(f'{rel}: {err}')
+            except OSError as err:
+                failed[rel] = err
         for rel in sorted(set(old) - set(new)):
+            if ex.excluded(rel):
+                continue  # ora escluso: resta nella cartella, mai cancellato
             dest = self.project_dir / rel
             cur = file_hash(dest)
             if cur is None:
@@ -624,16 +942,33 @@ class Storage:
                 continue
             try:
                 os.unlink(_fs(dest))
-            except PermissionError as ex:
-                raise StorageBusy(f'{rel}: {ex}')
+            except PermissionError as err:
+                raise StorageBusy(f'{rel}: {err}')
+            except OSError as err:
+                failed[rel] = err
+                continue
             _remove_empty_parents(self.project_dir, rel)
-        st['exported'] = {'commit': j['commit'], 'files': new}
+        files = dict(new)
+        for rel in failed:
+            # La cartella ha ancora la versione precedente: l'impronta registrata resta quella.
+            if rel in old:
+                files[rel] = old[rel]
+            else:
+                files.pop(rel, None)
+        st['exported'] = {'commit': j['commit'], 'files': files}
+        if failed:
+            st['exported']['incomplete'] = True  # al giro dopo si riprova la stessa versione
         st['journal'] = None
         st['updated_at'] = iso(self.ctx.clock.now())
         if skipped:
             st['rescan'] = True
         self.save(st)
         _rmtree(self.staging)
+        if failed:
+            first = sorted(failed)[0]
+            raise StorageError(
+                f'{len(failed)} file(s) could not be written in the project folder and keep the previous '
+                f'version; Orchestrator will try again. First: {first}: {failed[first]}')
         sha = j['commit']
         if discard is not None:
             self.ctx.log.warn('STORAGE', f'Changes set aside in {discard}', event='storage_discard')
@@ -645,7 +980,7 @@ class Storage:
         self._backup()
 
     def _backup(self):
-        if self.mode != 'gdrive':
+        if self.mode != 'gdrive' or not self.available():
             return
         try:
             _mkdirs(self.backup_dir)
@@ -675,9 +1010,11 @@ class Storage:
         if ch.get('question') != q['id'] or st.get('decision'):
             return
         if choice == 'pause':
+            # Prima la pausa (persistita), poi si chiude la domanda: uno spegnimento in mezzo non la perde.
+            self.ctx.svc.update(paused=True, paused_by=who, storage_paused=True)
+            self.ctx.save_svc()
             st['changes'] = None
             self.save(st)
-            self.ctx.svc.update(paused=True, paused_by=who, storage_paused=True)
             self.ctx.log.warn('STORAGE', f'Work paused by {who}; project folder left as it is', event='storage_pause')
             return
         st['decision'] = {'choice': choice, 'by': who, 'question': q['id'], 'at': iso(self.ctx.clock.now())}
@@ -692,12 +1029,14 @@ class Storage:
     def _discard(self, st):
         d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
         exported = st['exported']
+        ex = self.exclusions(exported['commit'])
         if exported['commit'] is None:
             staged = {}
             _rmtree(self.staging)
         else:
-            staged = self._stage(d, exported['commit'])
-        changes = self.changes(st)
+            staged = self._stage(d, exported['commit'], ex)
+        self._ex = ex
+        changes = self.changes(st)  # i file esclusi non vengono mai spostati
         aside = self.backup_dir / 'discarded' / stamp(self.ctx.clock.now())
         for rel in changes:
             src = self.project_dir / rel
@@ -721,7 +1060,7 @@ class Storage:
             _rmtree(self.staging)
             self.ctx.log.warn('STORAGE', f'Changes set aside in {aside}', event='storage_discard')
             return
-        self._apply(st, discard=aside)
+        self._apply(st, discard=aside, ex=ex)
 
     def _import(self, st):
         p = self.ctx.pipeline
@@ -735,14 +1074,15 @@ class Storage:
             raise StorageError('The project history changed outside Orchestrator; import postponed')
         exported = st['exported']
         base = exported['commit'] or head
-        changes = self.changes(st)
+        ex = self._ex = self.exclusions(head)
+        changes = self.changes(st)  # nessun file escluso entra mai nella storia
         who = st['decision']['by']
         _rmtree(self.work)
         self.work.mkdir(parents=True)
         repo = self.work / 'import'
         gi.run(self.work, 'clone', '-q', '--no-checkout', str(d), str(repo))
         gi.run(repo, *GIT_OPTS, 'checkout', '-q', '--detach', base)
-        files = dict(exported['files'])
+        files = ex.keep(exported['files'])
         for rel in changes:
             h = file_hash(self.project_dir / rel)
             target = repo / rel

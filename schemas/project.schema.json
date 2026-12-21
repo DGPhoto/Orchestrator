@@ -357,7 +357,8 @@
         "repository": {"type": "string", "description": "Repository id; default: the only configured repository."},
         "branch": {"type": "string", "description": "Integration branch copied to the folder; default: the first one (local/gdrive default branch: main)."},
         "backup_keep": {"type": "integer", "minimum": 1, "default": 5, "description": "gdrive: history backups kept in .orchestrator-backup."},
-        "scan_seconds": {"type": "number", "minimum": 0, "default": 300, "description": "How often the folder is checked for changes made by hand."}
+        "scan_seconds": {"type": "number", "minimum": 0, "default": 300, "description": "How often the folder is checked for changes made by hand."},
+        "ignore": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Extra patterns in .gitignore syntax. Matching files are never reported as changed by hand, never imported into the history, never overwritten or deleted in the project folder. They add to the built-in list (system, lock, temporary and cache files) and to the .gitignore of the project folder and of the repository."}
       }
     }
   },

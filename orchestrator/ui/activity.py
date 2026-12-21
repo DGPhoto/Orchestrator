@@ -91,6 +91,8 @@ CATALOG = {
     'storage_no_drive': ('WARN', 'The project folder is not in Google Drive.'),
     'storage_pause': ('WARN', 'Work is paused. The project folder was left as it is.'),
     'storage_ready': ('INFO', 'The project folder is ready.'),
+    'storage_unavailable': ('WARN', 'The project folder is not available (for example Google Drive is not running '
+                                    'or a disk is disconnected). Nothing was changed. Will check again.'),
     'storage_recovered': ('OK', 'An interrupted update of the project folder was completed.'),
     'storage_updated': ('OK', 'The project folder now has the latest approved version.'),
     'task_initialized': ('INFO', 'The task is ready for work.'),
