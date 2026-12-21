@@ -3,11 +3,12 @@
   orch start [--no-log-window] [--approve-plan]   orch stop [--now] [--wait SECONDS]
   orch pause | resume | status | questions | doctor | version | help
   orch log [--lines N] [--no-follow]              orch answer Q-007 "text" | --file FILE
-  orch menu | new-project                         (available in a later version)
+  orch menu                                       numbered menu (also: orch alone, in a terminal)
+  orch new-project                                (available in a later version)
 
 Every command works on the default project saved in the user settings, or on the
 folder given with ``--instance``. The engine commands of version 3 stay unchanged.
-Processes, windows, PATH lookups, clock and streams come from ``System`` so tests
+Processes, windows, PATH lookups, clock and streams (input too) come from ``System`` so tests
 never start a real engine, terminal or AI assistant.
 """
 import argparse
@@ -43,7 +44,7 @@ class System:
 
     def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
-                 open_window=None, pid_alive=None, tz=None, engine=None):
+                 open_window=None, pid_alive=None, tz=None, engine=None, stdin=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -56,6 +57,7 @@ class System:
         self.version_info = version_info or sys.version_info
         self.stdout = stdout or sys.stdout
         self.stderr = stderr or sys.stderr
+        self.stdin = sys.stdin if stdin is None else stdin
         self.open_window = open_window or platform_open.open_log_window
         self.pid_alive = pid_alive or _pid_alive
         self.tz = tz
@@ -623,7 +625,7 @@ HELP = """Orchestrator commands:
   orch questions      Show the questions waiting for your answer
   orch answer Q-007 "your answer"
   orch doctor         Check this computer and tell how to fix problems
-  orch menu           Menu with numbered choices (coming in a later version)
+  orch menu           Menu with numbered choices (also: orch with nothing after it)
   orch new-project    Create a new project (coming in a later version)
   orch version        Show the version
   orch help           Show this help
@@ -648,14 +650,20 @@ def not_available(feature):
     return command
 
 
-# Later versions plug the menu and the project wizard in here.
+def cmd_menu(a, ctx):
+    from .menu import cmd_menu as run_menu
+    return run_menu(a, ctx)
+
+
+# The project wizard (V06) plugs in here.
 COMMANDS = {
     'start': cmd_start, 'stop': cmd_stop, 'pause': cmd_pause, 'resume': cmd_resume, 'status': cmd_status,
     'log': cmd_log, 'questions': cmd_questions, 'answer': cmd_answer, 'doctor': cmd_doctor,
     'version': cmd_version, 'help': cmd_help,
-    'menu': not_available('The menu'), 'new-project': not_available('Creating a new project'),
+    'menu': cmd_menu, 'new-project': not_available('Creating a new project'),
 }
-DEFAULT_COMMAND = 'help'
+DEFAULT_COMMAND = 'help'    # orch alone when nobody is typing (scripts, pipes)
+INTERACTIVE_COMMAND = 'menu'
 
 
 def parser():
@@ -690,7 +698,13 @@ def parser():
 def main(argv=None, ctx=None):
     ctx = ctx or System()
     a = parser().parse_args(sys.argv[1:] if argv is None else argv)
-    name = 'help' if a.help else (a.cmd or DEFAULT_COMMAND)
+    if a.help:
+        name = 'help'
+    elif a.cmd:
+        name = a.cmd
+    else:
+        from .menu import interactive
+        name = INTERACTIVE_COMMAND if interactive(ctx) else DEFAULT_COMMAND
     try:
         return COMMANDS[name](a, ctx)
     except Stop as ex:

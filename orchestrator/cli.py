@@ -18,6 +18,8 @@
   python -m orchestrator --instance DIR migrate-v2 --v2-home DIR [--apply --confirm-v2-stopped] [--as ID]
   python -m orchestrator orch [--instance DIR] start|stop|pause|resume|status|log|questions|answer|doctor|...
       (comandi semplici dei lanciatori orch / orch.cmd: vedi orchestrator/ui/commands.py)
+  python -m orchestrator orch [--instance DIR] [menu]
+      (senza comando, in un terminale, apre il menu numerato: vedi orchestrator/ui/menu.py)
 
 I comandi di modifica non scrivono lo stato: depositano una richiesta in control/inbox che il servizio
 valida, applica al primo punto sicuro e registra. Se il servizio è fermo, la richiesta resta in coda.

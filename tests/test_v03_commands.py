@@ -93,8 +93,8 @@ class Simple(V03Case):
                          'menu', 'new-project', 'version', 'help', '--no-log-window', '--lines N', 'Ctrl+C'):
                 self.assertIn(name, self.text)
 
-    def test_menu_and_new_project_are_reserved(self):
-        for name in ('menu', 'new-project'):
+    def test_new_project_is_reserved(self):
+        for name in ('new-project',):
             self.assertIn(name, commands.COMMANDS)
             self.assertEqual(self.orch_default(name), 2)
             self.assertIn('not available in this version yet', self.text)
