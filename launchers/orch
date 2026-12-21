@@ -1,0 +1,38 @@
+#!/bin/sh
+# Orchestrator launcher for Linux and macOS: orch start | stop | status | log | doctor | help ...
+# Works from the engine folder or from its launchers/ subfolder, also through a symbolic link.
+
+self=$0
+while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case $target in
+        /*) self=$target ;;
+        *) self=$(dirname -- "$self")/$target ;;
+    esac
+done
+here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+if [ -f "$here/orchestrator/__init__.py" ]; then
+    engine=$here
+else
+    engine=$(CDPATH= cd -- "$here/.." && pwd)
+fi
+
+python=
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        python=$candidate
+        break
+    fi
+done
+if [ -z "$python" ]; then
+    echo "Python is not installed. Download it from https://www.python.org/downloads/ and try again." >&2
+    exit 1
+fi
+if ! "$python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
+    echo "Orchestrator needs Python 3.10 or newer. Download it from https://www.python.org/downloads/" >&2
+    exit 1
+fi
+
+PYTHONPATH="$engine${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+exec "$python" -m orchestrator orch "$@"
