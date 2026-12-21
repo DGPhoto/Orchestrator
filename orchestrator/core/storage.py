@@ -53,6 +53,14 @@ CHOICES = {
     'pause': ('3', 'pause', 'pausa'),
 }
 OTHER = '<not a regular file>'
+# `orch questions` mostra i primi 800 caratteri della domanda, la notifica i primi 300.
+QUESTION_CHARS = 800
+NOTICE_CHARS = 300
+SHOWN_PATH_CHARS = 80
+SHOWN_FOLDER_CHARS = 60
+CHOICE_LINES = ('1 import: keep my changes as a new version (saved without a review)\n'
+                '2 discard: restore the approved version, a copy of my changes is kept\n'
+                '3 pause: leave everything as it is and pause all work')
 # Predefiniti, sintassi .gitignore (documentati in docs/V4-V05.md). Mai copiati, importati, cancellati,
 # sovrascritti o segnalati come modifiche a mano. I `.gitignore` e `storage.ignore` li estendono (anche `!`).
 DEFAULT_IGNORE = r"""
@@ -252,6 +260,10 @@ def _fs(path):
 def _key(rel):
     rel = rel.replace('\\', '/')
     return unicodedata.normalize('NFC', rel) if sys.platform == 'darwin' else rel
+
+
+def _link_key(rel):
+    return _key(rel).casefold() if _ICASE else _key(rel)
 
 
 def _glob_regex(pat):
@@ -512,6 +524,25 @@ def parse_choice(text):
         if first in words:
             return choice
     return None
+
+
+def _shorten(text, limit):
+    """Conserva la fine: in un percorso è la parte che dice di quale file si tratta."""
+    return text if len(text) <= limit else '...' + text[3 - limit:]
+
+
+def list_paths(paths, limit, most=20, sep=', ', path_chars=SHOWN_PATH_CHARS):
+    """Elenco leggibile entro `limit` caratteri; almeno un percorso compare sempre."""
+    text = ''
+    names = []
+    for i, path in enumerate(paths[:most]):
+        names.append(_shorten(path, path_chars))
+        rest = len(paths) - i - 1
+        candidate = sep.join(names) + (f' and {rest} more' if rest else '')
+        if text and len(candidate) > limit:
+            break
+        text = candidate
+    return text
 
 
 # ------------------------------------------------------------------ gestione
@@ -832,41 +863,51 @@ class Storage:
         self.save(st)
         return None
 
-    def _ask(self, st, paths, conflict=False):
-        shown = ', '.join(paths[:20]) + (f' and {len(paths) - 20} more' if len(paths) > 20 else '')
-        if conflict:
-            problem = (f'Your changes in the project folder {self.project_dir} could not be combined with the latest '
-                       f'approved version, because both changed the same parts: {shown}. Nothing was overwritten.')
-        else:
-            problem = (f'Some files in the project folder {self.project_dir} were changed by hand: {shown}. '
-                       'Nothing was overwritten. Choose what to do.')
-        recommendation = 'Choose 1 if you made these changes on purpose. Answer with the number or the word.'
+    def _ask(self, st, paths, reason='changed', shown=None):
+        """Domanda con tre scelte. Fatto, avviso e scelte precedono l'elenco dei file, che si accorcia:
+        `orch questions` e le notifiche mostrano solo l'inizio del testo."""
+        fact, label, recommendation = {
+            'changed': ('Files in the project folder were changed by hand. Nothing was overwritten.', 'Files',
+                        'Choose 1 if you made these changes on purpose.'),
+            'conflict': ('Your changes in the project folder could not be combined with the latest approved version: '
+                         'both changed the same parts. Nothing was overwritten.', 'Files you changed',
+                         'Choose 2 to continue with the approved version. A copy of your changes is kept, so you '
+                         'can add them again afterwards.'),
+            'link': ('Your changes could not be saved: the project has a link with the same name as one of your '
+                     'folders. Nothing was overwritten. Rename that folder before choosing 1.', 'Files in that folder',
+                     'Rename the folder that contains these files, then choose 1.'),
+        }[reason]
         missing = [p for p in paths if file_hash(self.project_dir / p) is None]
         total = len(st['exported']['files'])
         if missing and len(missing) >= max(3, (total + 1) // 2):
             # Molti file spariti insieme: più probabile una cartella non ancora sincronizzata che una scelta.
-            problem += (f' Warning: {len(missing)} of the {total} files of the project are missing from the folder. '
-                        'If the folder is not fully available (for example Google Drive is still syncing or a '
-                        'disk is disconnected), do not choose 1: choosing 1 would delete these files from the '
-                        'project as well.')
-            recommendation = ('Choose 3 and check the folder first, unless you deleted these files on purpose. '
-                              'Answer with the number or the word.')
+            fact += (f'\nWarning: do not choose 1 if files are missing by mistake (Google Drive still syncing, disk '
+                     f'disconnected). {len(missing)} of the {total} project files are missing and choosing 1 would '
+                     'delete them from the project as well.')
+            recommendation = 'Choose 3 and check the folder first, unless you deleted these files on purpose.'
+        shown = shown or paths
+        head = f'{fact}\nChoose what to do:\n{CHOICE_LINES}\n{label}: '
+        tail = f'\nFolder: {_shorten(str(self.project_dir), SHOWN_FOLDER_CHARS)}'
+        problem = head + list_paths(shown, QUESTION_CHARS - len(head) - len(tail)) + tail
         q, new = self.ctx.questions.ask(
             task=None, recipient=self.ctx.config.route_question('technical'), kind='storage_changes',
             problem=problem,
-            alternatives=['1 import: keep my changes and save them as a new version',
-                          f'2 discard: restore the approved version (a copy of my changes is kept in {BACKUP_DIR}/discarded)',
-                          '3 pause: leave everything as it is and pause all work'],
-            recommendation=recommendation,
-            consequences='The project folder is not updated until you answer. Other work continues.',
+            context=f'Project folder: {self.project_dir}\nFiles:\n'
+                    + list_paths(shown, 3000, most=500, sep='\n', path_chars=1000),
+            # Stesso testo delle righe nella domanda: `orch questions` non le ripete.
+            alternatives=CHOICE_LINES.split('\n'),
+            recommendation=recommendation + ' Answer with the number or the word.',
+            consequences='The project folder is not updated until you answer. Other work continues. '
+                         f'With 2, a copy of your changes is kept in {BACKUP_DIR}/discarded.',
             category='technical')
         q['storage'] = self.rid
         self.ctx.questions.save()
         st['changes'] = {'question': q['id'], 'paths': paths[:500], 'since': iso(self.ctx.clock.now())}
         self.save(st)
         if new:
-            self.ctx.log.warn('STORAGE', problem, event='storage_changes', question=q['id'])
-            self.ctx.notify('question', f"q:{q['id']}", f"{q['id']}: {problem[:300]}")
+            line = problem.replace('\n', ' ')
+            self.ctx.log.warn('STORAGE', line, event='storage_changes', question=q['id'])
+            self.ctx.notify('question', f"q:{q['id']}", f"{q['id']}: {line[:NOTICE_CHARS]}")
         return q
 
     # --- copia nella cartella
@@ -1077,6 +1118,14 @@ class Storage:
         ex = self._ex = self.exclusions(head)
         changes = self.changes(st)  # nessun file escluso entra mai nella storia
         who = st['decision']['by']
+        # I collegamenti della storia non arrivano nella cartella: un file dell'utente può averne il nome.
+        # Si leggono da Git: su Windows il checkout può crearli come file normali.
+        links = {_link_key(x): x for x in self._links(gi, d, base)}
+        blocked = [rel for rel in changes
+                   if any(_link_key(x.as_posix()) in links for x in PurePosixPath(rel).parents)]
+        if blocked:
+            # Scrivere lì modificherebbe la destinazione del collegamento: nessuna importazione parziale.
+            return self._ask_again(st, changes, 'link', blocked)
         _rmtree(self.work)
         self.work.mkdir(parents=True)
         repo = self.work / 'import'
@@ -1092,6 +1141,11 @@ class Storage:
                     os.unlink(_fs(target))
             else:
                 data = _read(self.project_dir / rel)
+                link = links.get(_link_key(rel))
+                if link is not None:
+                    # Il file dell'utente prende il posto del collegamento, mai della sua destinazione.
+                    gi.run(repo, 'update-index', '--force-remove', '--', link)
+                    os.unlink(_fs(repo / link))
                 _write(target, data)
                 files[rel] = hashlib.sha256(data).hexdigest()
         gi.run(repo, *GIT_OPTS, 'add', '-A', '-f')
@@ -1106,12 +1160,7 @@ class Storage:
             if r != 0:
                 gi.run(repo, 'merge', '--abort', check=False)
                 _rmtree(self.work)
-                st['decision'] = None
-                st['changes'] = None
-                self.save(st)
-                self._ask(st, changes, conflict=True)
-                self.ctx.log.warn('STORAGE', 'Import conflict', event='storage_conflict')
-                return
+                return self._ask_again(st, changes, 'conflict')
         merged = gi.sha(repo)
         gi.run(repo, 'branch', '-f', '_storage_import', merged)
         if merged != head:
@@ -1122,6 +1171,18 @@ class Storage:
         if merged != head:
             gi.run(d, 'merge', '-q', '--ff-only', merged)
         self._resume_import(st, rc)
+
+    def _ask_again(self, st, changes, reason, shown=None):
+        st['decision'] = None
+        st['changes'] = None
+        self.save(st)
+        self._ask(st, changes, reason, shown)
+        self.ctx.log.warn('STORAGE', f'Import not possible: {reason}', event='storage_conflict')
+
+    @staticmethod
+    def _links(gi, d, commit):
+        rows = (row.partition('\t') for row in gi.run(d, 'ls-tree', '-r', '-z', commit).split('\0'))
+        return [name for meta, _, name in rows if meta.startswith('120000 ')]
 
     def _resume_import(self, st, rc=None):
         p = self.ctx.pipeline

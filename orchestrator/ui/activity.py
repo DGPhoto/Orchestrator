@@ -82,7 +82,8 @@ CATALOG = {
     'storage_backup': ('INFO', 'A backup of the project history was saved in the project folder.'),
     'storage_backup_failed': ('WARN', 'The backup of the project history could not be saved. Will try again.'),
     'storage_busy': ('WARN', 'Some files in the project folder are in use. Will try again.'),
-    'storage_changes': ('QUESTION', 'Files in the project folder were changed by hand. Nothing was overwritten.'),
+    'storage_changes': ('QUESTION', 'Files in the project folder were changed by hand. Nothing was overwritten. '
+                                    'See the choices with: orch questions.'),
     'storage_conflict': ('WARN', 'Your changes could not be combined with the latest version.'),
     'storage_discard': ('WARN', 'Your changes were set aside in .orchestrator-backup and the approved version was restored.'),
     'storage_error': ('ERROR', 'The project folder could not be updated. Will try again.'),

@@ -36,6 +36,20 @@ class Questions(V03Case):
         self.assertIn('Answer with: orch answer Q-007 "your answer"', self.text)
         self.assertNotIn('Q-001', self.text)
 
+    def test_questions_show_the_choices(self):
+        path = self.instance / 'questions' / 'questions.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['items'][0]['alternatives'] = ['Blue: calm', 'Red: loud']
+        data['items'].append({'id': 'Q-008', 'status': 'open', 'problem': 'Pick:\nA: first\nB: second',
+                              'alternatives': ['A: first', 'B: second'], 'recipient': 'human'})
+        path.write_text(json.dumps(data), encoding='utf-8')
+        self.assertEqual(self.orch('questions'), 0)
+        self.assertIn('   Please choose.\n   Choices:\n   - Blue: calm\n   - Red: loud\n   Suggested answer: Blue',
+                      self.text)
+        # Scelte già scritte nella domanda: non ripetute.
+        self.assertEqual(self.text.count('A: first'), 1)
+        self.assertEqual(self.text.count('Choices:'), 1)
+
     def test_no_questions(self):
         (self.instance / 'questions' / 'questions.json').unlink()
         self.assertEqual(self.orch('questions'), 0)

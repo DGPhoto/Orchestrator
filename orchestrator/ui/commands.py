@@ -325,7 +325,14 @@ def cmd_questions(a, ctx):
         about = f"Task {q['task']}" if q.get('task') else 'General'
         ctx.write('')
         ctx.write(f"{q.get('id')}  {about}  (asked {_when(q.get('created'), ctx)})", 'QUESTION')
-        ctx.write('   ' + str(q.get('problem') or '')[:800].replace('\n', '\n   '))
+        problem = str(q.get('problem') or '')[:800]
+        ctx.write('   ' + problem.replace('\n', '\n   '))
+        # Le scelte già scritte nel testo della domanda non si ripetono.
+        choices = [str(c)[:300] for c in (q.get('alternatives') or []) if str(c).strip() and str(c) not in problem]
+        if choices:
+            ctx.write('   Choices:')
+            for choice in choices[:10]:
+                ctx.write('   - ' + choice.replace('\n', ' '))
         if q.get('recommendation'):
             ctx.write('   Suggested answer: ' + str(q['recommendation'])[:400])
         ctx.write(f'   Answer with: orch answer {q.get("id")} "your answer"')
