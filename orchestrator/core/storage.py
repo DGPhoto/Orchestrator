@@ -1177,7 +1177,10 @@ class Storage:
         st['changes'] = None
         self.save(st)
         self._ask(st, changes, reason, shown)
-        self.ctx.log.warn('STORAGE', f'Import not possible: {reason}', event='storage_conflict')
+        if reason == 'link':
+            self.ctx.log.warn('STORAGE', 'Import not possible: link', event='storage_link')
+        else:
+            self.ctx.log.warn('STORAGE', f'Import not possible: {reason}', event='storage_conflict')
 
     @staticmethod
     def _links(gi, d, commit):

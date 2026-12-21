@@ -85,6 +85,8 @@ CATALOG = {
     'storage_changes': ('QUESTION', 'Files in the project folder were changed by hand. Nothing was overwritten. '
                                     'See the choices with: orch questions.'),
     'storage_conflict': ('WARN', 'Your changes could not be combined with the latest version.'),
+    'storage_link': ('WARN', 'Your changes were not saved: a folder has the same name as a link in the project. '
+                             'See what to do with: orch questions.'),
     'storage_discard': ('WARN', 'Your changes were set aside in .orchestrator-backup and the approved version was restored.'),
     'storage_error': ('ERROR', 'The project folder could not be updated. Will try again.'),
     'storage_import': ('OK', 'Your changes in the project folder were saved as a new version.'),

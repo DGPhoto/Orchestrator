@@ -200,6 +200,10 @@ class LinksInHistory(Env):
         self.assertEqual((self.pdir / 'linked' / 'keep.txt').read_text(encoding='utf-8'), 'mine\n')
         errors = [r for r in read_events(self.instance / 'logs') if r.get('event') == 'storage_error']
         self.assertEqual(errors, [])
+        events = [r for r in read_events(self.instance / 'logs') if r.get('event') in ('storage_link', 'storage_conflict')]
+        self.assertEqual([r['event'] for r in events], ['storage_link'])  # non un falso "conflitto"
+        self.assertEqual(describe(events[0])[0], 'WARN')
+        self.assertIn('same name as a link', describe(events[0])[1])
         # Rinominata la cartella, la scelta 1 riesce.
         (self.pdir / 'linked').rename(self.pdir / 'my linked')
         self.choose_import()
