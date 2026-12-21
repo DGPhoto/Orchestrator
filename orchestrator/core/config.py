@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from .util import OrchestratorError, safe_name
+from . import storage as _storage
 
 
 class ConfigError(OrchestratorError):
@@ -104,6 +105,8 @@ class ProjectConfig:
         self.raw = data
         self.root = Path(root)
         self.data = _merge(DEFAULTS, data)
+        # V05: senza `storage` nulla cambia; con local/gdrive il remoto è la copia locale dell'istanza.
+        self.storage_errors = _storage.apply_defaults(self.data, self.root)
         governance = self.data['governance']
         if governance['humans'] == {}:
             governance['humans'] = {'human': {'roles': ['operator']}}
@@ -208,7 +211,7 @@ class ProjectConfig:
     # --- validazione
     def validate(self):
         d = self.data
-        errors = []
+        errors = list(getattr(self, 'storage_errors', []))
         monitoring = d['monitoring']
         if not isinstance(monitoring, dict):
             errors.append('monitoring: oggetto richiesto')

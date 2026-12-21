@@ -6,7 +6,6 @@
   "required": [
     "schema_version",
     "project",
-    "repositories",
     "agents",
     "roles"
   ],
@@ -35,10 +34,7 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": [
-          "url",
-          "integration_branches"
-        ],
+        "description": "url and integration_branches are required, except with storage.mode local/gdrive (url must be omitted; integration_branches defaults to {\"main\": {}}).",
         "properties": {
           "url": {
             "type": "string"
@@ -350,6 +346,26 @@
     },
     "scheduling": {
       "type": "object"
+    },
+    "storage": {
+      "type": "object",
+      "description": "V05. Absent: 3.x behaviour. github: the repository url is the remote; local/gdrive: the remote is a local copy inside the instance (storage/<repository>.git), created by the engine, and repositories.<id>.url must be omitted.",
+      "required": ["mode"],
+      "properties": {
+        "mode": {"enum": ["github", "gdrive", "local"]},
+        "project_dir": {"type": "string", "minLength": 1, "description": "Project folder with the latest approved version as normal files (no .git). Required for local; optional for gdrive (default: <Google Drive>/<project name>) and github (no folder copy if absent). Relative paths are relative to the instance."},
+        "repository": {"type": "string", "description": "Repository id; default: the only configured repository."},
+        "branch": {"type": "string", "description": "Integration branch copied to the folder; default: the first one (local/gdrive default branch: main)."},
+        "backup_keep": {"type": "integer", "minimum": 1, "default": 5, "description": "gdrive: history backups kept in .orchestrator-backup."},
+        "scan_seconds": {"type": "number", "minimum": 0, "default": 300, "description": "How often the folder is checked for changes made by hand."}
+      }
     }
+  },
+  "if": {
+    "required": ["storage"],
+    "properties": {"storage": {"required": ["mode"], "properties": {"mode": {"enum": ["gdrive", "local"]}}}}
+  },
+  "else": {
+    "required": ["repositories"]
   }
 }

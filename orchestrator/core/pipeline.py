@@ -226,7 +226,7 @@ class Pipeline:
                 else:
                     if rec and rec.get('head') and rec['head'] != remote:
                         raise BranchQuarantine(rid, branch, f'{branch}: remoto {remote[:12]} diverso dalla testa registrata {rec["head"][:12]}')
-                    g.switch_verified(pre, branch, remote, track=f'origin/{branch}')
+                    g.adopt_or_switch(pre, branch, remote, track=f'origin/{branch}')
                     head = remote
                 d.parent.mkdir(parents=True, exist_ok=True)
                 pre.rename(d)

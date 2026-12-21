@@ -28,6 +28,7 @@ from .procs import (ProcessRegistryError, confirm_ended, process_scope, residual
 from .reports import dashboard_html, progress_md, write_tolerant
 from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
                        TEMPORARILY_UNAVAILABLE, Services)
+from .storage import Storage, StorageError, parse_choice
 from .state import (BLOCKED_DEPENDENCY, BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, PENDING, READY,
                     RUNNING_STATUS, STEP_DEVELOP, STEP_INTEGRATE, STEP_PUBLISH, STEP_REVIEW, SUSPENDED,
                     SVC_DEGRADED, SVC_IDLE, SVC_PAUSED, SVC_RUNNING, SVC_SAFE_MODE, SVC_STOPPED,
@@ -84,6 +85,7 @@ class Service:
         self.services = Services(self.store, self.clock, self.log)
         self.questions = Questions(self.instance, self.clock, self.config.project_id)
         self.pipeline = Pipeline(self)
+        self.storage = Storage(self)  # V05: inattivo senza `storage` in project.json
         self.inline = inline
         self.jobs = {}
         self.lock = threading.RLock()
@@ -460,6 +462,12 @@ class Service:
             self.refresh_process_holds(recover=True)
             with process_scope(self.process_registry, '_recovery'):
                 self.recover()
+            if self.storage.enabled:
+                try:
+                    with process_scope(self.process_registry, '_storage'):
+                        self.storage.prepare()
+                except (StorageError, OSError) as ex:
+                    raise StartupRefused(f'Project folder: {ex}')
             if self.plan is not None:
                 self.verify_installed_plan()
             elif self.svc.get('plan'):
@@ -634,6 +642,8 @@ class Service:
             except (OrchestratorError, OSError, ValueError, TypeError) as ex:
                 self.enter_safe_mode(str(ex))
             else:
+                if self.storage.ready:
+                    self.storage.sync()
                 if self._reload_config():
                     self.dispatch()
         self.drain_accounting()
@@ -1249,6 +1259,8 @@ class Service:
         if cmd == 'resume':
             need(op)
             self.svc.update(paused=False, paused_by=None)
+            self.svc.pop('storage_paused', None)
+            self.storage.resumed()
             return {'ok': True}
         if cmd == 'stop':
             need(op)
@@ -1362,6 +1374,8 @@ class Service:
             return {'ok': False, 'error': f"domanda già {q['status']}"}
         if not (self.config.human_has_role(who, q['recipient']) or who == q['recipient'] or self.config.is_operator(who)):
             return {'ok': False, 'error': f"{who!r} cannot answer this question. Use --as with the recipient ({q['recipient']}), an identity with that role, or an operator."}
+        if q.get('storage') and parse_choice(a.get('text')) is None:
+            return {'ok': False, 'error': 'Answer with 1 (import my changes), 2 (discard my changes) or 3 (pause).'}
         affected = set(q.get('blocked_tasks') or [])
         if q.get('kind') == 'process_recovery' or self._unknown_processes or any(self.task(tid) and self.process_conflict(self.task(tid)) for tid in affected):
             return {'ok': False, 'error': 'Processi da riconciliare prima della risposta'}
@@ -1387,6 +1401,8 @@ class Service:
             self.services.retry_now(q['service'])
         if q.get('quarantine') and a.get('lift_quarantine'):
             (self.svc.get('quarantined') or {}).pop(q['quarantine'], None)
+        if q.get('storage') and self.storage.ready:
+            self.storage.record_decision(q, parse_choice(a['text']), who)
         resumed = []
         for tid in q.get('blocked_tasks') or []:
             t = self.store.task(tid)

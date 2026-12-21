@@ -183,6 +183,16 @@ class Git:
         except (IntegrityError, GitError) as ex:
             raise IntegrityError(f'{ex}; switch: {self._evidence(switched)}') from ex
 
+    def adopt_or_switch(self, cwd, branch, expected_sha, track):
+        """A fresh clone may already be on `branch` (the remote's default, e.g. a local origin
+        created by V05 storage). Adopt it only if branch AND commit match; otherwise switch."""
+        current = self._run_result(cwd, 'branch', '--show-current', check=False)
+        if current.returncode or current.timed_out or current.stdout.strip() != branch:
+            return self.switch_verified(cwd, branch, expected_sha, track=track)
+        head = self._run_result(cwd, 'rev-parse', 'HEAD', check=False)
+        if head.returncode or head.timed_out or head.stdout.strip() != expected_sha:
+            raise IntegrityError(f'HEAD inatteso in {cwd}: atteso {expected_sha}; {self._evidence(head)}')
+
     def remote_url(self, cwd):
         return self.run(cwd, 'remote', 'get-url', 'origin')
 
