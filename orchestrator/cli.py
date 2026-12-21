@@ -1,21 +1,21 @@
 """Interfaccia operativa.
 
-  python -m orchestrator --instance DIR start [--approve-plan --as ID]
-  python -m orchestrator --instance DIR supervise [--approve-plan --as ID]
+  python -m orchestrator --instance DIR start [--approve-plan] [--as ID]
+  python -m orchestrator --instance DIR supervise [--approve-plan] [--as ID]
   python -m orchestrator --instance DIR status | progress | questions [--all] | services
   python -m orchestrator --instance DIR logs [--follow] [--task T] [--agent A] [--level warning] [--lines N]
-  python -m orchestrator --instance DIR pause|resume|stop [--now] --as ID
-  python -m orchestrator --instance DIR answer Q-001 --as ID (--text TESTO | --file F)
-  python -m orchestrator --instance DIR approve APPROVAL_ID --as ID [--note TESTO]
-  python -m orchestrator --instance DIR plan validate [FILE] | plan apply FILE --as ID --reason TESTO | plan status
-  python -m orchestrator --instance DIR scope add TASK PATH... --as ID --reason TESTO
-  python -m orchestrator --instance DIR task suspend|reactivate|redevelop TASK --as ID --reason TESTO
-  python -m orchestrator --instance DIR task priority TASK P2 --as ID --reason TESTO
-  python -m orchestrator --instance DIR task complete-manual TASK --as ID [--note TESTO]
-  python -m orchestrator --instance DIR budget set KEY VALUE --as ID
-  python -m orchestrator --instance DIR service enable|disable|retry SERVICE --as ID
-  python -m orchestrator --instance DIR integration accept REPO BRANCH --as ID
-  python -m orchestrator --instance DIR migrate-v2 --v2-home DIR [--apply --confirm-v2-stopped --as ID]
+  python -m orchestrator --instance DIR pause|resume|stop [--now] [--as ID]
+  python -m orchestrator --instance DIR answer Q-001 [--as ID] (--text TESTO | --file F)
+  python -m orchestrator --instance DIR approve APPROVAL_ID [--as ID] [--note TESTO]
+  python -m orchestrator --instance DIR plan validate [FILE] | plan apply FILE [--as ID] --reason TESTO | plan status
+  python -m orchestrator --instance DIR scope add TASK PATH... [--as ID] --reason TESTO
+  python -m orchestrator --instance DIR task suspend|reactivate|redevelop TASK [--as ID] --reason TESTO
+  python -m orchestrator --instance DIR task priority TASK P2 [--as ID] --reason TESTO
+  python -m orchestrator --instance DIR task complete-manual TASK [--as ID] [--note TESTO]
+  python -m orchestrator --instance DIR budget set KEY VALUE [--as ID]
+  python -m orchestrator --instance DIR service enable|disable|retry SERVICE [--as ID]
+  python -m orchestrator --instance DIR integration accept REPO BRANCH [--as ID]
+  python -m orchestrator --instance DIR migrate-v2 --v2-home DIR [--apply --confirm-v2-stopped] [--as ID]
 
 I comandi di modifica non scrivono lo stato: depositano una richiesta in control/inbox che il servizio
 valida, applica al primo punto sicuro e registra. Se il servizio è fermo, la richiesta resta in coda.
@@ -198,17 +198,17 @@ def main(argv=None):
     p.add_argument('--version', action='version', version=__version__)
     sub = p.add_subparsers(dest='cmd', required=True)
 
-    def who(sp, required=True):
-        sp.add_argument('--as', dest='who', required=required, help='identità dell\'operatore (governance.humans)')
+    def who(sp):
+        sp.add_argument('--as', dest='who', metavar='ID', help='Use this identity instead of governance.default_human or human.')
 
     sp = sub.add_parser('start')
     sp.add_argument('--recover-only', action='store_true')
     sp.add_argument('--managed-token', help=argparse.SUPPRESS)
     sp.add_argument('--approve-plan', action='store_true')
-    who(sp, False)
+    who(sp)
     sp = sub.add_parser('supervise')
     sp.add_argument('--approve-plan', action='store_true')
-    who(sp, False)
+    who(sp)
     sub.add_parser('status')
     sub.add_parser('progress')
     sp = sub.add_parser('questions')
@@ -242,7 +242,7 @@ def main(argv=None):
     sp.add_argument('file', nargs='?')
     sp.add_argument('--reason', default='')
     sp.add_argument('--expected-sha')
-    who(sp, False)
+    who(sp)
     sp = sub.add_parser('scope')
     sp.add_argument('action', choices=['add'])
     sp.add_argument('task')
@@ -275,7 +275,7 @@ def main(argv=None):
     sp.add_argument('action', choices=['list', 'reconcile'])
     sp.add_argument('--confirm-ended', dest='marker')
     sp.add_argument('--reason', default='')
-    who(sp, False)
+    who(sp)
     sp = sub.add_parser('answer-journal')
     sp.add_argument('action', choices=['retry', 'archive'])
     sp.add_argument('--reason', required=True)
@@ -287,14 +287,14 @@ def main(argv=None):
     sp.add_argument('--confirm-v2-stopped', action='store_true')
     sp.add_argument('--confirm-scope-change', action='store_true', help='accetta differenze di perimetro compatibili con il lavoro v2')
     sp.add_argument('--offline', action='store_true', help='non verificare il remoto (solo prove)')
-    who(sp, False)
+    who(sp)
     a = p.parse_args(argv)
     instance = Path(a.instance).resolve()
 
     try:
         if a.cmd in ('start', 'supervise'):
-            if a.approve_plan and not a.who:
-                p.error('--approve-plan richiede --as')
+            if a.approve_plan:
+                a.who = load_config(instance).resolve_human(a.who, 'plan_approvers')
             if a.cmd == 'supervise':
                 from .supervisor import supervise
                 return supervise(instance, a.approve_plan and a.who)
@@ -331,6 +331,23 @@ def main(argv=None):
             return cmd_services(instance)
         if a.cmd == 'logs':
             return cmd_logs(instance, a)
+        if a.cmd == 'migrate-v2':
+            if a.apply:
+                a.who = load_config(instance).resolve_human(a.who, 'plan_approvers')
+            from .migrate_v2 import migrate
+            return migrate(instance, Path(a.v2_home), Path(a.v2_plan) if a.v2_plan else None, a.apply, a.confirm_v2_stopped, a.who, a.offline, a.confirm_scope_change)
+        if a.cmd == 'plan' and a.plan_cmd != 'apply':
+            return cmd_plan(instance, a)
+        if a.cmd == 'processes' and a.action == 'list':
+            for rec in read_json(instance / 'state' / 'service.json', {}).get('process_holds', []):
+                print(f"{rec['marker']} · {rec.get('owner') or '?'} · {rec['reason']}")
+            return 0
+        group = 'operator_roles'
+        if a.cmd in ('plan', 'scope') or (a.cmd == 'task' and a.action in ('suspend', 'reactivate', 'priority')):
+            group = 'plan_approvers'
+        elif a.cmd in ('answer', 'approve'):
+            group = None  # The service checks the current question or approval.
+        a.who = load_config(instance).resolve_human(a.who, group)
         if a.cmd in ('pause', 'resume'):
             return send(instance, a.cmd, a.who, {})
         if a.cmd == 'stop':
@@ -343,8 +360,8 @@ def main(argv=None):
         if a.cmd == 'approve':
             return send(instance, 'approve', a.who, {'id': a.approval, 'note': a.note, 'task': a.task, 'stage': a.stage})
         if a.cmd == 'plan':
-            if a.plan_cmd == 'apply' and (not a.who or not a.reason or not a.file):
-                p.error('plan apply richiede FILE, --as e --reason')
+            if a.plan_cmd == 'apply' and (not a.reason or not a.file):
+                p.error('plan apply requires FILE and --reason')
             return cmd_plan(instance, a)
         if a.cmd == 'scope':
             return send(instance, 'scope-add', a.who, {'task': a.task, 'paths': a.paths, 'reason': a.reason})
@@ -367,18 +384,11 @@ def main(argv=None):
         if a.cmd == 'safe-mode-clear':
             return send(instance, 'safe-mode-clear', a.who, {})
         if a.cmd == 'processes':
-            if a.action == 'list':
-                for rec in read_json(instance / 'state' / 'service.json', {}).get('process_holds', []):
-                    print(f"{rec['marker']} · {rec.get('owner') or '?'} · {rec['reason']}")
-                return 0
-            if not a.who or (a.marker and not a.reason.strip()):
-                p.error('reconcile richiede --as; --confirm-ended richiede --reason')
+            if a.marker and not a.reason.strip():
+                p.error('--confirm-ended requires --reason')
             return send(instance, 'processes-reconcile', a.who, {'marker': a.marker, 'reason': a.reason})
         if a.cmd == 'answer-journal':
             return send(instance, 'answer-journal-reconcile', a.who, {'action': a.action, 'reason': a.reason})
-        if a.cmd == 'migrate-v2':
-            from .migrate_v2 import migrate
-            return migrate(instance, Path(a.v2_home), Path(a.v2_plan) if a.v2_plan else None, a.apply, a.confirm_v2_stopped, a.who, a.offline, a.confirm_scope_change)
     except ConfigError as ex:
         print(ex, file=sys.stderr)
         return 2

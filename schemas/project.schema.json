@@ -326,7 +326,15 @@
       }
     },
     "governance": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "default_human": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "default": "human",
+          "description": "ID in governance.humans used when --as is omitted."
+        }
+      }
     },
     "logging": {
       "type": "object"

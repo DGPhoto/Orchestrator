@@ -103,7 +103,7 @@ exact candidate SHA. Run the rc7 managed lifecycle end-to-end collaudo again,
 including upgrade from actual rc7-format state, rollback and STOP. Exercise the
 new progress classifier against real complete pnpm logs (including stderr,
 ANSI and timeouts) from disposable workloads. Verify the parent read-race
-under native Windows load. Do not publish an `engine/*` tag before David's
+under native Windows load. Do not publish an `engine/*` tag before the release owner's
 release authorization. The development branch cannot trigger deployment.
 
 ## First rc8 review follow-up (rc8.1 development revision)
@@ -144,7 +144,7 @@ gates. No engine tag is authorized by this change.
 
 ## 18 December development continuation
 
-David reconfirmed that a task making verified progress is not subject to an
+The release owner reconfirmed that a task making verified progress is not subject to an
 absolute failure count; the earlier eight-attempt proposal in the BRIC backlog
 is superseded. Three consecutive attempts without new verified progress still
 block the task alone, preserving its work. A separate reviewer-first diagnostic

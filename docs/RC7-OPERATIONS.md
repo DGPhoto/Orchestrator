@@ -1,7 +1,7 @@
 # RC7 local parent — installation and operation
 
 Development candidate. Do not install before exact-SHA independent review,
-full native tests and David approval. The supervisor is installed once
+full native tests and human approval. The supervisor is installed once
 in a separate checkout; engine archives are separate from that checkout
 and the existing instance.
 
@@ -11,11 +11,11 @@ Copy examples/generic/supervisor.json to a local file outside task clones.
 Set absolute instance path (existing auto-v3), runtime storage (a sibling
 directory), repository URL and exact Python/Git executable paths. Keep
 the instance absolute path unchanged so the existing HMAC key is reused.
-No credentials in the config. Run in David's existing login session;
+No credentials in the config. Run in the operator's existing login session;
 confirm git fetch and the installed agent CLI authentication work there.
 Install tzdata manually if ZoneInfo fails, not via the updater.
 
-Create a GitHub ruleset for refs/tags/engine/* allowing only David to
+Create a GitHub ruleset for refs/tags/engine/* allowing only the release owner to
 create/update/delete tags. Verify it works before enabling unattended
 activation. RC7 trusts these tags, without signatures.
 
@@ -25,7 +25,7 @@ activation. RC7 trusts these tags, without signatures.
    scheduled recovery task; do not run the old supervise/watchdog in parallel.
 2. Complete and verify full backup of auto-v3, including partial worktrees.
    Preserve old launch script and exact rc5 checkout. No v2 migration or plan reset.
-3. Review exact rc7 candidate. David alone publishes engine/3.0.0-rc7 pointing
+3. Review exact rc7 candidate. The release owner alone publishes engine/3.0.0-rc7 pointing
    at the reviewed commit, never a floating branch or an unreviewed candidate.
 4. From the fixed parent checkout, launch:
        python -B -m supervisor_runtime --config C:\path\supervisor.json --run
@@ -44,7 +44,7 @@ Parent status:
     python -B -m supervisor_runtime --config C:\path\supervisor.json --status
 
 Authenticated STOP, from active engine directory:
-    python -m orchestrator --instance C:\path\auto-v3 stop --as david
+    python -m orchestrator --instance C:\path\auto-v3 stop --as human
 
 STOP persists and the parent remains active to discover releases. To run
 again, close the parent with Ctrl+C and explicitly relaunch with --run.

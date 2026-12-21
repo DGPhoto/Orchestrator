@@ -104,6 +104,9 @@ class ProjectConfig:
         self.raw = data
         self.root = Path(root)
         self.data = _merge(DEFAULTS, data)
+        governance = self.data['governance']
+        if governance['humans'] == {}:
+            governance['humans'] = {'human': {'roles': ['operator']}}
         self.agents = {aid: _merge(AGENT_DEFAULTS, a) for aid, a in self.data.get('agents', {}).items()}
         self.validate()
 
@@ -124,6 +127,24 @@ class ProjectConfig:
 
     def role_agent(self, role):
         return self.data['roles'].get(role)
+
+    def resolve_human(self, who=None, role_group=None):
+        governance = self.data['governance']
+        if who is None:
+            who = governance.get('default_human', 'human')
+        if not isinstance(who, str) or who not in governance['humans']:
+            raise ConfigError(f"Unknown identity {who!r}. Use --as with an ID from governance.humans "
+                              "or set governance.default_human to a listed ID in project.json.")
+        if role_group and not any(self.human_has_role(who, role) for role in governance[role_group]):
+            raise ConfigError(self.role_error(who, governance[role_group]))
+        return who
+
+    @staticmethod
+    def role_error(who, roles):
+        if not roles:
+            return "No roles are authorized. Configure the required roles in project.json under governance."
+        return (f"{who!r} is not authorized. Use --as with an identity in governance.humans "
+                f"that has one of these roles: {', '.join(roles)}.")
 
     def humans_with_role(self, role):
         return [hid for hid, h in self.data['governance']['humans'].items() if role in h.get('roles', [])]

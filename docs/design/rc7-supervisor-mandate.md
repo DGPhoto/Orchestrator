@@ -1,6 +1,6 @@
 # RC7 — Supervisor & Release Manager: simplified mandate
 
-Decision by David, 10 December 2026. Supersedes the preliminary design at
+Decision by the human release owner, 10 December 2026. Supersedes the preliminary design at
 1626ad8. RC6 6ecfea6 is NOT approved and will not be promoted separately.
 The RC7 development branch includes the RC6 code and fixes its independent
 review findings.
@@ -8,15 +8,15 @@ review findings.
 ## Scope
 
 Prioritize continuity and remote release publication. A manually started,
-long-lived stdlib-only parent runs in David's existing Windows login, with
+long-lived stdlib-only parent runs in the operator's existing Windows login, with
 existing Git/Claude/Codex credentials. It does not import the engine or use
 AI. No Windows service, scheduled task, boot persistence, parent auto-update,
 separate key, signature infrastructure, anti-replay/downgrade policy or
 advanced archive integrity/quarantine subsystem in RC7.
 
-Only David-created Git tags `engine/<numeric-semver>[-rcN]` in the configured
+Only release-owner-created Git tags `engine/<numeric-semver>[-rcN]` in the configured
 trusted repository authorize release discovery. Configure a GitHub tag
-ruleset restricting creation, update and deletion to David before enabling
+ruleset restricting creation, update and deletion to the release owner before enabling
 automatic updates. No agent may publish these tags. Tags are the trust
 boundary in this version; compromise of the repository/account is an
 accepted deferred security risk. No arbitrary remote commands.
@@ -73,4 +73,4 @@ instance without local intervention. Verify actual provider CLI and
 Windows Job Objects. First RC5-to-RC7 start must be attended, with complete
 backup, no migration from v2, no fresh plan, no edits to state files.
 T03, T04 and ST01 partial work and all authorizations preserved.
-Only David authorizes installation and release.
+Only the release owner authorizes installation and release.

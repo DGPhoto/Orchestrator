@@ -47,6 +47,10 @@ class InstanceBusy(OrchestratorError):
     pass
 
 
+class RoleDenied(PermissionError):
+    """The selected identity lacks a required role."""
+
+
 class StartupRefused(OrchestratorError):
     """Avvio rifiutato per configurazione o piano: nessun riavvio automatico ha senso."""
 
@@ -465,9 +469,9 @@ class Service:
             if self.plan is None:
                 source = self.instance / 'plan.json'
                 if not approve_plan_by:
-                    raise StartupRefused('Nessun piano installato: avviare con --approve-plan --as <responsabile>')
+                    raise StartupRefused('No plan installed. Run start with --approve-plan.')
                 if not self.config.can_approve_plan(approve_plan_by):
-                    raise StartupRefused(f'{approve_plan_by} non è autorizzato ad approvare il piano')
+                    raise StartupRefused(self.config.role_error(approve_plan_by, self.config.data['governance']['plan_approvers']))
                 new = read_json(source)
                 errors, warnings = self.check_plan(new)
                 for w in warnings:
@@ -1200,6 +1204,7 @@ class Service:
                     continue
             except (OSError, ValueError):
                 continue
+            denied = False
             try:
                 if not controlauth.verify(self.instance, req):
                     result = {'ok': False, 'error': 'richiesta senza firma valida: ignorata (solo la CLI dell\'operatore può inviare comandi)'}
@@ -1207,6 +1212,9 @@ class Service:
                                       event='unsigned_request')
                 else:
                     result = self.handle(req)
+            except RoleDenied as ex:
+                denied = True
+                result = {'ok': False, 'error': str(ex)}
             except Exception as ex:
                 result = {'ok': False, 'error': f'{type(ex).__name__}: {ex}'}
             if result.get('deferred'):
@@ -1218,6 +1226,7 @@ class Service:
             f.unlink(missing_ok=True)
             lvl = 'INFO' if result.get('ok') else 'WARN'
             self.log.emit(lvl, 'OPERATOR', f"Comando {req.get('cmd')} da {req.get('by')}: {'eseguito' if result.get('ok') else 'rifiutato'}"
+                          + (' (non autorizzato)' if denied else '')
                           + (f" ({result.get('error') or result.get('message')})" if result.get('error') or result.get('message') else ''),
                           event='operator_command', cmd=req.get('cmd'))
 
@@ -1225,28 +1234,28 @@ class Service:
         cmd, who, a = req.get('cmd'), req.get('by'), req.get('args') or {}
         cfg = self.config
         if who not in cfg.data['governance']['humans']:
-            return {'ok': False, 'error': f'identità sconosciuta: {who}'}
+            return {'ok': False, 'error': f"Unknown identity {who!r}. Use --as with an ID from governance.humans."}
         if (self.svc.get('safe_mode') or self._unknown_processes or self.svc.get('answer_journal_error')) and cmd not in ('pause', 'resume', 'stop', 'safe-mode-clear', 'answer', 'processes-reconcile', 'answer-journal-reconcile'):
             return {'ok': False, 'error': 'modalità protetta: sono ammessi i comandi di arresto e riconciliazione'}
         op = cfg.is_operator(who)
 
-        def need(cond, what):
+        def need(cond, roles=None):
             if not cond:
-                raise PermissionError(f'{who} non autorizzato: {what}')
+                raise RoleDenied(cfg.role_error(who, cfg.data['governance']['operator_roles'] if roles is None else roles))
         if cmd == 'pause':
-            need(op, 'operatore')
+            need(op)
             self.svc.update(paused=True, paused_by=who)
             return {'ok': True}
         if cmd == 'resume':
-            need(op, 'operatore')
+            need(op)
             self.svc.update(paused=False, paused_by=None)
             return {'ok': True}
         if cmd == 'stop':
-            need(op, 'operatore')
+            need(op)
             self.request_stop(who, bool(a.get('now')))
             return {'ok': True}
         if cmd == 'processes-reconcile':
-            need(op, 'operatore')
+            need(op)
             # Reconciliation never scans/terminates active worker trees.
             if self.jobs:
                 return {'ok': False, 'error': 'Attendere la fine dei passi in corso'}
@@ -1255,7 +1264,7 @@ class Service:
             self.refresh_process_holds(recover=True)
             return {'ok': True, 'message': f"{len(self.svc.get('process_holds', []))} registri ancora da riconciliare"}
         if cmd == 'answer-journal-reconcile':
-            need(op, 'operatore')
+            need(op)
             if not self.svc.get('answer_journal_error') or self.jobs or self._unknown_processes:
                 return {'ok': False, 'error': 'Nessun journal in errore o processi ancora in corso'}
             if not (a.get('reason') or '').strip():
@@ -1277,7 +1286,7 @@ class Service:
                 self.replay_answer()
             return {'ok': not bool(self.svc.get('answer_journal_error')), 'message': 'Journal riconciliato' if not self.svc.get('answer_journal_error') else 'Journal ancora in errore'}
         if cmd == 'safe-mode-clear':
-            need(op, 'operatore')
+            need(op)
             if self.jobs or residual_processes(self.process_registry) or self.svc.get('answer_journal_error'):
                 return {'ok': False, 'error': 'Processi in corso o da riconciliare'}
             self.svc['safe_mode'] = None
@@ -1293,7 +1302,7 @@ class Service:
             if len(matches) != 1:
                 return {'ok': False, 'error': 'Approvazione inesistente o ambigua: specificare --task e --stage'}
             t, ap = matches[0]
-            need(cfg.human_has_role(who, ap['role']), f"approvazione {ap_id} ({ap['role']})")
+            need(cfg.human_has_role(who, ap['role']), [ap['role']])
             got = self.store.get('approvals.json', {})
             key = self.approval_key(t, ap)
             got[key] = {'by': who, 'at': iso(self.clock.now()), 'note': a.get('note', ''),
@@ -1303,13 +1312,13 @@ class Service:
             self.notify('question', f'approval:{key}', f'Approvazione {ap_id} per {t["id"]} registrata a nome di {who}')
             return {'ok': True}
         if cmd in ('plan-apply', 'scope-add', 'priority-set', 'task-suspend', 'task-reactivate'):
-            need(cfg.can_approve_plan(who), 'modifica del piano')
+            need(cfg.can_approve_plan(who), cfg.data['governance']['plan_approvers'])
             return self.cmd_plan_change(who, cmd, a)
         if cmd == 'task-redevelop':
-            need(op, 'operatore')
+            need(op)
             return self.cmd_redevelop(a['task'], a.get('reason'), who)
         if cmd == 'task-complete-manual':
-            need(op, 'operatore')
+            need(op)
             t = self.task(a['task'])
             if not t or t.get('status') != 'manual':
                 return {'ok': False, 'error': 'solo attività manuali'}
@@ -1318,7 +1327,7 @@ class Service:
             self.store.save_task(s)
             return {'ok': True}
         if cmd == 'budget-set':
-            need(op, 'operatore')
+            need(op)
             key = a['key']
             if key not in self.config.data['limits']:
                 return {'ok': False, 'error': f'limite sconosciuto {key}'}
@@ -1331,7 +1340,7 @@ class Service:
             self.log.info('BUDGET', f'Limite {key} impostato a {a.get("value")} da {who}', event='budget_set')
             return {'ok': True}
         if cmd in ('service-enable', 'service-disable', 'service-retry'):
-            need(op, 'operatore')
+            need(op)
             sid = a['service']
             if cmd == 'service-retry':
                 self.services.retry_now(sid)
@@ -1339,7 +1348,7 @@ class Service:
                 self.services.set_enabled(sid, cmd == 'service-enable', who)
             return {'ok': True}
         if cmd == 'integration-accept':
-            need(op, 'operatore')
+            need(op)
             return self.cmd_integration_accept(who, a)
         return {'ok': False, 'error': f'comando sconosciuto {cmd}'}
 
@@ -1352,7 +1361,7 @@ class Service:
                 return {'ok': True, 'message': 'Risposta già registrata'}
             return {'ok': False, 'error': f"domanda già {q['status']}"}
         if not (self.config.human_has_role(who, q['recipient']) or who == q['recipient'] or self.config.is_operator(who)):
-            return {'ok': False, 'error': f"{who} non è il destinatario ({q['recipient']})"}
+            return {'ok': False, 'error': f"{who!r} cannot answer this question. Use --as with the recipient ({q['recipient']}), an identity with that role, or an operator."}
         affected = set(q.get('blocked_tasks') or [])
         if q.get('kind') == 'process_recovery' or self._unknown_processes or any(self.task(tid) and self.process_conflict(self.task(tid)) for tid in affected):
             return {'ok': False, 'error': 'Processi da riconciliare prima della risposta'}

@@ -1,6 +1,6 @@
 # RC7 — Independent supervisor and transactional engine updates
 
-Status: SUPERSEDED on 10 December 2026 by `rc7-supervisor-mandate.md` (David's simplified scope). Historical design retained; its deferred security/service features are not RC7 release requirements.
+Status: SUPERSEDED on 10 December 2026 by `rc7-supervisor-mandate.md` (the release owner's simplified scope). Historical design retained; its deferred security/service features are not RC7 release requirements.
 Baseline for this document: rc6 candidate 6ecfea6c7add5f6f3bff852543892602f87f22dd, pending independent review. Implement on the final approved rc6 tree, not by altering the rc6 review branch.
 
 ## 1. Motivation and scope
@@ -21,7 +21,7 @@ Both parent and child need kernel-backed exclusive locks. No duplicate child or 
 
 ## 3. Release channel and timing
 
-Decision 2026-12-10, David: check for new engine releases **once per hour**, not every five minutes. Default release_poll_seconds=3600, configurable, with an initial check on supervisor startup. Use bounded network timeouts and retry at subsequent polls; no tight retry loops. A network failure must not stop a healthy engine. Health monitoring is independent and frequent (proposed 30 seconds; retain existing heartbeat grace and process checks). Check releases even while the engine is waiting, unhealthy or stopped.
+Decision 2026-12-10, human: check for new engine releases **once per hour**, not every five minutes. Default release_poll_seconds=3600, configurable, with an initial check on supervisor startup. Use bounded network timeouts and retry at subsequent polls; no tight retry loops. A network failure must not stop a healthy engine. Health monitoring is independent and frequent (proposed 30 seconds; retain existing heartbeat grace and process checks). Check releases even while the engine is waiting, unhealthy or stopped.
 
 Discover only a locally configured trusted repository and channel. Automatic deployment requires an explicit authorization by the human release authority, independent review for the exact artifact, and a signed release manifest. A new commit, branch, PR, unsigned GitHub release or agent verdict alone cannot authorize an update. Configure trusted publisher identity, public key/verifier and auto-activation opt-in once on the target. The publisher must be able to publish from another machine. Never transfer target control HMAC keys to the publisher or agents.
 
