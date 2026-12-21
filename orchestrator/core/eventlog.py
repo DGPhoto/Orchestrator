@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..ui.activity import format_activity
 from .util import display_timestamp, iso, stamp
 
 LEVELS = {'DEBUG': 10, 'INFO': 20, 'WARN': 30, 'ERROR': 40, 'CRITICAL': 50}
@@ -60,11 +61,15 @@ def _redact_obj(obj):
     return obj
 
 
-def _write_all(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_BINARY', 0))
+def _write_all(path, data, extra_flags=0):
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_BINARY', 0)
+    fd = os.open(path, flags | extra_flags)
     try:
         while data:
-            data = data[os.write(fd, data):]
+            count = os.write(fd, data)
+            if not count:
+                raise OSError('No bytes written')
+            data = data[count:]
     finally:
         os.close(fd)
 
@@ -109,12 +114,15 @@ class EventLog:
     """Scrive ogni evento subito: nessuna attesa della fine delle sessioni degli agenti."""
 
     def __init__(self, log_dir, project='-', clock=None, max_bytes=10 * 1024 * 1024,
-                 keep_archives=None, min_level='INFO', echo=True, failure_threshold=5):
+                 keep_archives=None, min_level='INFO', echo=True, failure_threshold=5, activity_tz=None):
         self.dir = Path(log_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / 'archive').mkdir(exist_ok=True)
         self.text_path = self.dir / 'orchestrator.log'
         self.json_path = self.dir / 'events.jsonl'
+        self.activity_path = self.dir / 'activity.log'
+        self.activity_tz = activity_tz
+        self._activity_warned = False
         self.lock_path = self.dir / '.log.lock'
         self.project = project
         self.clock = clock
@@ -171,6 +179,7 @@ class EventLog:
                         pass  # file aperto da un lettore (Windows): si ruota al prossimo evento, si scrive comunque
                     _write_all(self.text_path, payload_text)
                     _write_all(self.json_path, payload_json)
+                    self._append_activity(record)
                 _locked(self.lock_path, write)
                 if self.failures:
                     self.failures = 0
@@ -186,6 +195,21 @@ class EventLog:
         except Exception:
             pass
         return record
+
+    def _append_activity(self, record):
+        # Already serialized by the audit lock. Never retry the audit writes here.
+        try:
+            line = format_activity(record, self.activity_tz)
+            _write_all(self.activity_path, (line + '\n').encode('utf-8'),
+                       getattr(os, 'O_NONBLOCK', 0))
+        except Exception:
+            if not self._activity_warned:
+                self._activity_warned = True
+                try:
+                    print('Could not write activity.log. Check disk space and permissions.',
+                          file=sys.stderr, flush=True)
+                except Exception:
+                    pass
 
     def _rotate_if_needed(self):
         if not self.max_bytes:

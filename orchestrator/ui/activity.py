@@ -1,0 +1,160 @@
+"""Plain English activity lines from redacted engine records."""
+import re
+from datetime import datetime, timezone
+
+_ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+
+# None preserves the severity of events emitted at different levels.
+CATALOG = {
+    'agent_error': ('WARN', 'The AI could not finish this step. It will try again.'),
+    'answer': ('OK', 'Your answer was saved.'),
+    'answer_reconcile': ('WARN', 'The answer records were reconciled.'),
+    'approval': ('OK', 'Approval was recorded.'),
+    'blocked': ('QUESTION', 'Work is on hold. Your answer is needed.'),
+    'budget_reached': ('WARN', 'The budget limit was reached.'),
+    'budget_set': ('INFO', 'The budget limit was updated.'),
+    'budget_window': ('INFO', 'A new budget period started.'),
+    'config_reload_pending': ('INFO', 'New settings are waiting to take effect.'),
+    'config_reload_rejected': ('ERROR', 'Invalid settings. The previous settings remain in use.'),
+    'config_reload_warning': ('WARN', 'Please check the new settings.'),
+    'config_reloaded': ('OK', 'The new settings took effect.'),
+    'develop_done': ('INFO', 'Changes are ready for checks.'),
+    'develop_start': ('INFO', 'Work started.'),
+    'develop_timeout': ('WARN', 'Time ran out. Saved work will resume later.'),
+    'discarded': ('WARN', 'Changes outside the allowed files were discarded.'),
+    'gate': ('WARN', 'The reviewer requested changes.'),
+    'gate_publish_failed': ('WARN', 'The review result could not be shared.'),
+    'integrated': ('OK', 'Finished and merged.'),
+    'integration_accept': ('OK', 'The latest project version was accepted.'),
+    'interrupted': ('INFO', 'Work was interrupted.'),
+    'keyboard_interrupt': ('WARN', 'A keyboard interrupt requested a stop.'),
+    'managed_drain': ('INFO', 'Waiting for current work to finish before stopping.'),
+    'migrated': ('OK', 'Existing data was transferred.'),
+    'migration_done': ('OK', 'The transfer is complete.'),
+    'network_retry': ('WARN', 'Network problem. Will try again.'),
+    'no_change': ('WARN', 'No usable changes were made. Will try again.'),
+    'notify': ('INFO', 'Notification recorded.'),
+    'notify_failed': ('WARN', 'A notification could not be sent.'),
+    'operator_command': (None, 'An operator command was processed.'),
+    'plan_complete': ('OK', 'All planned work is complete.'),
+    'plan_drift': ('WARN', 'The plan differs from the installed version.'),
+    'plan_installed': ('OK', 'The plan was installed.'),
+    'plan_recover': ('WARN', 'Resuming an interrupted plan installation.'),
+    'plan_verified': ('OK', 'The plan passed its checks.'),
+    'plan_warning': ('WARN', 'Please check the plan.'),
+    'process_hold': ('QUESTION', 'Work is on hold while an earlier process is checked.'),
+    'process_registry_error': ('WARN', 'Running processes could not be tracked reliably.'),
+    'protocol_error': ('WARN', 'The AI response could not be understood.'),
+    'protocol_recovery': ('INFO', 'Checking the AI response again.'),
+    'publish_recovered': ('OK', 'Previously submitted changes were recovered.'),
+    'published': ('OK', 'Changes were submitted for review.'),
+    'quarantine': ('ERROR', 'Work was isolated for safety. Please check the open questions.'),
+    'recovered': ('WARN', 'Interrupted work was recovered.'),
+    'redevelop_applied': ('INFO', 'Another round of changes was scheduled.'),
+    'redevelop_skipped': ('WARN', 'The requested changes are still pending.'),
+    'redevelop_superseded': ('WARN', 'Changes were already merged. The request no longer applies.'),
+    'refresh': ('INFO', 'Updating changes to include recent project work.'),
+    'refresh_recovered': ('OK', 'An interrupted update was recovered.'),
+    'regate': ('INFO', 'Another review is needed.'),
+    'report_failed': ('WARN', 'The report could not be created.'),
+    'report_ok': ('OK', 'The report is ready.'),
+    'requeued': ('INFO', 'Work is back on the schedule.'),
+    'resumed': ('INFO', 'Work resumed.'),
+    'review_start': ('INFO', 'Review started.'),
+    'safe_mode': ('ERROR', 'Work paused for safety. Please check the errors.'),
+    'safe_mode_cleared': ('OK', 'The safety pause ended.'),
+    'scheduler': ('INFO', 'Could not check the starting version.'),
+    'selected': ('INFO', 'Selected for work.'),
+    'service_available': ('OK', 'The AI service is available again.'),
+    'service_requires_human': ('ERROR', 'The AI service needs attention. Check the open questions.'),
+    'service_reset_rejected': ('WARN', 'The AI service gave an unreliable reset time.'),
+    'service_wait': (None, 'The AI service is temporarily unavailable.'),
+    'service_wait_repaired': (None, 'The next attempt was rescheduled.'),
+    'stale_lock': ('WARN', 'A previous session ended unexpectedly.'),
+    'start': ('INFO', 'Orchestrator started.'),
+    'start_failed': ('ERROR', 'Orchestrator could not start.'),
+    'start_refused': ('ERROR', 'The start request was refused.'),
+    'status': (None, 'Orchestrator changed status.'),
+    'step_error': ('ERROR', 'This step failed.'),
+    'step_start': ('INFO', 'A new step started.'),
+    'stop_requested': ('INFO', 'A stop was requested.'),
+    'stopped': ('INFO', 'Orchestrator stopped.'),
+    'task_initialized': ('INFO', 'The task is ready for work.'),
+    'unsigned_request': ('ERROR', 'A request could not be verified.'),
+    'validation_diagnosed': ('INFO', 'The failed checks were investigated.'),
+    'validation_diagnosis_requested': ('INFO', 'Investigating why the checks failed.'),
+    'validation_failed': ('WARN', 'Checks failed.'),
+    'validation_failed_first': ('INFO', 'Running previously failed checks first.'),
+    'validation_ok': ('OK', 'All checks passed.'),
+    'validation_stagnation': ('WARN', 'Repeated checks show no improvement.'),
+    'validation_start': ('INFO', 'Checks started.'),
+}
+
+
+def local_time(value, tz=None):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    else:
+        value = datetime.fromtimestamp(value, timezone.utc)
+    if value.tzinfo is None:  # Older records used UTC without a suffix.
+        value = value.replace(tzinfo=timezone.utc)
+    local = value.astimezone(tz)
+    return local.strftime('%Y-%m-%d %H:%M:%S ') + local.isoformat()[-6:]
+
+
+def describe(record, tz=None):
+    event = record.get('event') or 'unknown'
+    data = record.get('data') or {}
+    level, phrase = CATALOG.get(event, (None, f'Activity recorded ({event.replace("_", " ")}).'))
+    if not level:
+        severity = record.get('level', 'INFO').upper()
+        level = {'CRITICAL': 'ERROR', 'ERROR': 'ERROR', 'WARNING': 'WARN',
+                 'WARN': 'WARN', 'OK': 'OK', 'QUESTION': 'QUESTION'}.get(severity, 'INFO')
+    if event == 'gate':
+        if data.get('verdict') == 'APPROVED':
+            level, phrase = 'OK', 'The reviewer approved the changes.'
+        elif data.get('verdict') == 'STOP':
+            phrase = 'The reviewer asked to stop work.'
+    elif event in ('service_wait', 'service_wait_repaired'):
+        if data.get('status') == 'WAITING_QUOTA':
+            level, phrase = 'WARN', 'The AI subscription limit was reached.'
+        if data.get('next_attempt'):
+            try:
+                phrase += f' Next attempt at {local_time(data["next_attempt"], tz)}.'
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+    elif event == 'status' and data.get('status'):
+        phrase = {
+            'RUNNING': 'Orchestrator is running.',
+            'IDLE': 'No work is running.',
+            'WAITING_QUOTA': 'Waiting for the AI subscription limit to reset.',
+            'WAITING_HUMAN': 'Waiting for an answer. Open the menu, option 4.',
+            'WAITING_TASKS': 'Waiting for tasks.',
+            'WAITING_BUDGET': 'Waiting for more budget.',
+            'DEGRADED': 'Some services are unavailable.',
+            'SAFE_MODE': 'Work is paused for safety.',
+            'PAUSED': 'Work is paused.',
+            'STOPPED': 'Orchestrator has stopped.',
+        }.get(data['status'], phrase)
+    elif event == 'step_start':
+        phrase = {
+            'develop': 'Starting work on changes.',
+            'publish': 'Preparing changes for review.',
+            'review': 'Preparing for review.',
+            'integrate': 'Merging changes into the project.',
+        }.get(data.get('step'), phrase)
+    if level == 'QUESTION':
+        question = data.get('question')
+        phrase += f' Answer with: orch answer {question}' if question else ' Open the menu, option 4.'
+    if record.get('task'):
+        subject = f'Task {record["task"]}'
+        if data.get('title'):
+            subject += f' "{data["title"]}"'
+        phrase = subject + (' finished and merged.' if event == 'integrated' else ' — ' + phrase)
+    phrase = _ANSI.sub('', phrase)
+    return level, ' '.join(''.join(c if c.isprintable() else ' ' for c in phrase).split())
+
+
+def format_activity(record, tz=None):
+    level, phrase = describe(record, tz)
+    return f"{local_time(record['ts'], tz)}  {level:<10}{phrase}"
