@@ -124,3 +124,12 @@ class Identity(unittest.TestCase):
         self.assertIn('--as', result['error'])
         self.assertIn('operator', result['error'])
         self.assertFalse(svc.svc.get('paused'))
+
+    def test_unchanged_example_works_without_as(self):
+        example = Path(__file__).resolve().parents[1] / 'examples' / 'generic' / 'project.json'
+        self.path.write_text(example.read_text(encoding='utf-8'), encoding='utf-8')
+        self.assertEqual(self.command('pause'), 0, self.errors.getvalue())
+        req = next((self.root / 'control' / 'inbox').glob('*.json'))
+        req = json.loads(req.read_text(encoding='utf-8'))
+        self.assertEqual(req['by'], 'human')
+        self.assertTrue(controlauth.verify(self.root, req))

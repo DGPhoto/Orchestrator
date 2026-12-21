@@ -83,7 +83,7 @@
   },
   "governance": {
     "humans": {
-      "ops": {
+      "human": {
         "roles": [
           "operator"
         ]
