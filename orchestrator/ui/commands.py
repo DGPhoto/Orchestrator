@@ -149,21 +149,28 @@ def request(ctx, instance, cmd, args, group, done, queued):
     from .. import cli
     who = identity(instance, group)
     running = engine_state(instance, ctx) != 'stopped'
-    rid = cli.post(instance, cmd, who, args)
-    if not running:
-        ctx.write(queued)
-        return 0
-    end = ctx.now() + REQUEST_WAIT_SECONDS
-    while ctx.now() < end:
-        result = cli.processed_result(instance, rid)
-        if result is not None:
-            if result.get('ok'):
-                ctx.write(done, 'OK')
-                return 0
-            ctx.write(f"The request was refused: {result.get('error') or 'no reason given'}", 'ERROR')
-            return 1
-        ctx.sleep(0.5)
-    ctx.write('The request was received. It will be applied when the current step ends.')
+    rid = None
+    try:
+        rid = cli.post(instance, cmd, who, args)
+        if not running:
+            ctx.write(queued)
+            return 0
+        end = ctx.now() + REQUEST_WAIT_SECONDS
+        while ctx.now() < end:
+            result = cli.processed_result(instance, rid)
+            if result is not None:
+                if result.get('ok'):
+                    ctx.write(done, 'OK')
+                    return 0
+                ctx.write(f"The request was refused: {result.get('error') or 'no reason given'}", 'ERROR')
+                return 1
+            ctx.sleep(0.5)
+        ctx.write('The request was received. It will be applied when the current step ends.')
+    except KeyboardInterrupt:
+        # Ctrl+C ends the wait, it does not take the request back: never call this "cancelled".
+        ctx.write('')
+        ctx.write(('The request was already sent' if rid else 'The request may already have been sent')
+                  + ' and cannot be taken back: Orchestrator will still read it. Check with: orch status', 'WARN')
     return 0
 
 
@@ -192,6 +199,20 @@ def _tail(path, count=3):
 
 
 def cmd_start(a, ctx):
+    launched = []
+    try:
+        return _start(a, ctx, launched)
+    except KeyboardInterrupt:
+        if not launched:
+            raise
+        ctx.write('')
+        ctx.write(f'Orchestrator was already launched (process {launched[0].pid}) and keeps working in the '
+                  'background. Check with: orch status', 'WARN')
+        ctx.write('Stop it with: orch stop')
+        return 0
+
+
+def _start(a, ctx, launched):
     instance = find_instance(a, ctx)
     guard = ProcessLock(instance / 'state' / 'launcher.lock')
     if not guard.try_acquire():
@@ -220,6 +241,7 @@ def cmd_start(a, ctx):
             except OSError as ex:
                 raise Stop(f'Orchestrator could not start ({type(ex).__name__}: {ex}). '
                            'Check your computer with: orch doctor', 1) from ex
+        launched.append(proc)
         write_json(instance / 'state' / LAUNCHER_RECORD,
                    {'pid': proc.pid, 'started': iso(started), 'epoch': started, 'command': command[4:]})
         ctx.write('Starting Orchestrator', end='')

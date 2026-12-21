@@ -4,8 +4,9 @@ Only ``input()``/``print()`` style reading and writing: no curses, no extra pack
 Every choice reuses the simple commands of ``commands.py``; the input and output come
 from ``commands.System`` so a whole session can be scripted in the tests.
 
-Ctrl+C while a choice is running goes back to the menu; Ctrl+C at the menu prompt,
-choice 0 or the end of the input closes the menu without an error.
+Ctrl+C while a choice is running goes back to the menu (a request already sent is not
+taken back, and the message says so); Ctrl+C at the menu prompt, choice 0 or the end of
+the input closes the menu without an error.
 """
 import argparse
 import copy
@@ -15,6 +16,7 @@ import sys
 
 from ..core.config import ConfigError, load_config
 from ..core.plan import plan_hash, validate_plan
+from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
 from . import commands
 from .commands import Stop, _questions, _read, _when, engine_state, find_instance, identity, one_line
@@ -80,13 +82,17 @@ def installed_plan(instance):
     return plan, meta.get('rev'), meta.get('sha')
 
 
-def pending_approvals(instance):
-    """Approvals the installed plan asks for and nobody has given yet (same key as the engine)."""
+def plan_approvals(instance):
+    """(given, pending) approvals of the installed plan, for tasks that are not finished.
+
+    An approval belongs to one plan revision (same key as the engine). Like the engine, the
+    approval to integrate is pending only when the work is finished and ready to go in.
+    """
     plan, rev, _ = installed_plan(instance)
     if plan is None:
-        return []
-    given = _read(instance / 'state' / 'approvals.json', {})
-    out = []
+        return [], []
+    recorded = _read(instance / 'state' / 'approvals.json', {})
+    given, pending = [], []
     for task in plan.get('tasks') or []:
         if not isinstance(task, dict) or task.get('status', 'approved') != 'approved':
             continue
@@ -98,10 +104,56 @@ def pending_approvals(instance):
                 continue
             stage = ap.get('stage', 'start')
             key = json.dumps([rev, task.get('id'), ap['id'], stage], separators=(',', ':'))
-            if key not in given:
-                out.append({'id': ap['id'], 'task': task.get('id'), 'title': task.get('title') or '',
-                            'stage': stage, 'role': ap.get('role') or ''})
-    return out
+            item = {'id': ap['id'], 'task': task.get('id'), 'title': task.get('title') or '',
+                    'stage': stage, 'role': ap.get('role') or '', 'rev': rev}
+            if key in recorded:
+                given.append(item)
+            elif stage != 'integrate' or state.get('step') == STEP_INTEGRATE:
+                pending.append(item)
+    return given, pending
+
+
+def pending_approvals(instance):
+    return plan_approvals(instance)[1]
+
+
+def plan_change_waiting(instance):
+    return any(r.get('cmd') in PLAN_CHANGES for r in queued(instance))
+
+
+def check_ready_for_new_task(instance):
+    """Stop a plan change that would be refused later, or that would void an approval just given."""
+    if plan_change_waiting(instance):
+        raise Stop('An earlier change to the plan has not been read by Orchestrator yet. If Orchestrator is '
+                   'stopped, start it (menu choice 1). Wait a moment, then add the new task.', 1)
+    if any(r.get('cmd') == 'approve' for r in queued(instance)):
+        raise Stop('An approval you gave has not been read by Orchestrator yet, and changing the plan now would '
+                   'make it useless. If Orchestrator is stopped, start it (menu choice 1). Wait a moment, then '
+                   'add the new task.', 1)
+
+
+def check_approval(instance, ap):
+    """Stop an approval that would count for a plan the person has not seen."""
+    # The queue is read first: a change that has just left it is already in the installed plan.
+    if plan_change_waiting(instance):
+        raise Stop('A change to the plan has not been read by Orchestrator yet, so this approval would count for '
+                   'a plan you have not seen. If Orchestrator is stopped, start it (menu choice 1). Wait a '
+                   'moment, then open menu choice 4 again.', 1)
+    if ap not in pending_approvals(instance):
+        raise Stop('The plan or the task changed in the meantime, so nothing was sent. '
+                   'Open menu choice 4 again to see what is waiting for you now.', 1)
+
+
+def written_by_menu(instance, disk):
+    """True if plan.json is a plan this menu sent earlier (even if refused later), not a manual edit."""
+    sha = plan_hash(disk)
+    for path in (instance / 'control' / 'processed').glob('*.json'):
+        req = _read(path, {}).get('request')
+        args = req.get('args') if isinstance(req, dict) else None
+        if (isinstance(args, dict) and req.get('cmd') == 'plan-apply' and args.get('reason') == NEW_TASK_REASON
+                and isinstance(args.get('plan'), dict) and plan_hash(args['plan']) == sha):
+            return True
+    return False
 
 
 # --- new task helpers ---------------------------------------------------------------------------
@@ -215,8 +267,8 @@ class Menu:
                 return
             item = next((i for i in ITEMS if i[0] == choice), None)
             if item is None:
-                shown = f'"{choice}" is not' if choice else 'Nothing was'
-                self.say(f'{shown} a choice. Type one of the numbers from 0 to 9, then press Enter.', 'ERROR')
+                shown = f'"{choice}" is not a choice.' if choice else 'You did not type a number.'
+                self.say(f'{shown} Type one of the numbers from 0 to 9, then press Enter.', 'ERROR')
                 continue
             self.say('')
             self.say(f'{item[1]}: {item[2]}')
@@ -227,6 +279,9 @@ class Menu:
             except KeyboardInterrupt:
                 self.say('')
                 self.say('Cancelled. Back to the menu.')
+            except OSError as ex:
+                self.say(f'A file could not be read or written ({type(ex).__name__}: {one_line(ex)}). Check the '
+                         'free disk space and the folder permissions (menu choice 9 helps), then try again.', 'ERROR')
 
     def show(self):
         self.say('')
@@ -374,6 +429,7 @@ class Menu:
 
     def approve(self, ap):
         instance = self.project()
+        check_approval(instance, ap)
         what = STAGES.get(ap['stage'], f'the step "{ap["stage"]}"')
         if ap['role']:
             try:
@@ -388,6 +444,7 @@ class Menu:
                            f"governance.humans in {instance / 'project.json'}.", 1)
         if not self.confirm(f"Give {what} (task {ap['task']}, approval {ap['id']})?"):
             return 0
+        check_approval(instance, ap)  # again: time passed while the person was reading
         return commands.request(
             self.ctx, instance, 'approve', {'id': ap['id'], 'note': '', 'task': ap['task'], 'stage': ap['stage']},
             None, 'Your approval was saved.', 'Your approval was saved. It will be used when Orchestrator starts.')
@@ -423,10 +480,7 @@ class Menu:
             raise Stop(f'The project settings have a problem: {one_line(ex)} '
                        'Check your computer with menu choice 9.') from ex
         identity(instance, 'plan_approvers')  # clear message now, not after all the questions
-        if any(r.get('cmd') in PLAN_CHANGES for r in queued(instance)):
-            # A second change built on the old plan would be refused later, when nobody is watching.
-            raise Stop('An earlier change to the plan has not been read by Orchestrator yet. Start Orchestrator '
-                       '(menu choice 1), wait a moment, then add the new task.', 1)
+        check_ready_for_new_task(instance)
         installed, rev, sha = installed_plan(instance)
         disk_path = instance / 'plan.json'
         disk = _read(disk_path, {})
@@ -500,9 +554,26 @@ class Menu:
         self.say('  Done when: ' + '; '.join(criteria))
         self.say('  May change: ' + ('the whole project' if paths == [WHOLE_PROJECT] else ', '.join(paths)))
         self.say(f'  Urgency: {priority}')
-        if not self.confirm('Add this task to the plan?'):
-            return 0
-        return self.apply_plan(instance, new, task, installed, sha, disk, disk_path)
+        while True:
+            given = plan_approvals(instance)[0]
+            names = ', '.join(f"{ap['id']} for task {ap['task']}" for ap in given)
+            if given:
+                self.say('  Note: approvals count only for the plan they were given for. After this change you '
+                         f'will be asked again for: {names}.', 'WARN')
+            if not self.confirm('Add this task to the plan?'):
+                return 0
+            # Again: time passed while the person was typing.
+            check_ready_for_new_task(instance)
+            if installed_plan(instance)[2] != sha:
+                raise Stop('The plan changed while you were answering, so the task was not added. '
+                           'Choose 6 again to add it to the new plan.', 1)
+            if plan_approvals(instance)[0] == given:
+                break
+            self.say('The approvals changed while you were answering. Please check again.', 'WARN')
+        code = self.apply_plan(instance, new, task, installed, sha, disk, disk_path)
+        if code == 0 and given:
+            self.say(f'Remember to give these approvals again when menu choice 4 shows them: {names}.', 'WARN')
+        return code
 
     def apply_plan(self, instance, new, task, installed, sha, disk, disk_path):
         running = engine_state(instance, self.ctx) != 'stopped'
@@ -520,7 +591,7 @@ class Menu:
                          'Orchestrator (menu choice 1).', 'OK')
             return 0
         in_sync = not disk_path.exists() or (isinstance(disk, dict) and disk.get('tasks') is not None
-                                              and plan_hash(disk) == sha)
+                                              and (plan_hash(disk) == sha or written_by_menu(instance, disk)))
         code = commands.request(
             self.ctx, instance, 'plan-apply', {'plan': new, 'reason': NEW_TASK_REASON, 'expected_sha': sha},
             'plan_approvers', f'Task {task["id"]} was added to the plan.',

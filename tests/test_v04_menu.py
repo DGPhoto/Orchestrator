@@ -6,11 +6,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_v03_support import ROOT, V03Case  # noqa: I001  (sets up the test environment first)
+from helpers import Env
 from orchestrator import cli
 from orchestrator.core import controlauth
 from orchestrator.core.config import load_config
 from orchestrator.core.plan import plan_hash, validate_plan
-from orchestrator.core.util import ProcessLock
+from orchestrator.core.util import ProcessLock, write_json
 from orchestrator.ui import commands, menu
 
 BLUE = '\033[34m'
@@ -35,10 +36,16 @@ class Keys:
         item = self.items.pop(0)
         if isinstance(item, BaseException):
             raise item
+        if callable(item):
+            item = item()
         return item + '\n'
 
     def isatty(self):
         return False
+
+
+def interrupt():
+    raise KeyboardInterrupt
 
 
 class MenuCase(V03Case):
@@ -61,6 +68,17 @@ class MenuCase(V03Case):
     def install_plan(self, plan, rev=3):
         self.write_state('plan/current.json', plan)
         self.write_state('service.json', {'project_name': 'Demo', 'plan': {'rev': rev, 'sha': plan_hash(plan)}})
+
+    def engine_running(self, *hooks):
+        """A running engine: each hook runs while the menu waits."""
+        lock = ProcessLock(self.instance / 'instance.lock')
+        self.assertTrue(lock.try_acquire())
+        self.addCleanup(lock.release)
+        self.clock.hooks.extend(hooks)
+
+    def key(self, action, line):
+        """A key press before which something else happens on the computer."""
+        return lambda: (action(), line)[1]
 
     def example_plan(self):
         return json.loads((ROOT / 'examples' / 'generic' / 'plan.json').read_text(encoding='utf-8'))
@@ -97,14 +115,15 @@ class OpensTheMenu(MenuCase):
 
     def test_help_names_the_menu(self):
         self.assertIn('orch menu', commands.HELP)
-        self.assertNotIn('coming in a later version)\n  orch new', commands.HELP)
+        [line] = [x for x in commands.HELP.splitlines() if 'orch menu' in x]
+        self.assertNotIn('later version', line)
 
 
 class InputHandling(MenuCase):
     def test_invalid_choices_show_a_message_and_the_menu_again(self):
         self.assertEqual(self.session('x', '', '12', '0'), 0)
         self.assertIn('"x" is not a choice. Type one of the numbers from 0 to 9', self.text)
-        self.assertIn('Nothing was a choice', self.text)
+        self.assertIn('You did not type a number. Type one of the numbers from 0 to 9', self.text)
         self.assertIn('"12" is not a choice', self.text)
         self.assertEqual(self.menus_shown(), 4)
         self.assertNotIn('Traceback', self.text)
@@ -132,6 +151,30 @@ class InputHandling(MenuCase):
         self.assertIn('Cancelled. Back to the menu.', self.text)
         self.assertEqual(self.menus_shown(), 2)
         self.assertEqual((self.instance / 'plan.json').read_text(encoding='utf-8'), before)
+
+    def test_ctrl_c_after_sending_does_not_say_cancelled(self):
+        self.write_questions({'id': 'Q-001', 'status': 'open', 'problem': 'Go?', 'recipient': 'human'})
+        self.engine_running(interrupt)
+        self.assertEqual(self.session('4', '1', 'Yes', 'y', '', '0'), 0)
+        self.assertEqual([r['cmd'] for r in self.inbox()], ['answer'])
+        self.assertIn('The request was already sent and cannot be taken back', self.text)
+        self.assertNotIn('Cancelled', self.text)
+        self.assertNotIn('Traceback', self.text)
+
+    def test_ctrl_c_while_starting_says_that_it_was_launched(self):
+        self.clock.hooks.append(interrupt)
+        self.assertEqual(self.session('1', '0'), 0)
+        self.assertEqual(len(self.popen_calls), 1)
+        self.assertIn('Orchestrator was already launched (process 4242)', self.text)
+        self.assertNotIn('Cancelled', self.text)
+        self.assertEqual(self.menus_shown(), 2)
+
+    def test_disk_errors_are_explained_and_the_menu_continues(self):
+        self.write_questions({'id': 'Q-001', 'status': 'open', 'problem': 'Go?', 'recipient': 'human'})
+        with patch('orchestrator.cli.post', side_effect=OSError(28, 'No space left on device')):
+            self.assertEqual(self.session('4', '1', 'Yes', 'y', '0'), 0)
+        self.assertIn('A file could not be read or written (OSError: [Errno 28] No space left on device)', self.text)
+        self.assertEqual(self.menus_shown(), 2)
 
     def test_errors_are_red_with_a_hint_and_the_menu_continues(self):
         with patch('orchestrator.ui.term.supports_color', return_value=True):
@@ -161,9 +204,6 @@ class ReusesTheSimpleCommands(MenuCase):
 
     def test_show_log_returns_to_the_menu_after_ctrl_c(self):
         self.write_activity('2026-12-21 15:04:05 +01:00  OK        Task T03 "Login page" finished and merged.')
-
-        def interrupt():
-            raise KeyboardInterrupt
         self.clock.hooks.append(interrupt)
         self.assertEqual(self.session('5', '0'), 0)
         self.assertIn('Login page', self.text)
@@ -250,6 +290,38 @@ class Approvals(MenuCase):
         self.install_plan(plan)
         given = json.dumps([3, 'A1', 'LEGAL', 'start'], separators=(',', ':'))
         self.write_state('approvals.json', {given: {'by': 'human'}})
+        self.write_state('tasks/A1.json', {'status': 'READY', 'step': 'integrate'})
+
+    def test_approval_to_integrate_waits_until_the_work_is_ready(self):
+        path = self.instance / 'state' / 'tasks' / 'A1.json'
+        for state in (None, {'status': 'READY', 'step': 'develop'}, {'status': 'REVIEWING', 'step': 'review'}):
+            path.unlink(missing_ok=True)
+            if state:
+                self.write_state('tasks/A1.json', state)
+            self.assertEqual(self.session('4', '', '0'), 0)
+            self.assertIn('4) Questions and approvals (1)', self.text)
+            self.assertNotIn('OK-MERGE', self.text)
+            self.assertNotIn('finished work', self.text)
+        self.write_state('tasks/A1.json', {'status': 'BLOCKED_HUMAN', 'step': 'integrate'})
+        self.assertEqual([ap['id'] for ap in menu.pending_approvals(self.instance)], ['OK-START', 'OK-MERGE'])
+
+    def test_no_approval_while_a_plan_change_is_waiting(self):
+        cli.post(self.instance, 'priority-set', 'human', {'task': 'A1', 'priority': 'P1'})
+        self.assertEqual(self.session('4', '1', '0'), 0)
+        self.assertIn('would count for a plan you have not seen', self.text)
+        self.assertEqual([r['cmd'] for r in self.inbox()], ['priority-set'])
+
+    def test_plan_change_arriving_during_the_confirmation_stops_the_approval(self):
+        change = self.key(lambda: cli.post(self.instance, 'task-suspend', 'human', {'task': 'A1'}), 'y')
+        self.assertEqual(self.session('4', '1', change, '0'), 0)
+        self.assertIn('would count for a plan you have not seen', self.text)
+        self.assertEqual([r['cmd'] for r in self.inbox()], ['task-suspend'])
+
+    def test_plan_revision_installed_during_the_confirmation_stops_the_approval(self):
+        plan = json.loads((self.instance / 'state' / 'plan' / 'current.json').read_text(encoding='utf-8'))
+        self.assertEqual(self.session('4', '1', self.key(lambda: self.install_plan(plan, rev=4), 'y'), '0'), 0)
+        self.assertIn('The plan or the task changed in the meantime, so nothing was sent.', self.text)
+        self.assertFalse((self.instance / 'control' / 'inbox').exists())
 
     def test_pending_approvals_are_counted_and_explained(self):
         self.assertEqual(self.session('4', '', '0'), 0)
@@ -279,7 +351,7 @@ class Approvals(MenuCase):
     def test_finished_tasks_and_older_revisions(self):
         self.write_state('tasks/A1.json', {'status': 'DONE'})
         self.assertEqual(menu.pending_approvals(self.instance), [])
-        (self.instance / 'state' / 'tasks' / 'A1.json').unlink()
+        self.write_state('tasks/A1.json', {'status': 'READY', 'step': 'integrate'})
         self.install_plan(json.loads((self.instance / 'state' / 'plan' / 'current.json').read_text()), rev=4)
         self.assertEqual(len(menu.pending_approvals(self.instance)), 3)  # approvals belong to a revision
 
@@ -357,6 +429,91 @@ class NewTask(MenuCase):
         self.assertIn('The request was refused: plan changed', self.text)
         self.assertEqual(self.plan_on_disk(), self.example_plan())
 
+    def test_plan_json_sent_and_refused_later_is_aligned_again(self):
+        self.install_plan(self.example_plan())
+        self.assertEqual(self.session('6', *self.ANSWERS, 'y', '0'), 0)
+        [path] = (self.instance / 'control' / 'inbox').glob('*.json')
+        refused = json.loads(path.read_text(encoding='utf-8'))
+        write_json(self.instance / 'control' / 'processed' / path.name,
+                   {'request': refused, 'result': {'ok': False, 'error': 'refused at start'}})
+        path.unlink()
+        self.assertNotEqual(self.plan_on_disk(), self.example_plan())
+        self.assertEqual(self.session('6', 'Second try', *self.ANSWERS[1:], 'y', '0'), 0)
+        [req] = self.inbox()
+        self.assertEqual(self.plan_on_disk(), req['args']['plan'])
+        self.assertEqual(self.plan_on_disk()['tasks'][1]['title'], 'Second try')
+
+    def with_approvals(self, given=()):
+        plan = self.example_plan()
+        plan['tasks'][0]['approval_required'] = [{'id': 'OK-START', 'role': 'operator'},
+                                                 {'id': 'OK-MERGE', 'role': 'operator', 'stage': 'integrate'}]
+        self.install_plan(plan)
+        self.give(*given)
+
+    def give(self, *names):
+        stages = {'OK-START': 'start', 'OK-MERGE': 'integrate'}
+        self.write_state('approvals.json', {json.dumps([3, 'A1', x, stages[x]], separators=(',', ':')): {'by': 'human'}
+                                            for x in names})
+
+    def test_an_approval_not_yet_read_is_not_lost_by_a_new_task(self):
+        self.with_approvals()
+        self.assertEqual(self.session('4', '1', 'y', '6', '0'), 0)
+        self.assertIn('An approval you gave has not been read by Orchestrator yet', self.text)
+        self.assertNotIn('Title (a few words', self.text)
+        self.assertEqual([r['cmd'] for r in self.inbox()], ['approve'])
+
+    def test_an_approval_sent_during_the_wizard_stops_the_new_task(self):
+        self.with_approvals()
+        approve = self.key(lambda: cli.post(self.instance, 'approve', 'human', {'id': 'OK-START', 'task': 'A1'}), 'y')
+        self.assertEqual(self.session('6', *self.ANSWERS, approve, '0'), 0)
+        self.assertIn('An approval you gave has not been read by Orchestrator yet', self.text)
+        self.assertEqual([r['cmd'] for r in self.inbox()], ['approve'])
+
+    def test_approvals_to_give_again_are_named_before_the_confirmation(self):
+        self.with_approvals(given=['OK-START'])
+        self.assertEqual(self.session('6', *self.ANSWERS, 'n', '0'), 0)
+        note = 'you will be asked again for: OK-START for task A1.'
+        self.assertLess(self.text.index(note), self.text.index('Add this task to the plan?'))
+        self.assertNotIn('OK-MERGE', self.text)
+        self.assertNotIn('Remember to give', self.text)
+        self.assertEqual(self.session('6', *self.ANSWERS, 'y', '0'), 0)
+        self.assertIn('Remember to give these approvals again when menu choice 4 shows them: OK-START for task A1.',
+                      self.text)
+        self.assertEqual([r['cmd'] for r in self.inbox()], ['plan-apply'])
+
+    def test_no_note_without_approvals_or_for_finished_tasks(self):
+        self.with_approvals(given=['OK-START'])
+        self.write_state('tasks/A1.json', {'status': 'DONE'})
+        self.assertEqual(self.session('6', *self.ANSWERS, 'y', '0'), 0)
+        self.assertNotIn('asked again', self.text)
+        self.assertNotIn('Remember to give', self.text)
+
+    def test_approval_registered_during_the_confirmation_is_shown_and_asked_again(self):
+        self.with_approvals()
+        self.assertEqual(self.session('6', *self.ANSWERS, self.key(lambda: self.give('OK-START'), 'y'), 'n', '0'), 0)
+        self.assertIn('The approvals changed while you were answering.', self.text)
+        self.assertIn('asked again for: OK-START for task A1.', self.text)
+        self.assertEqual(self.text.count('Add this task to the plan?'), 2)
+        self.assertFalse((self.instance / 'control' / 'inbox').exists())
+
+    def test_plan_changed_during_the_wizard_is_explained(self):
+        self.install_plan(self.example_plan())
+        other = self.example_plan()
+        other['tasks'][0]['title'] = 'Changed elsewhere'
+        self.assertEqual(self.session('6', *self.ANSWERS, self.key(lambda: self.install_plan(other, 4), 'y'), '0'), 0)
+        self.assertIn('The plan changed while you were answering, so the task was not added.', self.text)
+        self.assertFalse((self.instance / 'control' / 'inbox').exists())
+        self.assertEqual(self.plan_on_disk(), self.example_plan())
+
+    def test_ctrl_c_after_sending_the_new_task(self):
+        self.install_plan(self.example_plan())
+        self.engine_running(interrupt)
+        self.assertEqual(self.session('6', *self.ANSWERS, 'y', '0'), 0)
+        [req] = self.inbox()
+        self.assertEqual(self.plan_on_disk(), req['args']['plan'])
+        self.assertIn('The request was already sent', self.text)
+        self.assertNotIn('Cancelled', self.text)
+
     def test_hand_edited_plan_json_is_not_overwritten(self):
         self.install_plan(self.example_plan())
         edited = self.example_plan()
@@ -407,6 +564,29 @@ class NewTask(MenuCase):
             self.assertEqual(self.session('6', *self.ANSWERS, 'y', '0'), 0)
         self.assertEqual(hook.call_args[0][1]['id'], 'T02')
         self.assertEqual(self.plan_on_disk()['tasks'][1]['approval_required'], extra)
+
+
+class AgreesWithTheEngine(Env):
+    """The menu and the real engine code must agree on which approvals are given or missing."""
+
+    def test_given_and_pending_follow_the_engine(self):
+        plan = self.plan()
+        plan['tasks'][0]['approval_required'] = [{'id': 'GO', 'role': 'technical_lead', 'stage': 'start'},
+                                                 {'id': 'MERGE', 'role': 'technical_lead', 'stage': 'integrate'}]
+        write_json(self.instance / 'plan.json', plan)
+        svc = self.service()
+
+        def ids():
+            return tuple([ap['id'] for ap in group] for group in menu.plan_approvals(self.instance))
+        self.assertEqual(ids(), ([], ['GO']))
+        self.assertTrue(self.control(svc, 'approve', id='GO', task='T1', stage='start')['ok'])
+        self.assertEqual(svc.missing_approvals(svc.task('T1'), 'start'), [])
+        self.assertEqual(ids(), (['GO'], []))
+        changed = json.loads(json.dumps(svc.plan))
+        changed['tasks'].append(self.task('T2', ['other/*']))
+        self.assertTrue(self.control(svc, 'plan-apply', plan=changed, reason=menu.NEW_TASK_REASON)['ok'])
+        self.assertEqual(svc.missing_approvals(svc.task('T1'), 'start'), ['GO'])
+        self.assertEqual(ids(), ([], ['GO']))
 
 
 class Wording(unittest.TestCase):
