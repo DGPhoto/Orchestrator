@@ -4,7 +4,8 @@
   ork pause | resume | status | questions | doctor | version | help
   ork log [--lines N] [--no-follow]               ork answer Q-007 "text" | --file FILE
   ork menu                                        numbered menu (also: ork alone, in a terminal)
-  ork new-project                                 (available in a later version)
+  ork new-project [--name N --storage S --project-dir D --github-url U --yes ...]
+                                                  create a project step by step (V06, see wizard.py)
 
 Every command works on the default project saved in the user settings, or on the
 folder given with ``--instance``. The engine commands of version 3 stay unchanged.
@@ -48,7 +49,8 @@ class System:
 
     def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
-                 open_window=None, pid_alive=None, tz=None, engine=None, stdin=None):
+                 open_window=None, pid_alive=None, tz=None, engine=None, stdin=None, open_url=None,
+                 detect_drive=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -66,6 +68,16 @@ class System:
         self.pid_alive = pid_alive or _pid_alive
         self.tz = tz
         self.engine = Path(engine) if engine else home.ENGINE_DIR
+        self.open_url = open_url or _open_url
+        self._detect_drive = detect_drive
+
+    def detect_drive(self):
+        """Google Drive for desktop folders ("My Drive"), for the project wizard."""
+        if self._detect_drive is not None:
+            return self._detect_drive()
+        from ..core.storage import detect_google_drive
+        system = {'win32': 'Windows', 'darwin': 'Darwin'}.get(self.platform, 'Linux')
+        return detect_google_drive(system=system, env=self.env, home=self.home)
 
     @property
     def home(self):
@@ -85,6 +97,14 @@ class System:
             encoding = getattr(stream, 'encoding', None) or 'ascii'
             stream.write((text + end).encode(encoding, 'replace').decode(encoding))
         stream.flush()
+
+
+def _open_url(url):
+    import webbrowser
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:  # no browser on this computer: the wizard shows the address instead
+        return False
 
 
 class Stop(Exception):
@@ -446,11 +466,27 @@ def _when(value, ctx):
         return str(value)
 
 
+def _show_approvals(ctx, approvals):
+    from .menu import STAGES
+    ctx.write('')
+    ctx.write(f'{len(approvals)} approval(s) waiting for you:', 'QUESTION')
+    for ap in approvals:
+        title = f' "{ap["title"]}"' if ap.get('title') else ''
+        ctx.write('')
+        ctx.write(f"{ap['id']}  Task {ap['task']}{title}", 'QUESTION')
+        ctx.write(f"   You are asked for {STAGES.get(ap['stage'], 'approval for the step ' + repr(ap['stage']))}.")
+        ctx.write('   Give it with: ork menu, then choice 4')
+
+
 def cmd_questions(a, ctx):
+    from .menu import pending_approvals
     instance = find_instance(a, ctx)
     items = [q for q in _questions(instance) if q.get('status') == 'open']
+    approvals = pending_approvals(instance)
     if not items:
-        ctx.write('No questions are waiting for your answer.', 'OK')
+        ctx.write('No questions are waiting for your answer.', None if approvals else 'OK')
+        if approvals:
+            _show_approvals(ctx, approvals)
         return 0
     ctx.write(f'{len(items)} question(s) waiting for your answer:', 'QUESTION')
     for q in items:
@@ -468,6 +504,8 @@ def cmd_questions(a, ctx):
         if q.get('recommendation'):
             ctx.write('   Suggested answer: ' + str(q['recommendation'])[:400])
         ctx.write(f'   Answer with: ork answer {q.get("id")} "your answer"')
+    if approvals:
+        _show_approvals(ctx, approvals)
     return 0
 
 
@@ -805,7 +843,7 @@ HELP = """Orchestrator commands:
   ork answer Q-007 "your answer"
   ork doctor          Check this computer and tell how to fix problems
   ork menu            Menu with numbered choices (also: ork with nothing after it)
-  ork new-project     Create a new project (coming in a later version)
+  ork new-project     Create a new project, step by step
   ork version         Show the version
   ork help            Show this help
 Every command uses your default project; add --instance FOLDER to use another project folder."""
@@ -834,12 +872,16 @@ def cmd_menu(a, ctx):
     return run_menu(a, ctx)
 
 
-# The project wizard (V06) plugs in here.
+def cmd_new_project(a, ctx):
+    from .wizard import cmd_new_project as run_wizard
+    return run_wizard(a, ctx)
+
+
 COMMANDS = {
     'start': cmd_start, 'stop': cmd_stop, 'pause': cmd_pause, 'resume': cmd_resume, 'status': cmd_status,
     'log': cmd_log, 'questions': cmd_questions, 'answer': cmd_answer, 'doctor': cmd_doctor,
     'version': cmd_version, 'help': cmd_help,
-    'menu': cmd_menu, 'new-project': not_available('Creating a new project'),
+    'menu': cmd_menu, 'new-project': cmd_new_project,
 }
 DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
@@ -862,8 +904,10 @@ def parser():
     sp = add('stop')
     sp.add_argument('--now', action='store_true')
     sp.add_argument('--wait', type=float, default=600, metavar='SECONDS')
-    for name in ('pause', 'resume', 'status', 'questions', 'doctor', 'version', 'help', 'menu', 'new-project'):
+    for name in ('pause', 'resume', 'status', 'questions', 'doctor', 'version', 'help', 'menu'):
         add(name)
+    from .wizard import add_options
+    add_options(add('new-project'))
     sp = add('log')
     sp.add_argument('--lines', type=int, default=20, metavar='N')
     sp.add_argument('--no-follow', action='store_true')

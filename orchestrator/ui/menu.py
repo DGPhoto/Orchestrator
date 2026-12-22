@@ -15,7 +15,8 @@ import re
 import sys
 
 from ..core.config import ConfigError, load_config
-from ..core.plan import plan_hash, validate_plan
+from ..core.plan import (AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autonomy_role, level_approvals, plan_hash,
+                         task_approvals, validate_plan)
 from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
 from . import commands
@@ -93,6 +94,8 @@ def plan_approvals(instance):
     if plan is None:
         return [], []
     recorded = _read(instance / 'state' / 'approvals.json', {})
+    project = _read(instance / 'project.json', {})  # tolerant: the engine checks everything again
+    level, role = project.get('autonomy'), autonomy_role(project)
     given, pending = [], []
     for task in plan.get('tasks') or []:
         if not isinstance(task, dict) or task.get('status', 'approved') != 'approved':
@@ -100,7 +103,8 @@ def plan_approvals(instance):
         state = _read(instance / 'state' / 'tasks' / f"{task.get('id')}.json", {})
         if state.get('status') == 'DONE':
             continue
-        for ap in task.get('approval_required') or []:
+        # Same rule as the engine: explicit approvals of the plan, otherwise the autonomy level (V06).
+        for ap in task_approvals(task, level, role, state):
             if not isinstance(ap, dict) or not ap.get('id'):
                 continue
             stage = ap.get('stage', 'start')
@@ -192,13 +196,27 @@ def next_task_id(plan):
     return f'T{n:02d}'
 
 
-def autonomy_approvals(cfg, task):
-    """Approvals required by the project's autonomy level for a new task.
+AUTONOMY_TEXT = {
+    'autonomous': 'Asks you only when it is stuck or must decide something it cannot work out.',
+    'balanced': 'Also asks your approval before each finished task goes into your project.',
+    'supervised': 'Also asks your approval before it starts each task, and before it goes into your project.',
+}
 
-    The autonomy level arrives with V06: it adds its approvals here. Until then a new task
-    needs no approval beyond the plan change itself.
-    """
+
+def autonomy_approvals(cfg, task):
+    """Approvals written in a new task. None: the task gets the approvals of the autonomy level
+    from the engine (V06), so a later change of the level still applies until the task starts."""
     return []
+
+
+def autonomy_note(level):
+    """One line for the new task summary: which approvals the autonomy level asks for."""
+    stages = [ap['stage'] for ap in level_approvals(level)]
+    if not stages:
+        return None
+    when = ' and '.join({'start': 'before it starts', 'integrate': 'before it goes into your project'}[s]
+                        for s in stages)
+    return f'Your approval is asked {when} (change this in menu choice 7).'
 
 
 # --- the menu -----------------------------------------------------------------------------------
@@ -341,8 +359,44 @@ class Menu:
         self.say('Automatic checks: ' + (', '.join(map(str, steps)) or 'none'))
         storage = (cfg.data.get('storage') or {}).get('mode', 'github')
         self.say(f'Where the project is kept: {storage}')
+        self.say(f"AI assistants writing code at the same time: {cfg.data['workers']['development']}")
+        level = cfg.data.get('autonomy')
+        self.say('How much Orchestrator asks you: '
+                 + (f'{level}. {AUTONOMY_TEXT[level]}' if level in AUTONOMY_TEXT
+                    else 'not set: only the approvals written in the plan.'))
         self.say(f'Default project file: {self.ctx.settings}')
-        self.say(f"To change these settings, edit {instance / 'project.json'} and restart Orchestrator.")
+        self.say(f"To change the other settings, edit {instance / 'project.json'} and restart Orchestrator.")
+        if self.read('Type 1 to change how much Orchestrator asks you, or press Enter to go back: ') == '1':
+            return self.change_autonomy(instance, level)
+        return 0
+
+    def ask_autonomy(self, current):
+        choices = [(lvl, f'{lvl}: {AUTONOMY_TEXT[lvl]}') for lvl in AUTONOMY_LEVELS]
+        return self.ask_choice('How much should Orchestrator ask you before going ahead?', choices,
+                               current if current in AUTONOMY_LEVELS else DEFAULT_AUTONOMY)
+
+    def change_autonomy(self, instance, current):
+        level = self.ask_autonomy(current)
+        if level == current:
+            self.say('Nothing was changed.')
+            return 0
+        if not self.confirm(f'Change it to "{level}"? It applies to the tasks that have not started yet.'):
+            return 0
+        path = instance / 'project.json'
+        try:
+            raw = json.loads(path.read_bytes().decode('utf-8-sig'))
+            if not isinstance(raw, dict):
+                raise ValueError('not an object')
+            raw['autonomy'] = level
+            load_config(instance, json.dumps(raw).encode('utf-8'))  # the new file must stay valid
+        except (ConfigError, ValueError, TypeError, KeyError, AttributeError, UnicodeError) as ex:
+            raise Stop(f'The project settings have a problem. {settings_problem(ex)} '
+                       'Check your computer with menu choice 9.') from ex
+        write_json(path, raw)
+        running = engine_state(instance, self.ctx) != 'stopped'
+        self.say(f'Saved: "{level}". It applies to the tasks that have not started yet'
+                 + ('; Orchestrator uses it as soon as the steps running now end.' if running
+                    else '; Orchestrator uses it when it starts.'), 'OK')
         return 0
 
     def do_new_project(self):
@@ -555,6 +609,9 @@ class Menu:
         self.say('  Done when: ' + '; '.join(criteria))
         self.say('  May change: ' + ('the whole project' if paths == [WHOLE_PROJECT] else ', '.join(paths)))
         self.say(f'  Urgency: {priority}')
+        note = None if approvals else autonomy_note(cfg.data.get('autonomy'))
+        if note:
+            self.say('  ' + note)
         while True:
             given = plan_approvals(instance)[0]
             names = ', '.join(f"{ap['id']} for task {ap['task']}" for ap in given)

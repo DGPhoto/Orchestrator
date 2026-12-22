@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .util import OrchestratorError, safe_name
 from . import storage as _storage
+from .plan import AUTONOMY_LEVELS
 
 
 class ConfigError(OrchestratorError):
@@ -206,6 +207,9 @@ class ProjectConfig:
                         changes.append(f'workers.{field}: {old[field]} -> {new[field]}')
             elif key == 'validation':
                 changes.extend('validation.' + field for field in changed(old, new))
+            elif key == 'autonomy':
+                # V06: modificabile a caldo; vale per i task non ancora avviati.
+                changes.append(f'autonomy: {old} -> {new}')
             elif key == 'agents' and self.agents.keys() == candidate.agents.keys():
                 for aid in sorted(self.agents):
                     for field in changed(self.agents[aid], candidate.agents[aid]):
@@ -228,6 +232,8 @@ class ProjectConfig:
             errors.append('monitoring.config_reload_warn_seconds: numero non negativo richiesto')
         if d.get('schema_version') != 1:
             errors.append('schema_version deve essere 1')
+        if 'autonomy' in d and d['autonomy'] not in AUTONOMY_LEVELS:
+            errors.append('autonomy: use "autonomous", "balanced" or "supervised"')
         proj = d.get('project') or {}
         if not _ID.match(str(proj.get('id', ''))):
             errors.append('project.id mancante o non valido')

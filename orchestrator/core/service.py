@@ -21,8 +21,8 @@ from .eventlog import EventLog, read_events
 from .gitops import StopRequested
 from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
-from .plan import (ancestors, compare_revisions, delta, plan_hash, plan_text, priority_rank, task_conflicts,
-                   tasks_by_id, validate_plan, with_scope_added)
+from .plan import (ancestors, autonomy_role, compare_revisions, delta, plan_hash, plan_text, priority_rank,
+                   task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
 from .questions import OPEN, Questions
 from .procs import (ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
 from .reports import dashboard_html, progress_md, write_tolerant
@@ -204,10 +204,46 @@ class Service:
         rev = (self.svc.get('plan') or {}).get('rev')
         return json.dumps([rev, task['id'], approval['id'], approval.get('stage', 'start')], separators=(',', ':'))
 
+    def task_approvals(self, task, state=None):
+        """Approvazioni effettive (V06): `approval_required` esplicito, altrimenti il livello di autonomia
+        (quello fissato all'avvio del task, o quello attuale per un task non ancora avviato)."""
+        if state is None and 'approval_required' not in task:
+            state = self.store.task(task['id'])
+        return task_approvals(task, self.config.data.get('autonomy'), autonomy_role(self.config.data), state)
+
     def missing_approvals(self, task, stage):
         got = self.store.get('approvals.json', {})
-        return [a['id'] for a in task.get('approval_required', []) if a.get('stage', 'start') == stage
+        return [a['id'] for a in self.task_approvals(task) if a.get('stage', 'start') == stage
                 and self.approval_key(task, a) not in got]
+
+    def announce_approvals(self):
+        """Una riga QUESTION nel log attività per ogni approvazione in attesa (una volta per revisione del
+        piano), con le stesse regole del menu: l'approvazione di integrazione è in attesa solo quando il
+        lavoro è pronto per entrare nel progetto."""
+        if not self.plan:
+            return
+        got = self.store.get('approvals.json', {})
+        states = self.store.tasks()
+        announced = set(self.svc.get('approvals_announced') or [])
+        pending = []
+        for task in self.tasks():
+            if task.get('status', 'approved') != 'approved':
+                continue
+            s = states.get(task['id']) or {}
+            if s.get('status') == DONE:
+                continue
+            for ap in self.task_approvals(task, s):
+                stage = ap.get('stage', 'start')
+                key = self.approval_key(task, ap)
+                if key in got or (stage == 'integrate' and s.get('step') != STEP_INTEGRATE):
+                    continue
+                pending.append(key)
+                if key not in announced:
+                    self.log.warn('GOVERNANCE', f"{task['id']}: approvazione {ap['id']} ({stage}) in attesa",
+                                  task=task['id'], event='blocked', title=task.get('title') or '',
+                                  approval=ap['id'], stage=stage)
+        if pending or 'approvals_announced' in self.svc:
+            self.svc['approvals_announced'] = pending
 
     def record_progress(self, task, t):
         self._last_report = 0.0
@@ -656,6 +692,12 @@ class Service:
                 if self._reload_config():
                     self.dispatch()
         self.drain_accounting()
+        try:
+            self.announce_approvals()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # Solo una riga del log attività: non ferma mai il coordinatore; si riprova al giro dopo
+            # (le approvazioni restano visibili nel menu e in `ork questions`).
+            pass
         self.update_status()
         self.heartbeat()
         self.reports()
@@ -923,6 +965,9 @@ class Service:
         agent = self.config.role_agent(role) if role else None
         if agent:
             self.services.note_attempt(agent)
+        if not s.get('started') and 'autonomy' not in s:
+            # V06: il livello in vigore all'avvio resta per questo task anche se cambia dopo.
+            s['autonomy'] = self.config.data.get('autonomy')
         s['status'] = RUNNING_STATUS[step]
         s['step'] = step
         s.pop('waiting_reason', None)
@@ -1317,7 +1362,7 @@ class Service:
             return self.cmd_answer(who, a)
         if cmd == 'approve':
             ap_id = a['id']
-            matches = [(t, ap) for t in self.tasks() for ap in t.get('approval_required', [])
+            matches = [(t, ap) for t in self.tasks() for ap in self.task_approvals(t)
                        if ap['id'] == ap_id and (not a.get('task') or t['id'] == a['task'])
                        and (not a.get('stage') or ap.get('stage', 'start') == a['stage'])]
             if len(matches) != 1:

@@ -13,6 +13,14 @@
     "schema_version": {
       "const": 1
     },
+    "autonomy": {
+      "enum": [
+        "autonomous",
+        "balanced",
+        "supervised"
+      ],
+      "description": "V06. How often Orchestrator asks for approvals. autonomous: only when stuck; balanced: also before each finished task goes into the project (approval stage integrate); supervised: also before each task starts (stage start). Applies to tasks without an explicit approval_required, from the next task that starts. Absent: no extra approvals (3.x behavior). The project wizard writes balanced by default."
+    },
     "project": {
       "type": "object",
       "required": [

@@ -117,18 +117,46 @@ versione approvata del programma, come **file normali, senza cartella `.git`**.
 - Esclusioni dalla copia: `.git`, cartelle di stato dell'istanza, file segreti (`.env`, `.pem`, `.key`).
 
 ### Creazione guidata del progetto (V06)
-`ork new-project` (anche dal menu) chiede, con predefiniti:
-1. nome del progetto; 2. cartella di progetto (esistente o nuova); 3. archiviazione: GitHub
-(predefinito consigliato se `gh` autenticato o se l'utente incolla un URL valido), Google Drive
-(proposto se rilevato), cartella locale; 4. agenti AI: rileva `claude` e `codex` sul PATH e se hanno
-fatto il login (senza lanciare richieste a pagamento; usare comandi di versione/stato); se ne trova
-due: coder ChatGPT/Codex, reviewer Claude; se ne trova uno solo: due agenti distinti con la stessa
-CLI (es. `claude-coder` e `claude-reviewer`), così la regola "coder ≠ reviewer" resta rispettata;
-se nessuno: spiega come installarne uno e si ferma senza errori; 5. comando di validazione: propone
-`pytest`/`unittest` se trova test, altrimenti controllo di sintassi `compileall`.
-Crea la cartella dell'istanza (in `<cartella motore>/instances/<nome>` o percorso scelto),
-`project.json`, `plan.json` vuoto, i template di istruzioni coder/reviewer, imposta l'istanza come
-predefinita. Ogni file generato passa la validazione di configurazione esistente.
+`ork new-project` (anche dal menu, voce 8; con `--name … --yes` senza domande, per script e test)
+chiede, in quest'ordine, con predefiniti e una riga di spiegazione per ogni scelta (decisione
+dell'operatore, prevale sulla prima stesura; dettagli in `docs/V4-V06.md`):
+1. **nome del progetto**;
+2. **destinazione**: GitHub (consigliato, predefinito), Google Drive (proposto se rilevato), cartella
+   locale. Cartella locale/Drive: cartella di progetto esistente o nuova (creata con conferma).
+   GitHub con repository esistente: l'utente incolla l'URL, verificato con `git ls-remote`
+   (iniettabile), con messaggi chiari su accesso negato, repository inesistente, rete assente.
+   GitHub senza repository: se `gh` è installato e autenticato propone `gh repo create <nome> --private`
+   (privato come predefinito, conferma esplicita); altrimenti apre `https://github.com/new` nel browser
+   (iniettabile), spiega cosa compilare (nome, Private, nessun README) e attende l'URL, che verifica.
+   Repository vuoto: alla conferma finale la procedura crea il primo commit (file di una cartella
+   indicata dall'utente, con le esclusioni della V05, o un README minimo) e lo pubblica su `main`;
+3. **agenti AI**: rileva `claude` e `codex` sul PATH e lo stato del login senza richieste a pagamento
+   (solo `--version` e `codex login status`); chiede quale fa il **coder** e quale il **reviewer**
+   (predefinito: coder ChatGPT/Codex, reviewer Claude). Con una sola CLI, o la stessa scelta per
+   entrambi, due agenti distinti (es. `claude-coder` e `claude-reviewer`): la regola
+   "coder ≠ reviewer" resta rispettata. Nessun agente: spiega come installarne uno ed esce senza
+   errori, prima di qualsiasi altra domanda;
+4. **numero di coder in parallelo** (`workers.development`, 1–3, predefinito 1), con l'avviso che più
+   agenti consumano più in fretta l'abbonamento; il reviewer resta uno;
+5. **livello di autonomia**, nuovo campo `autonomy` di `project.json` (predefinito `balanced`;
+   assenza del campo = comportamento 3.x):
+   `autonomous` chiede solo quando è bloccato o deve decidere qualcosa che non può dedurre;
+   `balanced` in più chiede l'approvazione prima che ogni task entri nel progetto (stage `integrate`);
+   `supervised` in più chiede l'approvazione prima di iniziare ogni task (stage `start`).
+   Si usa il meccanismo `approval_required`: i task senza `approval_required` esplicito (compresi quelli
+   creati da "New task") ricevono le approvazioni del livello; un `approval_required` esplicito prevale.
+   Il livello in vigore all'avvio di un task resta fissato nel suo stato, quindi un cambio (da
+   "Project settings", voce 7, ricaricato a caldo) vale per i task non ancora avviati. Ogni approvazione
+   in attesa compare una volta in `activity.log` come QUESTION che rimanda a `ork questions` / menu voce 4;
+   `ork questions` elenca anche le approvazioni in attesa;
+6. **comando di validazione**: `pytest`/`unittest` se trova test, altrimenti controllo di sintassi
+   (con `ast`, equivalente a `compileall` senza lasciare `__pycache__` nel progetto), o un comando proprio.
+Nulla viene scritto prima della conferma finale, salvo il repository GitHub creato su richiesta esplicita.
+Crea la cartella dell'istanza (in `<cartella motore>/instances/<nome>` o `--instance-dir`),
+`project.json`, `plan.json` vuoto, i template di istruzioni coder/reviewer in inglese, imposta
+l'istanza come predefinita. Ogni file generato passa la validazione di configurazione esistente.
+Rifiuta di sovrascrivere un'istanza esistente senza conferma (con conferma salva prima le vecchie
+impostazioni in `backup-<ora>/`) e non tocca mai un'istanza in esecuzione.
 
 ### Installazione (V07)
 - L'utente scarica lo zip della release da GitHub, lo estrae, e fa doppio clic su

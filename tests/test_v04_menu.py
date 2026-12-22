@@ -186,14 +186,15 @@ class InputHandling(MenuCase):
 
 class ReusesTheSimpleCommands(MenuCase):
     def test_status_doctor_settings_and_new_project(self):
-        self.assertEqual(self.session('3', '9', '7', '8', '0'), 0)
+        self.assertEqual(self.session('3', '9', '7', '', '8', '0'), 0)
         self.assertIn('Status: Show what is happening right now.', self.text)
         self.assertIn('Orchestrator: stopped', self.text)
         self.assertIn('Python 3.12.1', self.text)
         self.assertIn('Project folder: ' + str(self.instance), self.text)
         self.assertIn('Automatic checks: test', self.text)
         self.assertIn(str(self.instance / 'project.json'), self.text)
-        self.assertIn('Creating a new project is not available in this version yet', self.text)
+        self.assertIn('No AI assistant was found', self.text)
+        self.assertIn('No project was created', self.text)
         self.assertEqual(self.menus_shown(), 5)
 
     def test_start_uses_the_background_start(self):

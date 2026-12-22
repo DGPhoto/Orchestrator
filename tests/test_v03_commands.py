@@ -107,12 +107,13 @@ class Simple(V03Case):
                          'menu', 'new-project', 'version', 'help', '--no-log-window', '--lines N', 'Ctrl+C'):
                 self.assertIn(name, self.text)
 
-    def test_new_project_is_reserved(self):
+    def test_new_project_is_available(self):
+        # V06: the wizard is registered; without AI assistants it explains and exits cleanly.
         for name in ('new-project',):
             self.assertIn(name, commands.COMMANDS)
-            self.assertEqual(self.orch_default(name), 2)
-            self.assertIn('not available in this version yet', self.text)
-            self.assertIn('ork help', self.text)
+            self.assertEqual(self.orch_default(name), 0)
+            self.assertIn('No AI assistant was found', self.text)
+            self.assertIn('No project was created', self.text)
 
     def test_user_text_has_no_internal_jargon(self):
         text = commands.HELP + commands.NO_PROJECT

@@ -24,6 +24,45 @@ WORK_FIELDS = ('title', 'description', 'description_file', 'objective', 'reposit
 REQUIRED = ('id', 'title', 'description', 'objective', 'stream', 'priority', 'repository',
             'integration_branch', 'allowed_paths', 'acceptance_criteria')
 
+# V06: livello di autonomia (`autonomy` in project.json). Assente = comportamento 3.x (nessuna
+# approvazione aggiunta). Il livello dà le approvazioni ai task SENZA `approval_required` esplicito
+# (un `approval_required` esplicito, anche vuoto, prevale); il livello in vigore quando il task parte
+# resta fissato nel suo stato (`autonomy`), così un cambio successivo vale per i task non ancora avviati.
+AUTONOMY_LEVELS = ('autonomous', 'balanced', 'supervised')
+DEFAULT_AUTONOMY = 'balanced'
+AUTONOMY_STAGES = {'autonomous': (), 'balanced': ('integrate',), 'supervised': ('start', 'integrate')}
+AUTONOMY_IDS = {'start': 'START', 'integrate': 'INTEGRATE'}
+
+
+def autonomy_role(data):
+    """Ruolo richiesto per le approvazioni del livello: il primo ruolo operatore (predefinito `operator`)."""
+    roles = ((data or {}).get('governance') or {}).get('operator_roles') if isinstance(data, dict) else None
+    if isinstance(roles, list) and roles and isinstance(roles[0], str) and roles[0]:
+        return roles[0]
+    return 'operator'
+
+
+def level_approvals(level, role='operator'):
+    """Approvazioni richieste dal livello di autonomia (lista vuota per livello assente o sconosciuto)."""
+    return [{'id': AUTONOMY_IDS[stage], 'role': role, 'stage': stage}
+            for stage in AUTONOMY_STAGES.get(level, ()) if isinstance(level, str)]
+
+
+def task_approvals(task, level=None, role='operator', state=None):
+    """Approvazioni effettive di un task: quelle esplicite del piano, altrimenti quelle del livello.
+
+    `state` è lo stato persistito del task: se il task è partito vale il livello fissato all'avvio
+    (`state['autonomy']`); un task partito prima della V06 (nessun livello fissato) non ne riceve.
+    """
+    if 'approval_required' in task:
+        return [ap for ap in task.get('approval_required') or [] if isinstance(ap, dict)]
+    if isinstance(state, dict):
+        if 'autonomy' in state:
+            level = state['autonomy']
+        elif state.get('started'):
+            level = None
+    return level_approvals(level, role)
+
 
 def plan_text(plan):
     return json.dumps(plan, indent=2, ensure_ascii=False) + '\n'
