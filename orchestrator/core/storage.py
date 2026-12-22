@@ -52,7 +52,10 @@ RECOVERED_DIR = 'recovered'  # in BACKUP_DIR: file trovati dove il motore non se
 DEFAULT_KEEP = 5
 DEFAULT_SCAN_SECONDS = 300
 DEFAULT_BRANCH = 'main'
-ENGINE_IDENTITY = {'name': 'Orchestrator', 'email': 'orchestrator@localhost'}
+# V22 (X15): metadati tecnici Git, mai mostrati all'utente. Un solo indirizzo impersonale per tutti i
+# commit del motore (dominio riservato `.invalid`, RFC 2606), definito solo qui. Eccezione in docs/V4-V22.md.
+GIT_EMAIL = 'engine@orchestrator.invalid'
+ENGINE_IDENTITY = {'name': 'Orchestrator', 'email': GIT_EMAIL}
 # Contenuto identico byte per byte fra commit e cartella, nomi non citati, percorsi lunghi su Windows.
 GIT_OPTS = ('-c', 'core.autocrlf=false', '-c', 'core.quotepath=false', '-c', 'core.longpaths=true',
             '-c', 'core.precomposeunicode=true', '-c', 'commit.gpgsign=false')
@@ -236,6 +239,12 @@ def apply_defaults(data, root):
         names = ', '.join(branches) if isinstance(branches, dict) and branches else 'none configured'
         errors.append(f'storage.branch: use one of the integration branches of the repository ({names})')
     return errors
+
+
+def git_identity(who):
+    """Identità tecnica di un commit fatto per conto di una persona: il suo ID come nome, l'indirizzo
+    impersonale del motore come email (mai uno costruito dal nome)."""
+    return {'name': str(who), 'email': GIT_EMAIL}
 
 
 # ------------------------------------------------------------------ Google Drive per desktop
@@ -1566,7 +1575,7 @@ class Storage:
         gi.run(repo, *GIT_OPTS, 'add', '-A', '-f')
         if gi.rc(repo, 'diff', '--cached', '--quiet') != 0:
             gi.run(repo, *GIT_OPTS, 'commit', '-q', '--no-verify', '-m', 'Changes made in the project folder',
-                   identity={'name': who, 'email': f'{safe_name(who)}@localhost'})
+                   identity=git_identity(who))
         commit = gi.sha(repo)
         if head != base:
             gi.run(repo, 'checkout', '-q', '-B', '_storage_merge', head)

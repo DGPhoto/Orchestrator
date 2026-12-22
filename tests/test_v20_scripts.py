@@ -217,7 +217,7 @@ class InstallationSavesItsPython(V07Case):
         self.assertIsNone(installer.python_path_text(c(python='python3')))
         self.assertEqual(installer.python_path_text(c('win32', python='C:\\Python312\\python.exe')),
                          'C:\\Python312\\python.exe')
-        self.assertIsNone(installer.python_path_text(c('win32', python='C:\\Users\\Zoë\\python.exe')))
+        self.assertIsNone(installer.python_path_text(c('win32', python='C:\\Données\\python.exe')))
         self.assertIsNone(installer.python_path_text(c('win32', python='/usr/bin/python3')))
 
 

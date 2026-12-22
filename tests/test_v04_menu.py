@@ -533,11 +533,11 @@ class NewTask(MenuCase):
 
     def test_invalid_input_is_explained_and_asked_again(self):
         answers = ['', 'Monthly report', '', 'Print the visits', '', 'Opens', '',
-                   '/etc/passwd', r'C:\Users\x', '../other', '.env', 'src/a:b', '', '9', '1', 'n', '0']
+                   '/outside/x', r'C:\outside\x', '../other', '.env', 'src/a:b', '', '9', '1', 'n', '0']
         self.assertEqual(self.session('6', *answers), 0)
         for message in ('The title cannot be empty.', 'The description cannot be empty.',
                         'Write at least one point',
-                        '"/etc/passwd" is outside the project', r'"C:\Users\x" is outside the project',
+                        '"/outside/x" is outside the project', r'"C:\outside\x" is outside the project',
                         '"../other" is outside the project', '"src/a:b" contains ":"',
                         '"9" is not in the list. Type a number from 1 to 2.',
                         'May change: the whole project', 'Urgency: P1', 'Nothing was changed.'):
