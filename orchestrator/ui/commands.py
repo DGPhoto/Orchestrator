@@ -12,15 +12,18 @@ Processes, windows, PATH lookups, clock and streams (input too) come from ``Syst
 never start a real engine, terminal or AI assistant.
 """
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from .. import __version__
-from ..core.config import ConfigError, load_config
+from ..core.config import ConfigError, IdentityError, load_config
 from ..core.util import ProcessLock, iso, is_locked, pid_alive as _pid_alive, read_json, write_json
 from . import home, platform_open
 from .activity import local_time
@@ -134,21 +137,115 @@ def engine_state(instance, ctx):
     return 'stopped'
 
 
-def identity(instance, group):
+SETTINGS_FILE = 'the project settings (project.json)'
+
+
+def settings_problem(ex):
+    """One English sentence for a project.json problem. The internal diagnosis is not shown here:
+    the engine writes it in its technical log (logs/orchestrator.log) when it rejects the file."""
+    text = str(ex)
+    if isinstance(ex, IdentityError):
+        return identity_problem(ex.who, ex.roles)
+    if isinstance(ex, json.JSONDecodeError) or 'JSON' in text:
+        where = re.search(r'line (\d+) column (\d+)', text)
+        return (f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} is not a valid settings file'
+                + (f' (near line {where.group(1)}, column {where.group(2)})' if where else '')
+                + '. Check for a missing quote, comma or bracket.')
+    if isinstance(ex, FileNotFoundError) or 'assente' in text:
+        return f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} is missing.'
+    if isinstance(ex, (OSError, UnicodeError)):
+        return f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} could not be read ({type(ex).__name__}).'
+    keys = []
+    for item in re.findall(r'^- (\S+)', text, re.M):
+        key = item.rstrip(':')
+        if key not in keys:
+            keys.append(key)
+    if keys:
+        shown = ', '.join(keys[:8]) + (f' and {len(keys) - 8} more' if len(keys) > 8 else '')
+        return f'Some settings in {SETTINGS_FILE} are missing or wrong: {shown}.'
+    return f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} have a problem.'
+
+
+def identity_problem(who, roles=None):
+    if roles is None:
+        return (f'The project settings use "{who}" as your name, but "{who}" is not in the list of people of '
+                'this project. In project.json, under "governance", set "default_human" to a name listed in '
+                '"humans" (or remove it to use "human").')
+    if not roles:
+        return 'No one is allowed to do this yet. Add the needed roles in project.json, under "governance".'
+    return (f'"{who}" is not authorized to do this. In project.json, under "governance", give "{who}" '
+            f'one of these roles: {", ".join(roles)}.')
+
+
+TECHNICAL_LOG = 'The details are in the technical log (logs/orchestrator.log in the project folder).'
+# Engine refusals that reach the simple commands (pause, resume, stop, answer), in plain English.
+REFUSALS = (
+    ('modalità protetta', 'Work is paused for safety: only stop, pause, resume and answers are accepted now. '
+                          'See the open questions with: ork questions'),
+    ('domanda inesistente', 'This question does not exist. See the open questions with: ork questions'),
+    ('domanda già', 'This question was already answered or closed.'),
+    ('Processi da riconciliare prima della risposta',
+     'This question closes by itself when an earlier process has ended; it does not need an answer.'),
+    ('Risposta precedente da riconciliare', 'An earlier answer is still being saved. Restart Orchestrator '
+                                            '(ork stop, then ork start) and try again.'),
+    ('richiesta senza firma valida', 'The request could not be verified and was ignored.'),
+)
+
+
+def refusal(error):
+    """English reason for a request refused by the engine. Its own text stays in the technical log;
+    an identity problem never suggests --as, an option of the version 3 commands only."""
+    text = one_line(error or '')
+    who = re.search(r"'([^']*)'", text)
+    name = who.group(1) if who else 'human'
+    if text.startswith('Unknown identity'):
+        return identity_problem(name)
+    if 'is not authorized' in text:
+        roles = text.split('one of these roles:', 1)[1].strip(' .').split(', ') if 'one of these roles:' in text else []
+        return identity_problem(name, roles)
+    if text.startswith('No roles are authorized'):
+        return identity_problem(name, [])
+    if 'cannot answer this question' in text:
+        role = re.search(r'recipient \(([^)]*)\)', text)
+        return (f'"{name}" cannot answer this question. In project.json, under "governance", give "{name}" '
+                f'the role "{role.group(1) if role else "operator"}" or an operator role.')
+    if not text:
+        return 'no reason given.'
+    for start, english in REFUSALS:
+        if start in text:
+            return english
+    if '--as' in text or not text.isascii() or re.match(r'[A-Z][A-Za-z]*Error: ', text):
+        return 'Orchestrator could not apply it now. ' + TECHNICAL_LOG
+    return text
+
+
+def active_identity(instance):
+    """Identity of the settings the running engine verified and uses (published in state/service.json)."""
+    who = _read(instance / 'state' / 'service.json', {}).get('default_human')
+    return who if isinstance(who, str) and who else 'human'
+
+
+def identity(instance, group, live=False):
+    """Default identity for a request. With ``live`` (engine running) an unreadable or rejected
+    project.json does not block the request: the engine keeps its last valid settings, so the
+    identity comes from them and the engine checks the roles again before applying anything."""
     try:
-        return load_config(instance).resolve_human(None, group)
+        cfg = load_config(instance)
+    except (ConfigError, OSError, ValueError, UnicodeError) as ex:
+        if live:
+            return active_identity(instance)
+        raise Stop(f'{settings_problem(ex)} Check your computer with: ork doctor') from ex
+    try:
+        return cfg.resolve_human(None, group)
     except ConfigError as ex:
-        raise Stop(f'The project settings have a problem: {one_line(ex)} Check your computer with: ork doctor') from ex
-    except (OSError, ValueError) as ex:
-        raise Stop(f'The project settings could not be read ({type(ex).__name__}). '
-                   'Check your computer with: ork doctor') from ex
+        raise Stop(settings_problem(ex)) from ex
 
 
 def request(ctx, instance, cmd, args, group, done, queued):
     """Send an operator request; wait briefly for the engine to apply it."""
     from .. import cli
-    who = identity(instance, group)
     running = engine_state(instance, ctx) != 'stopped'
+    who = identity(instance, group, live=running)
     rid = None
     try:
         rid = cli.post(instance, cmd, who, args)
@@ -162,7 +259,7 @@ def request(ctx, instance, cmd, args, group, done, queued):
                 if result.get('ok'):
                     ctx.write(done, 'OK')
                     return 0
-                ctx.write(f"The request was refused: {result.get('error') or 'no reason given'}", 'ERROR')
+                ctx.write(f"The request was refused: {refusal(result.get('error'))}", 'ERROR')
                 return 1
             ctx.sleep(0.5)
         ctx.write('The request was received. It will be applied when the current step ends.')
@@ -287,7 +384,7 @@ def cmd_stop(a, ctx):
     if engine_state(instance, ctx) == 'stopped':
         ctx.write('Orchestrator is not running.')
         return 0
-    rid = cli.post(instance, 'stop', identity(instance, 'operator_roles'), {'now': a.now})
+    rid = cli.post(instance, 'stop', identity(instance, 'operator_roles', live=True), {'now': a.now})
     ctx.write('Stopping now. Unfinished work is kept for later.' if a.now
               else 'Stopping. Work in progress finishes first; this can take a while.')
     ctx.write('Waiting', end='')
@@ -301,7 +398,7 @@ def cmd_stop(a, ctx):
             result = cli.processed_result(instance, rid)
             if result is not None and not result.get('ok'):
                 ctx.write('')
-                ctx.write(f"The stop request was refused: {result.get('error') or 'no reason given'}", 'ERROR')
+                ctx.write(f"The stop request was refused: {refusal(result.get('error'))}", 'ERROR')
                 return 1
             ctx.write('.', end='')
             ctx.sleep(1)
@@ -370,6 +467,9 @@ def cmd_answer(a, ctx):
             text = Path(a.file).read_text(encoding='utf-8')
         except OSError as ex:
             raise Stop(f'The file {a.file} could not be read ({type(ex).__name__}).') from ex
+        except UnicodeError as ex:
+            raise Stop(f'The file {a.file} is not plain text in UTF-8. Save it again choosing the UTF-8 '
+                       'encoding (most editors offer it in "Save as"), then repeat the command.') from ex
     else:
         text = a.text
     if not text or not text.strip():
@@ -402,16 +502,19 @@ def cmd_log(a, ctx):
 
     position, pending, ident = 0, b'', None
     try:
+        lines = []
         try:
             with open(path, 'rb') as f:
-                ident = identity_of(os.fstat(f.fileno()))
-                data = f.read()
+                st = os.fstat(f.fileno())
+                ident, position = identity_of(st), st.st_size
+                # Only the last lines are read, from the end: a long log is never loaded whole.
+                for line in lines_backwards(f, position):
+                    if len(lines) >= a.lines:
+                        break
+                    lines.append(line)
         except FileNotFoundError:
-            data = b''
             ctx.write('No activity yet.')
-        position = len(data)
-        lines = data.decode('utf-8', 'replace').splitlines()
-        for line in lines[-a.lines:] if a.lines > 0 else []:
+        for line in reversed(lines):
             _show(ctx, line)
         if a.no_follow:
             return 0
@@ -441,21 +544,40 @@ def cmd_log(a, ctx):
 
 # --- status ------------------------------------------------------------------------------------
 
+STATUS_LINES = 8
 IN_PROGRESS = ('DEVELOPING', 'VALIDATING', 'REVIEWING', 'FIXING', 'INTEGRATING')
 BLOCKED = ('BLOCKED_HUMAN', 'BLOCKED_TECHNICAL', 'SUSPENDED')
 
 
-def last_error(instance, size=262144):
+def lines_backwards(f, end, block=65536):
+    """Lines of the binary file ``f`` before offset ``end``, last line first, read in blocks from
+    the end. Lines are cut on newline bytes, so a character is never split. The empty text after a
+    final newline is not a line."""
+    pos, rest, last = end, b'', True
+    while pos > 0:
+        size = min(block, pos)
+        pos -= size
+        f.seek(pos)
+        parts = (f.read(size) + rest).split(b'\n')
+        rest = parts[0]
+        for raw in reversed(parts[1:]):
+            if not (last and raw == b''):
+                yield raw.decode('utf-8', 'replace').rstrip('\r')
+            last = False
+    if rest or not last:
+        yield rest.decode('utf-8', 'replace').rstrip('\r')
+
+
+def last_error(instance):
+    """Most recent ERROR line of the whole activity log (searched from the end), or None."""
     path = instance / 'logs' / 'activity.log'
     try:
         with open(path, 'rb') as f:
-            f.seek(max(0, path.stat().st_size - size))
-            text = f.read().decode('utf-8', 'replace')
+            for line in lines_backwards(f, os.fstat(f.fileno()).st_size):
+                if _level(line) == 'ERROR':
+                    return line
     except OSError:
         return None
-    for line in reversed(text.splitlines()):
-        if _level(line) == 'ERROR':
-            return line
     return None
 
 
@@ -496,17 +618,27 @@ def cmd_status(a, ctx):
     else:
         ctx.write('Questions: none')
 
-    problems = 0
+    # At most STATUS_LINES lines in all: beyond the room left, the AI services are grouped in one line.
+    room = STATUS_LINES - 5 - bool(svc.get('safe_mode'))
+    problems = []
     for sid, s in sorted(_read(instance / 'state' / 'services.json', {}).items()):
         if not isinstance(s, dict) or s.get('status') in (None, 'AVAILABLE'):
             continue
-        problems += 1
         if s['status'] in ('WAITING_QUOTA', 'WAITING_RATE_LIMIT', 'TEMPORARILY_UNAVAILABLE'):
             text = 'subscription limit reached' if s['status'] == 'WAITING_QUOTA' else 'temporarily unavailable'
             when = s.get('next_attempt') or s.get('until')
-            ctx.write(f'AI {sid}: {text}.' + (f' Next attempt at {_when(when, ctx)}.' if when else ''), 'WARN')
+            problems.append((f'AI {sid}: {text}.' + (f' Next attempt at {_when(when, ctx)}.' if when else ''), 'WARN'))
         else:
-            ctx.write(f'AI {sid}: needs your attention. See: ork questions', 'ERROR')
+            problems.append((f'AI {sid}: needs your attention. See: ork questions', 'ERROR'))
+    if len(problems) > room:
+        rest = problems[room - 1:]
+        attention = any(level == 'ERROR' for _, level in rest)
+        problems = problems[:room - 1] + [(
+            f'AI: {len(rest)} more services are limited or unavailable.'
+            + (' Some need your attention. See: ork questions' if attention else ''),
+            'ERROR' if attention else 'WARN')]
+    for text, level in problems:
+        ctx.write(text, level)
     if not problems:
         ctx.write('AI limits: none reached')
 
@@ -531,13 +663,19 @@ def _writable(path):
         if path.parent == path:
             return False
         path = path.parent
-    probe = path / f'.ork-doctor-{os.getpid()}.tmp'
+    # mkstemp creates a new file exclusively (O_EXCL, never through a link): only that file is removed.
     try:
-        probe.write_bytes(b'')
-        probe.unlink()
-        return True
+        fd, probe = tempfile.mkstemp(prefix='.ork-doctor-', suffix='.tmp', dir=path)
     except OSError:
         return False
+    try:
+        os.close(fd)
+    finally:
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+    return True
 
 
 def _available(ctx, program):
@@ -593,7 +731,7 @@ def doctor_checks(ctx, instance=None, project_error=None):
     try:
         cfg = load_config(instance)
     except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
-        yield 'ERROR', f'The project settings have a problem: {one_line(ex)}', \
+        yield 'ERROR', f'The project settings have a problem. {settings_problem(ex)}', \
             f'Correct {instance / "project.json"} or create the project again with: ork new-project'
         return
     yield 'OK', 'Project settings are valid', None

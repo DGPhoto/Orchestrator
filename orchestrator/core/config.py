@@ -17,6 +17,15 @@ class ConfigError(OrchestratorError):
     pass
 
 
+class IdentityError(ConfigError):
+    """Identity unknown (roles is None) or without an authorized role; the text stays the 3.x one."""
+
+    def __init__(self, message, who, roles=None):
+        super().__init__(message)
+        self.who = who
+        self.roles = roles
+
+
 ROLE_NAMES = ('coder', 'reviewer')
 VERDICTS = ('APPROVED', 'CHANGES_REQUIRED', 'VERIFICATION_PENDING', 'STOP')
 
@@ -136,10 +145,10 @@ class ProjectConfig:
         if who is None:
             who = governance.get('default_human', 'human')
         if not isinstance(who, str) or who not in governance['humans']:
-            raise ConfigError(f"Unknown identity {who!r}. Use --as with an ID from governance.humans "
-                              "or set governance.default_human to a listed ID in project.json.")
+            raise IdentityError(f"Unknown identity {who!r}. Use --as with an ID from governance.humans "
+                                "or set governance.default_human to a listed ID in project.json.", who)
         if role_group and not any(self.human_has_role(who, role) for role in governance[role_group]):
-            raise ConfigError(self.role_error(who, governance[role_group]))
+            raise IdentityError(self.role_error(who, governance[role_group]), who, list(governance[role_group]))
         return who
 
     @staticmethod

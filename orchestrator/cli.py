@@ -34,7 +34,7 @@ import uuid
 from pathlib import Path
 
 from . import __version__
-from .core.config import ConfigError, load_config
+from .core.config import ConfigError, IdentityError, load_config
 from .core.eventlog import format_event, match, read_events
 from .core.plan import plan_hash, validate_plan
 from .core import controlauth
@@ -79,6 +79,11 @@ def service_running(instance):
     # Nessun tentativo di prendere il lock dell'istanza: si guarda l'heartbeat (review rc2).
     hb = read_json(instance / 'state' / 'heartbeat.json', {})
     return (instance / 'RUNNING.lock').exists() and time.time() - hb.get('epoch', 0) < 180
+
+
+def engine_active(instance):
+    """The service or its supervisor holds the instance lock."""
+    return is_locked(instance / 'instance.lock') or is_locked(instance / 'supervisor.lock')
 
 
 def cmd_status(instance):
@@ -367,7 +372,19 @@ def main(argv=None):
             group = 'plan_approvers'
         elif a.cmd in ('answer', 'approve'):
             group = None  # The service checks the current question or approval.
-        a.who = load_config(instance).resolve_human(a.who, group)
+        try:
+            a.who = load_config(instance).resolve_human(a.who, group)
+        except (ConfigError, OSError, ValueError, UnicodeError) as ex:
+            # As in 3.x: a running service keeps its last valid settings, so pause/resume/stop
+            # never depend on a project.json being edited. The service checks the roles again.
+            if (isinstance(ex, IdentityError) or a.cmd not in ('pause', 'resume', 'stop')
+                    or not engine_active(instance)):
+                if isinstance(ex, ConfigError):
+                    raise
+                raise ConfigError(f'project.json non leggibile: {ex}') from ex
+            if a.who is None:
+                from .ui.commands import active_identity
+                a.who = active_identity(instance)
         if a.cmd in ('pause', 'resume'):
             return send(instance, a.cmd, a.who, {})
         if a.cmd == 'stop':

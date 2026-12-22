@@ -93,6 +93,7 @@ class Service:
         self.svc = self.store.service()
         self.svc.pop('config_reload_pending', None)
         self.svc['project_name'] = self.config.project_name
+        self.publish_identity()
         self.plan = self.store.get('plan/current.json', None)
         self._adapters = {}
         self._last_report = 0.0
@@ -107,6 +108,11 @@ class Service:
         self._process_holds = {}
         self._redevelop_skipped = set()
         self._unknown_processes = []
+
+    def publish_identity(self):
+        """Default identity of the settings in use: the CLI signs stop/pause/resume with it when
+        project.json is being edited and cannot be read. The roles are always checked here."""
+        self.svc['default_human'] = self.config.data['governance'].get('default_human', 'human')
 
     def save_svc(self):
         # Solo il thread principale modifica self.svc; i thread dei passi accodano i contatori (review rc2).
@@ -386,7 +392,8 @@ class Service:
                     recommendation='Attendere la terminazione o usare processes reconcile; non modificare i file di stato.',
                     consequences='Il task e le attività in conflitto restano sospesi; ripresa automatica quando il registro è pulito.')
                 if new:
-                    self.log.warn('PROCESS', f'{tid}: attesa riconciliazione ({q["id"]})', task=tid, event='process_hold')
+                    self.log.warn('PROCESS', f'{tid}: attesa riconciliazione ({q["id"]})', task=tid, event='process_hold',
+                                  question=q['id'])
         for q in self.questions.items(OPEN):
             if q.get('kind') == 'process_recovery' and q.get('task') not in holds:
                 self.questions.withdraw(q['id'], 'Processi riconciliati automaticamente')
@@ -542,6 +549,7 @@ class Service:
         self.heartbeat()
         self.reports(force=True)
         self.log.info('ORCHESTRATOR', 'Servizio arrestato', event='stopped')
+        self.log.flush()  # activity.log lines still queued, within a time limit
         self.release()
 
     def heartbeat(self):
@@ -603,6 +611,7 @@ class Service:
         if changes:
             self.config = candidate
             self.pipeline.cfg = candidate
+            self.publish_identity()
             self._adapters.clear()
             self.log.info('CONFIG', 'project.json aggiornato: ' + ', '.join(changes),
                           event='config_reloaded', changes=changes)
