@@ -492,9 +492,11 @@ class Wizard:
                        'or choose another name.', 1)
         self.say(f'A project already exists in {instance}.', 'WARN')
         if self.scripted and not self.yes:
-            raise Stop(f'A project already exists in {instance}. Add --yes to replace its settings '
-                       '(the old ones are kept in a backup folder there), or choose another name.', 1)
-        if self.scripted or self.yes_no('Replace its settings? The old settings are kept in a backup folder.'):
+            raise Stop(f'A project already exists in {instance}. Add --yes to replace it (everything '
+                       'in that folder, settings, tasks and history, is moved to a backup folder there), '
+                       'or choose another name.', 1)
+        if self.scripted or self.yes_no('Replace it? Everything in that folder (settings, tasks and history) '
+                                        'is moved to a backup folder, and the new project starts empty.'):
             self.replace = True
             return True
         self.say('Choose another name.')
@@ -846,18 +848,37 @@ class Wizard:
         return 0
 
     def backup(self, instance):
-        target = instance / f'backup-{stamp(self.ctx.now())}'
-        moved = []
-        for rel in ('project.json', 'plan.json', *TEMPLATES.values()):
-            src = instance / rel
-            if src.is_file():
-                dst = target / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                moved.append(rel)
-        if moved:
-            self.say(f'The old settings were kept in {target}.')
+        """Move the whole old instance (settings, plan, engine state, logs...) into backup-<time>/.
 
+        Only the settings would not be enough: the engine would go on with the old installed plan,
+        task states and approvals. Older backup folders stay where they are; a project folder chosen
+        inside the instance is never moved.
+        """
+        target = instance / f'backup-{stamp(self.ctx.now())}'
+        project_dir = self.answers.get('project_dir')
+        project_dir = Path(os.path.abspath(project_dir)) if project_dir else None
+        entries = []
+        for entry in sorted(instance.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith('backup-'):
+                continue
+            if project_dir is not None and (project_dir == entry or entry in project_dir.parents):
+                continue
+            entries.append(entry)
+        if not entries:
+            return
+        base, n = target, 1
+        while target.exists():  # same time twice (a test clock, a fast retry): never mix two backups
+            n += 1
+            target = base.with_name(f'{base.name}-{n}')
+        target.mkdir(parents=True)
+        for entry in entries:
+            try:
+                shutil.move(str(entry), str(target / entry.name))
+            except OSError as ex:
+                raise Stop(f'The old project in {instance} could not be moved to {target} ({one_line(ex)}). '
+                           'Close any program using those files and try again. What was already moved '
+                           f'is in {target}.', 1) from ex
+        self.say(f'The old project (settings, tasks and history) was moved to {target}.')
 
 def cmd_new_project(a, ctx):
     try:

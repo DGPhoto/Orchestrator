@@ -477,6 +477,42 @@ class ExistingProject(WizardCase):
         [backup] = instance.glob('backup-*')
         self.assertEqual((backup / 'project.json').read_bytes(), before)
 
+    def test_replacing_a_project_that_ran_moves_its_whole_history(self):
+        # The old engine state (installed plan, task states, approvals, logs, commands) must not
+        # stay: the engine would go on with the old tasks in the new project.
+        self.assertEqual(self.new(*self.args), 0)
+        instance = self.engine_instances / 'clinic-agenda'
+        old = {'state/plan/current.json': {'schema_version': 1, 'tasks': [{'id': 'T1'}]},
+               'state/service.json': {'plan': {'rev': 3, 'sha': 'abc'}},
+               'state/tasks/T1.json': {'id': 'T1', 'status': 'DONE', 'started': True},
+               'state/approvals.json': {'k': {'by': 'human'}},
+               'control/inbox/000001-stop.json': {'cmd': 'stop'},
+               'logs/activity.log': 'old activity\n',
+               'backup-20200101T000000000000Z/project.json': {'old': True}}
+        for rel, content in old.items():
+            path = instance / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content if isinstance(content, str) else json.dumps(content), encoding='utf-8')
+        before = (instance / 'project.json').read_bytes()
+        self.assertEqual(self.new(*self.args, '--autonomy', 'supervised'), 0, self.text)
+        for gone in ('state', 'control', 'logs'):
+            self.assertFalse((instance / gone).exists(), gone)
+        self.assertEqual(json.loads((instance / 'plan.json').read_text(encoding='utf-8'))['tasks'], [])
+        self.assertEqual(self.project().data['autonomy'], 'supervised')
+        # The older backup stays where it was; the new backup has everything else.
+        self.assertTrue((instance / 'backup-20200101T000000000000Z' / 'project.json').is_file())
+        [backup] = [p for p in instance.glob('backup-*') if p.name != 'backup-20200101T000000000000Z']
+        self.assertEqual((backup / 'project.json').read_bytes(), before)
+        for rel in old:
+            if not rel.startswith('backup-'):
+                self.assertTrue((backup / rel).is_file(), rel)
+        self.assertIn('settings, tasks and history', self.text)
+        # The engine starting on the new project sees no installed plan and no old task.
+        from orchestrator.core.service import Service
+        svc = Service(instance, echo=False)
+        self.assertEqual(svc.store.tasks(), {})
+        self.assertFalse((svc.svc.get('plan') or {}).get('rev'))
+
     def test_interactive_no_asks_another_name(self):
         self.assertEqual(self.new(*self.args), 0)
         before = (self.engine_instances / 'clinic-agenda' / 'project.json').read_bytes()

@@ -37,6 +37,16 @@ class Levels(unittest.TestCase):
         self.assertEqual(task_approvals({}, 'supervised', state={'started': True}), [])
         self.assertEqual(task_approvals({}, 'supervised', state={'started': False}), level_approvals('supervised'))
 
+    def test_start_of_the_level_is_not_asked_again_once_started(self):
+        # "Before starting": a started task never needs the level's START again (a new plan revision
+        # changes the approval keys, it must not stop a task that is already under way).
+        self.assertEqual(task_approvals({}, 'balanced', state={'started': True, 'autonomy': 'supervised'}),
+                         level_approvals('balanced'))
+        # An explicit START written in the plan is not touched.
+        explicit = [{'id': 'GO', 'role': 'lead', 'stage': 'start'}]
+        self.assertEqual(task_approvals({'approval_required': explicit}, 'supervised',
+                                        state={'started': True, 'autonomy': 'supervised'}), explicit)
+
 
 class Settings(unittest.TestCase):
     def data(self, **over):
@@ -133,6 +143,34 @@ class Engine(Env):
         self.assertEqual(self.tstate(svc, 'T1')['step'], STEP_INTEGRATE)
         self.assertEqual(svc.missing_approvals(svc.task('T1'), 'integrate'), ['INTEGRATE'])
         self.assertEqual(len(self.questions_in_log()), 2)
+        self.assertTrue(self.control(svc, 'approve', id='INTEGRATE', task='T1', stage='integrate')['ok'])
+        self.run_ticks(svc)
+        self.assertEqual(self.tstate(svc, 'T1')['status'], DONE)
+
+    def test_supervised_new_plan_revision_does_not_stop_a_started_task(self):
+        self.use('supervised')
+        svc = self.service()
+        self.run_ticks(svc, 2)
+        self.assertTrue(self.control(svc, 'approve', id='START', task='T1', stage='start')['ok'])
+        self.run_ticks(svc, 1)
+        self.assertTrue(self.tstate(svc, 'T1')['started'])
+        self.assertNotEqual(self.tstate(svc, 'T1')['step'], STEP_INTEGRATE)
+        # The normal flow: a task added from the menu installs a new plan revision.
+        new = json.loads(json.dumps(svc.plan))
+        new['tasks'].append(self.task('T2', ['other/*']))
+        self.assertTrue(self.control(svc, 'plan-apply', plan=new, reason='new task')['ok'])
+        self.assertEqual(svc.missing_approvals(svc.task('T1'), 'start'), [])
+        self.assertEqual(svc.missing_approvals(svc.task('T2'), 'start'), ['START'])  # T2 has not started
+        pending = [(ap['task'], ap['id']) for ap in menu.pending_approvals(self.instance)]
+        self.assertNotIn(('T1', 'START'), pending)
+        self.assertIn(('T2', 'START'), pending)
+        self.run_ticks(svc)
+        state = self.tstate(svc, 'T1')
+        self.assertEqual(state['step'], STEP_INTEGRATE)  # T1 went on, it did not stop for START again
+        self.assertEqual(svc.missing_approvals(svc.task('T1'), 'integrate'), ['INTEGRATE'])
+        # T1 was asked twice in all: START before it started, then INTEGRATE (never START again).
+        t1 = [line for line in self.questions_in_log() if 'Task T1 ' in line]
+        self.assertEqual(len(t1), 2, self.questions_in_log())
         self.assertTrue(self.control(svc, 'approve', id='INTEGRATE', task='T1', stage='integrate')['ok'])
         self.run_ticks(svc)
         self.assertEqual(self.tstate(svc, 'T1')['status'], DONE)

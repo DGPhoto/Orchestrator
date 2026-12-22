@@ -56,12 +56,18 @@ def task_approvals(task, level=None, role='operator', state=None):
     """
     if 'approval_required' in task:
         return [ap for ap in task.get('approval_required') or [] if isinstance(ap, dict)]
+    started = isinstance(state, dict) and bool(state.get('started'))
     if isinstance(state, dict):
         if 'autonomy' in state:
             level = state['autonomy']
-        elif state.get('started'):
+        elif started:
             level = None
-    return level_approvals(level, role)
+    approvals = level_approvals(level, role)
+    if started:
+        # The level's START is "before starting": once the task has started it is never asked again,
+        # even if a new plan revision changes the approval keys (they include the revision).
+        approvals = [ap for ap in approvals if ap['stage'] != 'start']
+    return approvals
 
 
 def plan_text(plan):

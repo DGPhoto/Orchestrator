@@ -146,7 +146,9 @@ dell'operatore, prevale sulla prima stesura; dettagli in `docs/V4-V06.md`):
    Si usa il meccanismo `approval_required`: i task senza `approval_required` esplicito (compresi quelli
    creati da "New task") ricevono le approvazioni del livello; un `approval_required` esplicito prevale.
    Il livello in vigore all'avvio di un task resta fissato nel suo stato, quindi un cambio (da
-   "Project settings", voce 7, ricaricato a caldo) vale per i task non ancora avviati. Ogni approvazione
+   "Project settings", voce 7, ricaricato a caldo) vale per i task non ancora avviati. L'approvazione
+   `START` del livello vale "prima di iniziare": a task avviato non è più richiesta, anche dopo una
+   nuova revisione del piano (le approvazioni registrate sono legate alla revisione). Ogni approvazione
    in attesa compare una volta in `activity.log` come QUESTION che rimanda a `ork questions` / menu voce 4;
    `ork questions` elenca anche le approvazioni in attesa;
 6. **comando di validazione**: `pytest`/`unittest` se trova test, altrimenti controllo di sintassi
@@ -155,8 +157,10 @@ Nulla viene scritto prima della conferma finale, salvo il repository GitHub crea
 Crea la cartella dell'istanza (in `<cartella motore>/instances/<nome>` o `--instance-dir`),
 `project.json`, `plan.json` vuoto, i template di istruzioni coder/reviewer in inglese, imposta
 l'istanza come predefinita. Ogni file generato passa la validazione di configurazione esistente.
-Rifiuta di sovrascrivere un'istanza esistente senza conferma (con conferma salva prima le vecchie
-impostazioni in `backup-<ora>/`) e non tocca mai un'istanza in esecuzione.
+Rifiuta di sovrascrivere un'istanza esistente senza conferma e non tocca mai un'istanza in esecuzione.
+Con conferma sposta **tutto** il contenuto dell'istanza (impostazioni, piano, template e stato del
+motore: `state/`, `logs/`, `control/`, ...) in `backup-<ora>/`, lasciando al loro posto i `backup-*`
+precedenti: il nuovo progetto parte vuoto e il motore non riprende il piano installato del vecchio.
 
 ### Installazione (V07)
 - L'utente scarica lo zip della release da GitHub, lo estrae, e fa doppio clic su
