@@ -161,6 +161,10 @@ Rifiuta di sovrascrivere un'istanza esistente senza conferma e non tocca mai un'
 Con conferma sposta **tutto** il contenuto dell'istanza (impostazioni, piano, template e stato del
 motore: `state/`, `logs/`, `control/`, ...) in `backup-<ora>/`, lasciando al loro posto i `backup-*`
 precedenti: il nuovo progetto parte vuoto e il motore non riprende il piano installato del vecchio.
+Si sostituisce solo un'istanza Orchestrator (cartella con `project.json`): ogni altra cartella non
+vuota è rifiutata anche con `--yes` e non viene toccata; una cartella che è o contiene la cartella
+del motore o quella delle impostazioni è sempre rifiutata. Subito prima di scrivere la procedura
+ricontrolla che l'istanza sia ancora un'istanza Orchestrator e ancora ferma.
 
 ### Installazione (V07)
 - L'utente scarica lo zip della release da GitHub, lo estrae, e fa doppio clic su

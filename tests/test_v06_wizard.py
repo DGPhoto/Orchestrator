@@ -522,6 +522,73 @@ class ExistingProject(WizardCase):
         self.assertEqual((self.engine_instances / 'clinic-agenda' / 'project.json').read_bytes(), before)
         self.assert_complete(self.engine_instances / 'clinic-two')
 
+    def snapshot(self, folder):
+        return sorted((str(p.relative_to(folder)), p.read_bytes() if p.is_file() else None)
+                      for p in folder.rglob('*'))
+
+    def test_folder_that_is_not_a_project_is_never_moved(self):
+        # A non-empty folder without project.json (a documents folder, a home...) is not replaced,
+        # even with --yes: nothing is moved, nothing is created.
+        other = self.root / 'documents'
+        (other / 'photos').mkdir(parents=True)
+        (other / 'letter.txt').write_text('keep me', encoding='utf-8')
+        (other / 'photos' / 'a.jpg').write_bytes(b'\x00\x01')
+        before = self.snapshot(other)
+        args = ('--name', 'Clinic agenda', '--storage', 'github', '--github-url', GITHUB, '--yes',
+                '--instance-dir', str(other))
+        self.assertNotEqual(self.new(*args), 0)
+        self.assertIn('not an Orchestrator project', self.text)
+        self.assertNotIn('A project already exists', self.text)
+        self.assertEqual(self.snapshot(other), before)
+        self.assertIsNone(home.default_instance(self.system().settings))
+
+    def test_interactive_folder_that_is_not_a_project_asks_another_name(self):
+        instance = self.engine_instances / 'clinic-agenda'
+        instance.mkdir(parents=True)
+        (instance / 'notes.txt').write_text('mine', encoding='utf-8')
+        keys = Keys('Clinic agenda', 'Clinic two', '2', '', 'y', '', '', '', '', '', '')
+        self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
+        self.assertIn('not an Orchestrator project', self.text)
+        self.assertEqual(sorted(p.name for p in instance.iterdir()), ['notes.txt'])
+        self.assert_complete(self.engine_instances / 'clinic-two')
+
+    def test_engine_or_settings_folder_is_refused(self):
+        settings_dir = Path(self.system().settings).parent
+        settings_dir.mkdir(parents=True, exist_ok=True)
+        (settings_dir / 'keep.txt').write_text('x', encoding='utf-8')
+        (self.root / 'engine').mkdir(exist_ok=True)
+        for folder in (self.root, self.root / 'engine', settings_dir):
+            with self.subTest(folder=folder):
+                (folder / 'project.json').write_text('{}', encoding='utf-8')  # even if it looks like one
+                before = self.snapshot(folder)
+                args = ('--name', 'Clinic agenda', '--storage', 'github', '--github-url', GITHUB, '--yes',
+                        '--instance-dir', str(folder))
+                self.assertEqual(self.new(*args), 1)
+                self.assertIn('cannot hold a project', self.text)
+                self.assertEqual(self.snapshot(folder), before)
+                (folder / 'project.json').unlink()
+
+    def test_project_started_while_answering_is_not_replaced(self):
+        self.assertEqual(self.new(*self.args), 0)
+        instance = self.engine_instances / 'clinic-agenda'
+        before = self.snapshot(instance)
+        from orchestrator.core.util import ProcessLock
+        lock = ProcessLock(instance / 'instance.lock')
+        self.addCleanup(lock.release)
+        real = wizard.Wizard.step_check
+
+        def start_engine_meanwhile(self_):
+            real(self_)
+            self.assertTrue(lock.try_acquire())
+        with unittest.mock.patch.object(wizard.Wizard, 'step_check', start_engine_meanwhile):
+            self.assertEqual(self.new(*self.args, '--autonomy', 'supervised'), 1)
+        self.assertIn('is running', self.text)
+        lock.release()
+        # engine_state() leaves empty lock files behind when it checks: they are not project data.
+        self.assertEqual([p for p in self.snapshot(instance) if not p[0].endswith('.lock')],
+                         [p for p in before if not p[0].endswith('.lock')])
+        self.assertEqual(list(instance.glob('backup-*')), [])
+
     def test_running_project_is_never_replaced(self):
         self.assertEqual(self.new(*self.args), 0)
         from orchestrator.core.util import ProcessLock

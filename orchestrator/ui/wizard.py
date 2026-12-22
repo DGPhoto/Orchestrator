@@ -485,11 +485,24 @@ class Wizard:
             return True
         if not instance.is_dir():
             raise Stop(f'{instance} is a file, not a folder. Choose another name or another place.', 1)
+        protected = [(self.ctx.engine, 'Orchestrator itself is installed'),
+                     (Path(self.ctx.settings).parent, "Orchestrator's own settings are kept")]
+        for folder, what in protected:
+            if _inside(folder, instance):
+                raise Stop(f'{what} in {instance}: it cannot hold a project. Choose an empty folder '
+                           'or another name. Nothing was created.', 1)
         if not any(instance.iterdir()):
             return True
-        if (instance / 'project.json').exists() and engine_state(instance, self.ctx) != 'stopped':
-            raise Stop(f'A project with this name is running in {instance}. Stop it first (ork stop), '
-                       'or choose another name.', 1)
+        fixed = bool(self.opt('instance_dir'))  # the same folder whatever the name
+        if not (instance / 'project.json').is_file():
+            # Only an Orchestrator project is ever replaced: other files are never moved.
+            message = (f'The folder {instance} already has other files and is not an Orchestrator project. '
+                       'Choose an empty folder or another name.')
+            if self.scripted or fixed:
+                raise Stop(message + ' Nothing was created.', 1)
+            self.say(message, 'ERROR')
+            return False
+        self.ensure_stopped(instance)
         self.say(f'A project already exists in {instance}.', 'WARN')
         if self.scripted and not self.yes:
             raise Stop(f'A project already exists in {instance}. Add --yes to replace it (everything '
@@ -499,8 +512,15 @@ class Wizard:
                                         'is moved to a backup folder, and the new project starts empty.'):
             self.replace = True
             return True
+        if fixed:
+            raise Stop('Nothing was created. Choose another folder with --instance-dir.', 1)
         self.say('Choose another name.')
         return False
+
+    def ensure_stopped(self, instance):
+        if engine_state(instance, self.ctx) != 'stopped':
+            raise Stop(f'A project with this name is running in {instance}. Stop it first (ork stop), '
+                       'or choose another name. Nothing was created.', 1)
 
     # 2) where the project is kept
     def step_storage(self):
@@ -817,6 +837,12 @@ class Wizard:
             ProjectConfig(json.loads(json.dumps(data)), instance)  # the engine's own validation, before writing
         except ConfigError as ex:
             raise Stop(f'The settings could not be prepared ({one_line(ex)}). Nothing was created.', 1) from ex
+        if self.replace:
+            # The answers took time: check again, just before anything is written or moved.
+            if not (instance / 'project.json').is_file():
+                raise Stop(f'The folder {instance} changed while you were answering and is no longer an '
+                           'Orchestrator project. Nothing was created; run this again.', 1)
+            self.ensure_stopped(instance)
         if ans['storage'] == 'github' and ans['empty']:
             self.say('Putting a first version in the repository...')
             count = first_version(self.ctx, self.git(), ans['url'], ans['branch'], ans.get('files'), ans['name'])
