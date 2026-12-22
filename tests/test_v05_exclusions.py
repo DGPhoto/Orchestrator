@@ -19,7 +19,7 @@ from orchestrator.core.eventlog import read_events
 from orchestrator.core.util import read_json, write_json
 from orchestrator.ui.activity import describe
 
-SHORTCUT = json.dumps({'url': 'https://docs.google.com/open?id=x', 'doc_id': 'x', 'email': 'someone@example.invalid'})
+SHORTCUT = json.dumps({'url': 'https://docs.google.com/open?id=x', 'doc_id': 'x', 'email': '<account>'})
 
 # Una voce per categoria di file creati "dal sistema" (percorso -> contenuto).
 SYSTEM_FILES = {

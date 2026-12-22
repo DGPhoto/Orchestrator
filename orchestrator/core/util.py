@@ -185,11 +185,16 @@ def is_locked(path):
     return True
 
 
-def acquire_stable(path):
+def acquire_stable(path, make_parent=True):
     """Take the lock of ``path`` and make sure the file is still the one at ``path``: a lock file removed
     by its previous holder between our open and our lock would protect nothing (POSIX only; Windows
-    cannot remove a file that is open). Returns the held ProcessLock or None if someone else holds it."""
+    cannot remove a file that is open). Returns the held ProcessLock or None if someone else holds it.
+
+    Such a lock file may be removed only with ``release_removing`` (V25, V4RC13-X01)."""
+    path = Path(path)
     while True:
+        if not make_parent and not path.parent.is_dir():
+            raise FileNotFoundError(2, 'No such folder', str(path.parent))
         lock = ProcessLock(path)
         if not lock.try_acquire():
             return None
@@ -202,6 +207,34 @@ def acquire_stable(path):
         except OSError:
             pass
         lock.release()                                  # removed meanwhile: take the new file
+
+
+def release_removing(lock):
+    """Give back a lock taken with ``acquire_stable`` and remove its file (V25, V4RC13-X01).
+
+    On POSIX the file is removed *while still held*: whoever opened it before can only fail to lock it or,
+    after our release, find that it is no longer the file at the path (``acquire_stable`` then takes the new
+    one). Removing it after the release would let a second holder lock and verify the file and then lose
+    it, so that a third one creates and locks another file: two holders at once. Windows cannot remove a
+    file that is still open (here or in another process), so there the file is removed after the release
+    and only if nobody has it open."""
+    if lock is None or lock.fd is None:
+        return
+    path = lock.path
+    if os.name == 'nt':
+        lock.release()
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    try:
+        now, held = os.stat(path), os.fstat(lock.fd)
+        if (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino):
+            path.unlink()
+    except OSError:
+        pass
+    lock.release()
 
 
 # --- shared use of an installation (V20, X09) ---------------------------------------------------
@@ -227,16 +260,19 @@ class InstallationUse:
     """Held by every engine start for its whole life. Does nothing for a folder that is not an
     installation (no manifest: a development checkout)."""
 
-    def __init__(self, root, instance=None, what='engine', env=None):
+    POLL = 0.05                                         # seconds between two looks at a busy gate (inherited use)
+
+    def __init__(self, root, instance=None, what='engine', env=None, sleep=None):
         self.root = Path(root)
         self.instance = instance
         self.what = what
         self.env = os.environ if env is None else env
+        self.sleep = sleep or time.sleep
         self.lock = None
         self.path = None
 
     def inherited(self):
-        """The parent process (``supervise``) already holds a use of this installation."""
+        """The parent process (``supervise``) holds a live use of this installation right now."""
         value = self.env.get(INSTALL_USE_ENV)
         if not value:
             return False
@@ -248,15 +284,35 @@ class InstallationUse:
             return False
         return path.is_file() and is_locked(path)
 
-    def acquire(self):
-        if not (self.root / INSTALL_MANIFEST).is_file() or self.inherited():
-            return self
-        gate = acquire_stable(self.root / INSTALL_GATE)
-        if gate is None:
-            raise InstallationBusy(
-                'Orchestrator is being installed, updated or removed in {} right now. '
-                'Wait until it ends, then start again.'.format(self.root))
+    def _gate(self):
         try:
+            return acquire_stable(self.root / INSTALL_GATE, make_parent=False)
+        except OSError:                                 # the engine folder is gone (removed)
+            return None
+
+    def _busy(self):
+        return InstallationBusy(
+            'Orchestrator is being installed, updated or removed in {} right now. '
+            'Wait until it ends, then start again.'.format(self.root))
+
+    def acquire(self):
+        """Register a use of its own (V25, V4RC12-X09: also a ``start`` launched by ``supervise``, so that
+        the engine stays protected if the supervisor ends before it). While the parent's use is live no
+        installation can go ahead: a busy gate is then only an installer about to refuse, or another start
+        registering, so the child waits for it; as soon as the parent's use is gone it is refused like any
+        other start."""
+        if not (self.root / INSTALL_MANIFEST).is_file():
+            return self
+        while True:
+            gate = self._gate()
+            if gate is not None:
+                break
+            if not self.inherited():
+                raise self._busy()
+            self.sleep(self.POLL)
+        try:
+            if not (self.root / INSTALL_MANIFEST).is_file():
+                raise self._busy()                      # removed while we waited for the gate
             folder = self.root / INSTALL_USERS
             folder.mkdir(exist_ok=True)
             import secrets

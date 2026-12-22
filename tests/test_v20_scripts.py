@@ -32,7 +32,7 @@ class InstallCmdQuestion(unittest.TestCase):
         """Run the lines from :offer as cmd.exe would for these answers (None = end of input).
         Returns 'winget' or 'page', and the number of questions asked."""
         answers = list(answers)
-        variables, asked = {}, 0
+        variables, asked, scopes = {}, 0, []
         i = self.labels['offer'] + 1
         for _ in range(1000):
             line = self.lines[i].strip()
@@ -58,6 +58,33 @@ class InstallCmdQuestion(unittest.TestCase):
             m = re.fullmatch(r'set "(\w+)=%\1:"=%"', line)
             if m:
                 variables[m.group(1).upper()] = variables.get(m.group(1).upper(), '').replace('"', '')
+                continue
+            # V25: whole answer compared with delayed expansion inside setlocal ... endlocal.
+            if low == 'setlocal enabledelayedexpansion':
+                scopes.append(dict(variables))
+                continue
+            m = re.fullmatch(r'if /i "!(\w+)!"=="([^"]*)" set "(\w+)=([^"]*)"', line)
+            if m:
+                self.assertTrue(scopes, 'delayed expansion used outside setlocal: ' + line)
+                if variables.get(m.group(1).upper(), '').lower() == m.group(2).lower():
+                    variables[m.group(3).upper()] = m.group(4)
+                continue
+            m = re.fullmatch(r'endlocal & set "(\w+)=%\1%"', line)
+            if m:
+                value = variables.get(m.group(1).upper(), '')
+                variables = scopes.pop()
+                if value:
+                    variables[m.group(1).upper()] = value
+                else:
+                    variables.pop(m.group(1).upper(), None)
+                continue
+            m = re.fullmatch(r'if "%(\w+)%"=="([^"]*)" goto (\w+)', line)
+            if m:
+                if variables.get(m.group(1).upper(), '') == m.group(2):
+                    target = m.group(3).lower()
+                    if target == 'page':
+                        return 'page', asked
+                    i = self.labels[target] + 1
                 continue
             m = re.fullmatch(r'if not defined (\w+) goto (\w+)', line, re.I)
             if m:
@@ -217,7 +244,7 @@ class InstallationSavesItsPython(V07Case):
         self.assertIsNone(installer.python_path_text(c(python='python3')))
         self.assertEqual(installer.python_path_text(c('win32', python='C:\\Python312\\python.exe')),
                          'C:\\Python312\\python.exe')
-        self.assertIsNone(installer.python_path_text(c('win32', python='C:\\Users\\Zoë\\python.exe')))
+        self.assertIsNone(installer.python_path_text(c('win32', python='C:\\Données\\python.exe')))
         self.assertIsNone(installer.python_path_text(c('win32', python='/usr/bin/python3')))
 
 

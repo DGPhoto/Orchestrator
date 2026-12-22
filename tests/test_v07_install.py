@@ -190,8 +190,8 @@ class CleanInstallWindows(V07Case):
         self.assertEqual(installer.default_target(self.computer()), 'C:\\Orchestrator')
 
     def test_powershell_quotes(self):
-        script = installer.windows_path_script("C:\\Users\\O'Neil\\Orchestrator", True)
-        self.assertIn("$d = 'C:\\Users\\O''Neil\\Orchestrator'", script)
+        script = installer.windows_path_script("C:\\Base\\it's mine\\Orchestrator", True)
+        self.assertIn("$d = 'C:\\Base\\it''s mine\\Orchestrator'", script)
 
 
 class MissingGit(V07Case):

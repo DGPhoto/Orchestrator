@@ -4,7 +4,9 @@ Repository Git reali in cartelle temporanee, agenti simulati, orologio simulato,
 Google Drive simulato tramite rilevamento iniettato.
 """
 import json
+import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -461,18 +463,23 @@ class GoogleDriveMode(StorageEnv):
 
 class Detection(unittest.TestCase):
     def test_windows_drive_letters_and_profile(self):
-        dirs = {'G:\\My Drive', 'H:\\Il mio Drive', 'C:\\Users\\human\\Google Drive\\My Drive'}
-        found = storage_mod.detect_google_drive(system='Windows', env={'USERPROFILE': 'C:\\Users\\human'},
+        # V22 (X15): impersonal placeholder for the profile folder, no user name.
+        dirs = {'G:\\My Drive', 'H:\\Il mio Drive', 'C:\\Profile\\Google Drive\\My Drive'}
+        found = storage_mod.detect_google_drive(system='Windows', env={'USERPROFILE': 'C:\\Profile'},
                                                 drive_letters='CGH', is_dir=dirs.__contains__)
-        self.assertEqual(found, ['G:\\My Drive', 'H:\\Il mio Drive', 'C:\\Users\\human\\Google Drive\\My Drive'])
+        self.assertEqual(found, ['G:\\My Drive', 'H:\\Il mio Drive', 'C:\\Profile\\Google Drive\\My Drive'])
 
     def test_macos_cloud_storage(self):
-        home = '/Users/human'
-        cloud = f'{home}/Library/CloudStorage'
-        dirs = {cloud, f'{cloud}/GoogleDrive-someone@example.invalid/My Drive'}
+        # V22 (X15): a temporary base instead of a user folder, a placeholder instead of an account address.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = os.path.join(tmp.name, 'home')
+        cloud = os.path.join(home, 'Library', 'CloudStorage')
+        drive = os.path.join(cloud, 'GoogleDrive-account', 'My Drive')
+        dirs = {cloud, drive}
         found = storage_mod.detect_google_drive(system='Darwin', home=home, is_dir=dirs.__contains__,
-                                                listdir=lambda p: ['OneDrive', 'GoogleDrive-someone@example.invalid'])
-        self.assertEqual(found, [f'{cloud}/GoogleDrive-someone@example.invalid/My Drive'])
+                                                listdir=lambda p: ['OneDrive', 'GoogleDrive-account'])
+        self.assertEqual(found, [drive])
 
     def test_linux_has_no_official_client(self):
         self.assertEqual(storage_mod.detect_google_drive(system='Linux', is_dir=lambda p: True), [])
