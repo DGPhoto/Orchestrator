@@ -6,7 +6,11 @@ setlocal
 set "ENGINE=%~dp0"
 if not exist "%ENGINE%orchestrator\__init__.py" set "ENGINE=%~dp0..\"
 set "PYEXE="
-where py >nul 2>nul && set "PYEXE=py -3"
+rem First the Python that the installation checked (launchers\python-path), then py -3, then python.
+set "SAVED="
+if exist "%ENGINE%launchers\python-path" set /p SAVED=<"%ENGINE%launchers\python-path"
+if defined SAVED if exist "%SAVED%" "%SAVED%" -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul && set PYEXE="%SAVED%"
+if not defined PYEXE where py >nul 2>nul && py -3 -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul && set "PYEXE=py -3"
 if not defined PYEXE where python >nul 2>nul && set "PYEXE=python"
 if not defined PYEXE goto nopython
 %PYEXE% -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul

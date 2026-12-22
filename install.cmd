@@ -30,10 +30,20 @@ set "CODE=1"
 where winget >nul 2>nul || goto page
 echo.
 echo Python can be installed now with: winget install Python.Python.3.12
+rem Only an explicit y or yes runs winget. No answer (end of input) means no; anything else asks again.
+:ask
 set "ANSWER="
-set /p "ANSWER=Install Python 3.12 now? [Y/n] "
+set /p "ANSWER=Install Python 3.12 now? [y/n] "
+if not defined ANSWER goto page
+set "ANSWER=%ANSWER:"=%"
 if /i "%ANSWER%"=="n" goto page
 if /i "%ANSWER%"=="no" goto page
+if /i "%ANSWER%"=="y" goto winget
+if /i "%ANSWER%"=="yes" goto winget
+echo Please type y (yes) or n (no).
+goto ask
+
+:winget
 winget install Python.Python.3.12
 if errorlevel 1 goto page
 echo.

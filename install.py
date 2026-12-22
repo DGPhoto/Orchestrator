@@ -8,15 +8,23 @@
 
 Windows users double-click ``install.cmd``, macOS users double-click ``install.command``.
 
-Every action on the computer (winget, xcode-select, PowerShell for shortcuts and the
-user PATH, the final ``ork doctor``) goes through ``Executor``, so tests can check
-the commands that *would* run. Files are written only in the chosen folder and in
+Every action on the computer outside the engine folder goes through ``Executor``: the programs
+it runs (winget, xcode-select, PowerShell for shortcuts and the user PATH, the final ``ork doctor``)
+and the files it reads or changes in the user folders (shell profiles, icons, settings). Tests replace
+it with a recorder and check what *would* happen. Files are written only in the chosen folder and in
 the user folders taken from ``Computer`` (tests use temporary folders).
+
+Nothing of the person is ever deleted. The manifest of the installation lists every file that the
+installation made, with its SHA-256; an update or a removal deletes only those files, and only if they
+are unchanged. Anything else found among the engine files (files added by hand, files changed since the
+installation) is moved to ``kept-files/<date>`` in the engine folder, never deleted, and replacing a
+changed file is asked first. Project folders inside the engine files are refused.
 
 This file must stay readable by old Python versions, so that they can explain that
 a newer Python is needed: no syntax newer than Python 3.7 here.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -33,6 +41,9 @@ PYTHON_URL = 'https://www.python.org/downloads/'
 GIT_URL = 'https://git-scm.com/downloads'
 SOURCE = Path(__file__).resolve().parent
 MANIFEST = '.orchestrator-install.json'
+INSTALL_LOCK = '.orchestrator-install.lock'      # held while the installation changes the engine folder
+KEPT = 'kept-files'                              # files the installation did not make are moved here
+PYTHON_FILE = 'launchers/python-path'            # the Python checked by the installation, for the launchers
 # What the installation copies into the engine folder. Anything else there is left alone.
 ENGINE_ITEMS = ('orchestrator', 'supervisor_runtime', 'schemas', 'launchers', 'examples', 'docs',
                 'README.md', 'CHANGELOG.md', 'LICENSE', 'install.py', 'install.cmd', 'install.command')
@@ -41,12 +52,18 @@ ENGINE_ITEMS = ('orchestrator', 'supervisor_runtime', 'schemas', 'launchers', 'e
 ROOT_LAUNCHERS = ('ork', 'ork.cmd', 'orchestrator.cmd')
 EXECUTABLES = ('ork', 'launchers/ork', 'launchers/orchestrator', 'launchers/Orchestrator.command',
                'install.command')
-PROTECTED = ('instances',)                       # never replaced nor removed
+PROTECTED = ('instances', KEPT)                  # never replaced nor removed
 IGNORE = shutil.ignore_patterns('__pycache__', '*.pyc', '.git', '.DS_Store')
+# Written by Python or by the system next to the engine files: they can always be deleted.
+GENERATED_DIRS = ('__pycache__',)
+GENERATED_NAMES = ('.DS_Store',)
+GENERATED_SUFFIXES = ('.pyc', '.pyo')
 SHORTCUT_NAMES = ('Orchestrator.command', 'orchestrator.desktop')
 PROFILE_BEGIN = '# >>> Orchestrator >>>'
 PROFILE_END = '# <<< Orchestrator <<<'
 EXIT_BUSY = 3
+WINDOWS_KEPT_SHORTCUT = 10                       # exit code of the shortcut script: a foreign one was kept
+FILE_ACTIONS = ('exists', 'read_text', 'write_text', 'create_text', 'remove_file', 'make_dirs')
 WINGET_GIT = ['install', '--id', 'Git.Git', '-e']
 LINUX_GIT = (('apt-get', 'sudo apt-get install git'), ('dnf', 'sudo dnf install git'),
              ('yum', 'sudo yum install git'), ('zypper', 'sudo zypper install git'),
@@ -56,7 +73,8 @@ CODEX_DOCS = 'https://github.com/openai/codex'
 
 
 class Executor:
-    """Runs programs on the computer. Tests replace it with a recorder."""
+    """Runs programs on the computer and changes files in the user folders (shell profiles, icons,
+    settings). Tests replace it with a recorder."""
 
     def run(self, argv, env=None, cwd=None):
         """Run a program in this window and wait for it. Returns the exit code."""
@@ -73,6 +91,62 @@ class Executor:
             return done.returncode, done.stdout
         except (OSError, subprocess.SubprocessError):
             return 127, ''
+
+    # --- files in the user folders ---
+
+    def exists(self, path):
+        """True if something has this name (also a broken link)."""
+        return os.path.lexists(str(path))
+
+    def read_text(self, path, follow=True):
+        """Text of a file; None if it is missing or unreadable, or (follow=False) if it is a link."""
+        path = Path(path)
+        if not follow and (path.is_symlink() or not path.is_file()):
+            return None
+        try:
+            with open(str(path), encoding='utf-8', newline='') as f:
+                return f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def write_text(self, path, text, executable=False):
+        """Replace a file atomically: a temporary file beside it, then a rename. A link is followed, so a
+        profile kept elsewhere (for example in a dotfiles folder) stays a link."""
+        path = Path(os.path.realpath(str(path)))
+        try:
+            mode = stat.S_IMODE(os.stat(str(path)).st_mode)
+        except OSError:
+            mode = 0o644
+        if executable:
+            mode |= stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.tmp', dir=str(path.parent))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+                f.write(text)
+            os.chmod(tmp, mode)
+            os.replace(tmp, str(path))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def create_text(self, path, text, executable=False):
+        """Create a new file. Returns False, and writes nothing, if the name is already taken."""
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755 if executable else 0o644)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.write(text)
+        return True
+
+    def remove_file(self, path):
+        os.unlink(str(path))
+
+    def make_dirs(self, path):
+        Path(path).mkdir(parents=True, exist_ok=True)
 
 
 class Computer:
@@ -96,6 +170,14 @@ class Computer:
     @property
     def windows(self):
         return self.platform == 'win32'
+
+    @property
+    def files(self):
+        """The file actions of the executor. An executor made before they existed (only ``run`` and
+        ``capture``) gets the real ones."""
+        if all(callable(getattr(self.executor, name, None)) for name in FILE_ACTIONS):
+            return self.executor
+        return Executor()
 
 
 class Refused(Exception):
@@ -136,18 +218,21 @@ class Session:
         except EOFError:
             return None
 
-    def confirm(self, question):
-        """Yes/no question. --yes answers yes; no answer (end of input) means no."""
+    def confirm(self, question, default_yes=False):
+        """Yes/no question. Only an explicit y or yes (or --yes) is a yes; no answer (end of input)
+        means no; anything else, also just Enter, asks again. With ``default_yes`` the prompt shows
+        [Y/n] and just Enter accepts the yes shown (end of input is still a no)."""
+        choices = '[Y/n]' if default_yes else '[y/n]'
         if self.opts.yes:
-            self.say(question + ' [Y/n] yes (--yes)')
+            self.say('{} {} yes (--yes)'.format(question, choices))
             return True
         while True:
-            answer = self._input(question + ' [Y/n] ')
+            answer = self._input('{} {} '.format(question, choices))
             if answer is None:
                 self.say('')
                 return False
             answer = answer.strip().lower()
-            if answer in ('', 'y', 'yes'):
+            if answer in ('y', 'yes') or (default_yes and answer == ''):
                 return True
             if answer in ('n', 'no'):
                 return False
@@ -179,13 +264,24 @@ def _settings_file(c):
 
 
 def _load_settings(c):
-    from orchestrator.ui import home
-    return home.load_settings(_settings_file(c))
+    """Tolerant, like ``home.load_settings``, but read through the executor."""
+    text = c.files.read_text(_settings_file(c))
+    try:
+        data = json.loads((text or '').lstrip('\ufeff'))
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _save_settings(c, data):
-    from orchestrator.ui import home
-    home.save_settings(_settings_file(c), data)
+    """Same text as ``home.save_settings``, written through the executor; nothing is written if the
+    file already has it."""
+    path = _settings_file(c)
+    text = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=False) + '\n'
+    if c.files.read_text(path) == text:
+        return
+    c.files.make_dirs(path.parent)
+    c.files.write_text(path, text)
 
 
 def _resolve(path):
@@ -209,11 +305,12 @@ def read_manifest(target):
 
 
 def _names(values):
-    """Only plain names from a manifest: never a path, never a protected folder."""
+    """Only plain names from a manifest: never a path, never a protected folder, never a file of the
+    installation itself (manifest, lock, temporary folders)."""
     names = []
     for value in values if isinstance(values, list) else []:
         if (isinstance(value, str) and value and value not in ('.', '..') + PROTECTED
-                and '/' not in value and '\\' not in value and value != MANIFEST):
+                and '/' not in value and '\\' not in value and not value.startswith('.orchestrator-')):
             names.append(value)
     return names
 
@@ -232,6 +329,8 @@ def target_kind(c, target):
 
 
 def project_folders(c, target):
+    """The projects this installation can know: those in <engine>/instances, the default project of the
+    settings and the project chosen with ORCH_INSTANCE (the variable that ``ork`` also reads)."""
     found = []
     instances = target / 'instances'
     if instances.is_dir():
@@ -240,11 +339,103 @@ def project_folders(c, target):
     default = home.default_instance(_settings_file(c))
     if default is not None and default.is_dir():
         found.append(default.resolve())
+    chosen = c.env.get('ORCH_INSTANCE')
+    if chosen and _resolve(chosen).is_dir():
+        found.append(_resolve(chosen))
     unique = []
     for folder in found:
         if folder not in unique:
             unique.append(folder)
     return unique
+
+
+def project_paths(project):
+    """The project folder and the folder of its files (storage.project_dir), read tolerantly."""
+    paths = [project]
+    try:
+        data = json.loads((project / 'project.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        data = None
+    storage = data.get('storage') if isinstance(data, dict) else None
+    folder = storage.get('project_dir') if isinstance(storage, dict) else None
+    if isinstance(folder, str) and folder.strip():
+        path = Path(os.path.expanduser(folder))
+        paths.append(_resolve(path if path.is_absolute() else project / path))
+    return paths
+
+
+def check_overlap(target, names, projects, action):
+    """Refuse when a project, or the folder of its files, is (inside) a folder that the installation
+    replaces or removes, or holds the whole engine folder."""
+    managed = [target / name for name in sorted(names)]
+    for project in projects:
+        for path in project_paths(project):
+            inside = next((m for m in managed if path == m or _inside(path, m)), None)
+            if inside is not None:
+                raise Refused('The project folder {} is inside {}, which the {} changes. Move the project '
+                              'folder outside the Orchestrator folder (or into {}), update its settings, '
+                              'then run the {} again. Nothing was changed.'.format(
+                                  path, inside, action, target / 'instances', action))
+            if path == target or _inside(target, path):
+                raise Refused('The Orchestrator folder {} is inside the project folder {}. Choose another '
+                              'folder for Orchestrator. Nothing was changed.'.format(target, path))
+
+
+class InstallLock:
+    """Only one installation, update or removal at a time in an engine folder, and none while an engine
+    runs from it: every engine start (``ork start``, ``start``, ``supervise``, any ``--instance``) holds a
+    use of the installation, registered under this same lock (``orchestrator.core.util``)."""
+
+    def __init__(self, target, action='installation'):
+        self.target = target
+        self.path = target / INSTALL_LOCK
+        self.action = action
+        self.lock = None
+
+    def __enter__(self):
+        from orchestrator.core.util import acquire_stable, installation_users
+        if not self.path.parent.is_dir():
+            return self
+        lock = acquire_stable(self.path)
+        if lock is None:
+            raise Refused('Another installation, update or removal of Orchestrator is running in {}, or an '
+                          'engine is starting from it. Wait until it ends, then try again.'
+                          .format(self.path.parent), EXIT_BUSY)
+        self.lock = lock
+        try:
+            users = installation_users(self.target)
+        except BaseException:
+            self.__exit__()
+            raise
+        if users:
+            self.__exit__()
+            raise Refused('Orchestrator is running from {} for: {}. Stop it first with: ork stop '
+                          '(then run the {} again).'.format(self.target, describe_users(users), self.action),
+                          EXIT_BUSY)
+        return self
+
+    def __exit__(self, *exc):
+        if self.lock is not None:
+            self.lock.release()
+            self.lock = None
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+        return False
+
+
+def describe_users(users):
+    seen = []
+    for user in users:
+        instance = user.get('instance')
+        pid = user.get('pid')
+        text = str(instance) if isinstance(instance, str) and instance else 'a project'
+        if type(pid) is int:
+            text += ' (process {})'.format(pid)
+        if text not in seen:
+            seen.append(text)
+    return ', '.join(seen)
 
 
 class ProjectsHeld:
@@ -292,14 +483,178 @@ class ProjectsHeld:
         return False
 
 
+# --- inventory of the installed files --------------------------------------------------------
+
+def _sha256(path):
+    """SHA-256 of a regular file; None for a link, a folder or an unreadable file."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    try:
+        with open(str(path), 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 16), b''):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _sha256_text(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _generated(rel):
+    parts = rel.split('/')
+    return (any(p in GENERATED_DIRS for p in parts[:-1]) or parts[-1] in GENERATED_NAMES
+            or parts[-1].endswith(GENERATED_SUFFIXES))
+
+
+def walk_files(root, names):
+    """Relative paths (with /) of the files and links under root/name for each name. Links are listed,
+    never followed."""
+    found = []
+    for name in sorted(names):
+        base = root / name
+        if base.is_symlink() or (base.exists() and not base.is_dir()):
+            found.append(name)
+            continue
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(str(base)):
+            here = Path(dirpath).relative_to(root).as_posix()
+            for d in list(dirnames):
+                if os.path.islink(os.path.join(dirpath, d)):
+                    dirnames.remove(d)
+                    found.append(here + '/' + d)
+            found.extend(here + '/' + f for f in filenames)
+    return sorted(found)
+
+
+def inventory_of(root, names):
+    """{relative path: SHA-256} of every file under root/name (links are never part of it)."""
+    files = {}
+    for rel in walk_files(root, names):
+        digest = _sha256(root / rel)
+        if digest is not None:
+            files[rel] = digest
+    return files
+
+
+def read_inventory(manifest):
+    """The files recorded by the installation, or None for a manifest written before they were recorded."""
+    files = (manifest or {}).get('files')
+    if not isinstance(files, dict):
+        return None
+    return {k: v for k, v in files.items() if isinstance(k, str) and isinstance(v, str)
+            and k and not k.startswith('/') and '\\' not in k and '..' not in k.split('/')}
+
+
+def foreign_files(root, names, inventory):
+    """(changed, added): files under the given names that changed since the installation made them, and
+    files that the installation did not make. Python caches are neither."""
+    changed, added = [], []
+    for rel in walk_files(root, names):
+        if _generated(rel):
+            continue
+        if rel in inventory and not (root / rel).is_symlink():
+            if _sha256(root / rel) != inventory[rel]:
+                changed.append(rel)
+        else:
+            added.append(rel)
+    return changed, added
+
+
+def prune(root, inventory):
+    """Delete under ``root`` only the files that the installation made and that are unchanged (same SHA-256
+    as in ``inventory``, keyed by the path relative to ``root``) and Python caches, then the folders left
+    empty. Links and every other file stay. Returns True if ``root`` itself is gone."""
+    if root.is_symlink() or not root.is_dir():
+        return False
+    for dirpath, dirnames, filenames in os.walk(str(root), topdown=False):
+        here = Path(dirpath)
+        for name in filenames:
+            path = here / name
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                continue
+            if _generated(rel) or (rel in inventory and _sha256(path) == inventory[rel]):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        try:
+            here.rmdir()                            # only if empty
+        except OSError:
+            pass
+    return not root.exists()
+
+
+class Kept:
+    """``<engine>/kept-files/<date>``: files that the installation did not make, or that were changed, are
+    moved here instead of being deleted. The folder is made only when something has to go there."""
+
+    def __init__(self, c, target):
+        self.c, self.target = c, target
+        self.path = None
+        self.files = []
+
+    def folder(self):
+        if self.path is None:
+            base = self.target / KEPT
+            base.mkdir(exist_ok=True)
+            stamp = time.strftime('%Y-%m-%d %H-%M-%S', time.gmtime(self.c.now()))
+            number = 1
+            while True:
+                candidate = base / (stamp if number == 1 else '{} ({})'.format(stamp, number))
+                try:
+                    candidate.mkdir()
+                    break
+                except FileExistsError:
+                    number += 1
+            self.path = candidate
+        return self.path
+
+    def take(self, path, rel):
+        """Move one file (or link) to the same relative path in the kept folder."""
+        dst = self.folder() / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(str(path), str(dst))
+        self.files.append(rel)
+
+    def take_all(self, folder):
+        """Move what is left in ``folder`` (keeping the relative paths), then remove the empty folder."""
+        names = sorted(os.listdir(str(folder)))
+        self.files.extend(walk_files(folder, names))
+        for name in names:
+            os.replace(str(folder / name), str(self.folder() / name))
+        folder.rmdir()
+
+    def report(self, s):
+        if self.files:
+            s.say('{} file(s) that the installation did not make, or that were changed after it, were moved '
+                  'to {} (nothing was deleted). Delete that folder when you no longer need it.'
+                  .format(len(self.files), self.path), 'WARN')
+
+
+def describe_foreign(s, changed, added, legacy, kept_hint):
+    if legacy and (changed or added):
+        s.say('This Orchestrator folder was made by an earlier installation that did not record its files. '
+              'The previous files will be moved to {} instead of being deleted.'.format(kept_hint))
+        return
+    if added:
+        s.say('{} file(s) in the Orchestrator folders were not made by the installation, for example {}. '
+              'They will be moved to {}, not deleted.'.format(len(added), added[0], kept_hint))
+    if changed:
+        s.say('{} Orchestrator file(s) were changed after the installation:'.format(len(changed)), 'WARN')
+        for rel in changed[:10]:
+            s.say('  ' + rel)
+        if len(changed) > 10:
+            s.say('  ... and {} more'.format(len(changed) - 10))
+        s.say('Your changed copies will be moved to {}, not deleted.'.format(kept_hint))
+
+
 # --- copying the engine ----------------------------------------------------------------------
-
-def _remove(path):
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    elif path.exists() or path.is_symlink():
-        path.unlink()
-
 
 def _make_executable(path):
     try:
@@ -309,37 +664,69 @@ def _make_executable(path):
         pass
 
 
-def copy_engine(c, target, previous):
-    """Copy the engine into ``target``: first into a temporary folder beside it, then swap
-    item by item. If the swap fails, the previous files are put back."""
+def python_path_text(c):
+    """The Python running this installation (it passed the version check), for the launchers. Only a full
+    path; on Windows only plain ASCII text, which cmd.exe reads the same in every code page."""
+    path = str(c.python or '')
+    absolute = re.match(r'^[A-Za-z]:\\', path) is not None if c.windows else path.startswith('/')
+    if not absolute or '\n' in path or '\r' in path:
+        return None
+    if c.windows:
+        try:
+            path.encode('ascii')
+        except UnicodeEncodeError:
+            return None
+    return path
+
+
+def stage_engine(c, stage):
+    """Copy the engine into the temporary folder ``stage``. Returns the item names."""
     source = c.source
+    items = []
+    for name in ENGINE_ITEMS:
+        src = source / name
+        if src.is_dir():
+            shutil.copytree(str(src), str(stage / name), ignore=IGNORE)
+        elif src.is_file():
+            shutil.copy2(str(src), str(stage / name))
+        else:
+            continue
+        items.append(name)
+    for name in ROOT_LAUNCHERS:
+        src = source / 'launchers' / name
+        if src.is_file():
+            shutil.copy2(str(src), str(stage / name))
+            items.append(name)
+    text = python_path_text(c)
+    if text and (stage / 'launchers').is_dir():
+        (stage / PYTHON_FILE).write_text(text, encoding='utf-8')
+    if not c.windows:
+        for name in EXECUTABLES:
+            if (stage / name).is_file():
+                _make_executable(stage / name)
+    return items
+
+
+def copy_engine(c, target, previous):
+    """Copy the engine into ``target``: first into a temporary folder beside it, then swap item by item.
+    ``previous`` is the manifest of the installation being replaced ({} for a new folder).
+
+    The previous items go to a temporary folder; afterwards only the files listed, unchanged, in the
+    previous inventory (and Python caches) are deleted, everything else is moved to kept-files.
+    If the swap fails, the previous files are put back. Returns (items, files, kept)."""
     target.mkdir(parents=True, exist_ok=True)
+    old_inventory = read_inventory(previous) or {}
     stage = Path(tempfile.mkdtemp(prefix='.orchestrator-new-', dir=str(target)))
     backup = Path(tempfile.mkdtemp(prefix='.orchestrator-old-', dir=str(target)))
+    kept = Kept(c, target)
+    files = None
     keep_backup = False
     try:
-        items = []
-        for name in ENGINE_ITEMS:
-            src = source / name
-            if src.is_dir():
-                shutil.copytree(str(src), str(stage / name), ignore=IGNORE)
-            elif src.is_file():
-                shutil.copy2(str(src), str(stage / name))
-            else:
-                continue
-            items.append(name)
-        for name in ROOT_LAUNCHERS:
-            src = source / 'launchers' / name
-            if src.is_file():
-                shutil.copy2(str(src), str(stage / name))
-                items.append(name)
-        if not c.windows:
-            for name in EXECUTABLES:
-                if (stage / name).is_file():
-                    _make_executable(stage / name)
+        items = stage_engine(c, stage)
+        files = inventory_of(stage, items)
         moved, placed = [], []
         try:
-            for name in sorted(set(items) | set(previous)):
+            for name in sorted(set(items) | set(_names(previous.get('items')))):
                 old = target / name
                 if old.exists() or old.is_symlink():
                     os.replace(str(old), str(backup / name))
@@ -348,24 +735,30 @@ def copy_engine(c, target, previous):
                 os.replace(str(stage / name), str(target / name))
                 placed.append(name)
         except OSError as ex:
-            if not restore_previous(target, backup, placed, moved):
+            if not restore_previous(target, backup, placed, moved, stage):
                 keep_backup = True
                 raise OSError('{} (the previous files are kept in {})'.format(ex, backup))
             raise
-        return items
+        return items, files, kept
     finally:
-        shutil.rmtree(str(stage), ignore_errors=True)
-        if not keep_backup:
-            shutil.rmtree(str(backup), ignore_errors=True)
+        if files is not None:
+            if not prune(stage, files):
+                kept.take_all(stage)
+        else:
+            # Failed while copying: this run made the folder moments ago, it holds only its own copies.
+            shutil.rmtree(str(stage), ignore_errors=True)
+        if not keep_backup and not prune(backup, old_inventory):
+            kept.take_all(backup)
 
 
-def restore_previous(target, backup, placed, moved):
-    """Put the previous files back after a failed swap. Tries every item even if one fails;
-    returns False if something could not be put back (the backup folder must then be kept)."""
+def restore_previous(target, backup, placed, moved, stage):
+    """Put the previous files back after a failed swap; the new items go back to ``stage``. Tries every
+    item even if one fails; returns False if something could not be put back (the backup folder must
+    then be kept)."""
     complete = True
     for name in placed:
         try:
-            _remove(target / name)
+            os.replace(str(target / name), str(stage / name))
         except OSError:
             complete = False
     for name in moved:
@@ -376,16 +769,55 @@ def restore_previous(target, backup, placed, moved):
     return complete
 
 
-def refresh_root_launchers(c, target):
-    """Used when the downloaded folder itself is the engine folder."""
+def retire(c, target, rels, inventory):
+    """Removal: move each of ``rels`` (paths relative to ``target``) to a temporary folder, delete there
+    only the unchanged files of the inventory and move the rest to kept-files. Returns the Kept record."""
+    kept = Kept(c, target)
+    backup = Path(tempfile.mkdtemp(prefix='.orchestrator-old-', dir=str(target)))
+    try:
+        for rel in sorted(rels):
+            path = target / rel
+            if not (path.exists() or path.is_symlink()):
+                continue
+            (backup / rel).parent.mkdir(parents=True, exist_ok=True)
+            os.replace(str(path), str(backup / rel))
+    finally:
+        if not prune(backup, inventory):
+            kept.take_all(backup)
+    return kept
+
+
+def _own_or_keep(path, rel, recorded, same_as, kept):
+    """Before replacing ``path``: if it exists and is neither the recorded file nor identical to the new
+    one, move it to kept-files."""
+    if not (path.exists() or path.is_symlink()):
+        return
+    known = {recorded, same_as} - {None}
+    if path.is_symlink() or path.is_dir() or _sha256(path) not in known:
+        kept.take(path, rel)
+
+
+def refresh_root_launchers(c, target, files, kept):
+    """Used when the downloaded folder itself is the engine folder. A file with the name of a launcher that
+    the installation did not make (or that was changed) is moved to kept-files first."""
     items = []
     for name in ROOT_LAUNCHERS:
         src = target / 'launchers' / name
-        if src.is_file():
-            shutil.copy2(str(src), str(target / name))
-            if not c.windows:
-                _make_executable(target / name)
-            items.append(name)
+        if not src.is_file():
+            continue
+        dst = target / name
+        _own_or_keep(dst, name, files.get(name), _sha256(src), kept)
+        shutil.copy2(str(src), str(dst))
+        if not c.windows:
+            _make_executable(dst)
+        files[name] = _sha256(dst)
+        items.append(name)
+    text = python_path_text(c)
+    path = target / PYTHON_FILE
+    if text and path.parent.is_dir():
+        _own_or_keep(path, PYTHON_FILE, files.get(PYTHON_FILE), _sha256_text(text), kept)
+        path.write_text(text, encoding='utf-8')
+        files[PYTHON_FILE] = _sha256(path)
     return items
 
 
@@ -403,20 +835,40 @@ def powershell(c, script):
 WINDOWS_SHORTCUT_DIRS = "@([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))"
 
 
+def _windows_shortcut_arguments(target):
+    return '/s /k ""' + str(target) + '\\ork.cmd""'
+
+
+# An existing Orchestrator.lnk is ours only if it opens this installation (same arguments, our description).
+_WINDOWS_OURS = ("($o.Arguments -eq $a) -and ($o.Description -eq 'Orchestrator') "
+                 "-and ($o.TargetPath -eq $env:ComSpec)")
+
+
 def windows_shortcut_script(target):
-    ork = str(target) + '\\ork.cmd'
+    """Create Orchestrator.lnk on the Desktop and in the Start menu. A file with that name that this
+    installation did not make is left as it is (exit code WINDOWS_KEPT_SHORTCUT)."""
     return ('$ws = New-Object -ComObject WScript.Shell; '
+            '$a = ' + _ps_quote(_windows_shortcut_arguments(target)) + '; $kept = 0; '
             'foreach ($dir in ' + WINDOWS_SHORTCUT_DIRS + ') { '
-            "$s = $ws.CreateShortcut((Join-Path $dir 'Orchestrator.lnk')); "
+            "$p = Join-Path $dir 'Orchestrator.lnk'; "
+            'if (Test-Path -LiteralPath $p) { $o = $ws.CreateShortcut($p); '
+            'if (-not (' + _WINDOWS_OURS + ')) { $kept = 1; continue } }; '
+            '$s = $ws.CreateShortcut($p); '
             '$s.TargetPath = $env:ComSpec; '
-            '$s.Arguments = ' + _ps_quote('/s /k ""' + ork + '""') + '; '
+            '$s.Arguments = $a; '
             '$s.WorkingDirectory = ' + _ps_quote(target) + '; '
-            "$s.Description = 'Orchestrator'; $s.Save() }")
+            "$s.Description = 'Orchestrator'; $s.Save() }; "
+            'if ($kept) { exit ' + str(WINDOWS_KEPT_SHORTCUT) + ' }')
 
 
-def windows_unshortcut_script():
-    return ('foreach ($dir in ' + WINDOWS_SHORTCUT_DIRS + ') { '
-            "Remove-Item -LiteralPath (Join-Path $dir 'Orchestrator.lnk') -ErrorAction SilentlyContinue }")
+def windows_unshortcut_script(target):
+    """Remove only the Orchestrator.lnk files that still open this installation."""
+    return ('$ws = New-Object -ComObject WScript.Shell; '
+            '$a = ' + _ps_quote(_windows_shortcut_arguments(target)) + '; '
+            'foreach ($dir in ' + WINDOWS_SHORTCUT_DIRS + ') { '
+            "$p = Join-Path $dir 'Orchestrator.lnk'; "
+            'if (Test-Path -LiteralPath $p) { $o = $ws.CreateShortcut($p); if (' + _WINDOWS_OURS + ') { '
+            "Remove-Item -LiteralPath (Join-Path $dir 'Orchestrator.lnk') -ErrorAction SilentlyContinue } } }")
 
 
 def _sh_quote(text):
@@ -458,55 +910,90 @@ def posix_shortcut_paths(c):
     return [linux_menu_dir(c) / 'orchestrator.desktop', linux_desktop_dir(c) / 'orchestrator.desktop']
 
 
-def create_shortcuts(s, target):
-    c = s.c
+def shortcut_text(c, target):
+    """The content of the POSIX icon files (the same for every place on one system)."""
     window = target / 'launchers' / 'Orchestrator.command'
+    if c.platform == 'darwin':
+        return '#!/bin/sh\n# Opens Orchestrator (created by the installation).\nexec {} "$@"\n'.format(
+            _sh_quote(window))
+    return ('[Desktop Entry]\nType=Application\nVersion=1.0\nName=Orchestrator\n'
+            'Comment=Open Orchestrator\nExec={}\nPath={}\nIcon=utilities-terminal\n'
+            'Terminal=true\nCategories=Development;\n').format(_desktop_quote(window), target)
+
+
+def shortcut_hashes(manifest):
+    data = (manifest or {}).get('shortcut_files')
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)} \
+        if isinstance(data, dict) else {}
+
+
+def _our_shortcut(c, path, target, recorded):
+    """True if ``path`` is a plain file that this installation made: the text it writes today, or the
+    text recorded in the manifest when it was made."""
+    text = c.files.read_text(path, follow=False)
+    if text is None:
+        return False
+    return text == shortcut_text(c, target) or (recorded is not None and _sha256_text(text) == recorded)
+
+
+def create_shortcuts(s, target, previous):
+    """Icons. A file with the same name that this installation did not make is never replaced.
+    Returns (paths, {path: SHA-256})."""
+    c = s.c
     if c.windows:
         code = c.executor.run(powershell(c, windows_shortcut_script(target)))
-        if code == 0:
+        if code in (0, WINDOWS_KEPT_SHORTCUT):
             s.say('Added an Orchestrator icon to the Desktop and to the Start menu.', 'OK')
-            return ['windows']
+            if code == WINDOWS_KEPT_SHORTCUT:
+                s.say('An "Orchestrator" shortcut that was not made by this installation was left as it is.',
+                      'WARN')
+            return ['windows'], {}
         s.say('The Desktop icon could not be created. You can still type: ork', 'WARN')
-        return []
-    made = []
-    if c.platform == 'darwin':
-        path = c.home / 'Desktop' / 'Orchestrator.command'
-        content = '#!/bin/sh\n# Opens Orchestrator (created by the installation).\nexec {} "$@"\n'.format(
-            _sh_quote(window))
-        places = [(path, content)]
-    else:
-        content = ('[Desktop Entry]\nType=Application\nVersion=1.0\nName=Orchestrator\n'
-                   'Comment=Open Orchestrator\nExec={}\nPath={}\nIcon=utilities-terminal\n'
-                   'Terminal=true\nCategories=Development;\n').format(_desktop_quote(window), target)
-        menu, desktop = posix_shortcut_paths(c)
-        places = [(menu, content), (desktop, content)]
-    for path, text in places:
+        return [], {}
+    fs = c.files
+    text = shortcut_text(c, target)
+    recorded = shortcut_hashes(previous)
+    made, hashes = [], {}
+    for path in posix_shortcut_paths(c):
         if path.name == 'orchestrator.desktop' and path.parent.name == 'applications':
-            path.parent.mkdir(parents=True, exist_ok=True)
+            fs.make_dirs(path.parent)
         elif not path.parent.is_dir():
             continue                                  # no Desktop folder: nothing to add there
-        path.write_text(text, encoding='utf-8')
-        _make_executable(path)
+        if fs.create_text(path, text, executable=True):
+            pass
+        elif _our_shortcut(c, path, target, recorded.get(str(path))):
+            fs.write_text(path, text, executable=True)
+        else:
+            s.say('{} already exists and was not made by this installation: it was left as it is, '
+                  'so no icon was added there.'.format(path), 'WARN')
+            continue
         made.append(str(path))
+        hashes[str(path)] = _sha256_text(text)
     if made:
         s.say('Added an Orchestrator icon: ' + ', '.join(made), 'OK')
         if c.platform == 'linux' and any(p.endswith('orchestrator.desktop') and 'applications' not in p for p in made):
             s.say('If the Desktop icon does not open, right-click it and choose "Allow Launching".')
-    return made
+    return made, hashes
 
 
-def remove_shortcuts(s, manifest):
+def remove_shortcuts(s, target, manifest):
+    """Remove only the icons recorded in the manifest that are still recognisably ours."""
     c = s.c
+    recorded = [p for p in (manifest or {}).get('shortcuts', []) if isinstance(p, str)]
     if c.windows:
-        c.executor.run(powershell(c, windows_unshortcut_script()))
+        if 'windows' in recorded:
+            c.executor.run(powershell(c, windows_unshortcut_script(target)))
         return
-    paths = {str(p) for p in posix_shortcut_paths(c)}
-    paths.update(p for p in (manifest or {}).get('shortcuts', []) if isinstance(p, str))
-    for value in sorted(paths):
+    hashes = shortcut_hashes(manifest)
+    for value in sorted(set(recorded)):
         path = Path(value)
-        if path.name in SHORTCUT_NAMES and path.is_file():
-            path.unlink()
+        if path.name not in SHORTCUT_NAMES or not c.files.exists(path):
+            continue
+        if _our_shortcut(c, path, target, hashes.get(value)):
+            c.files.remove_file(path)
             s.say('Removed the icon ' + value)
+        else:
+            s.say('{} was changed after the installation: it was left as it is.'.format(value), 'WARN')
 
 
 # --- PATH ------------------------------------------------------------------------------------
@@ -530,7 +1017,7 @@ def profile_files(c, create=True):
     else:
         names = ['.profile', '.bashrc', '.zshrc']
         always = '.profile'
-    return [c.home / n for n in names if (create and n == always) or (c.home / n).is_file()]
+    return [c.home / n for n in names if (create and n == always) or c.files.exists(c.home / n)]
 
 
 def _without_block(text):
@@ -558,14 +1045,16 @@ def add_to_path(s, target):
         return ['windows'] if ok else []
     files = []
     for path in profile_files(c):
-        try:
-            old = path.read_text(encoding='utf-8') if path.is_file() else ''
-        except (OSError, UnicodeDecodeError):
-            continue
+        exists = c.files.exists(path)
+        old = c.files.read_text(path) if exists else ''
+        if old is None:
+            continue                                  # unreadable: never overwritten
         text = _without_block(old)
         if text and not text.endswith('\n'):
             text += '\n'
-        path.write_text(text + profile_block(target), encoding='utf-8')
+        new = text + profile_block(target)
+        if new != old:
+            c.files.write_text(path, new)
         files.append(str(path))
     return files
 
@@ -579,12 +1068,9 @@ def remove_from_path(s, target, manifest):
     paths.update(p for p in (manifest or {}).get('path', []) if isinstance(p, str) and p != 'windows')
     for value in sorted(paths):
         path = Path(value)
-        try:
-            old = path.read_text(encoding='utf-8')
-        except (OSError, UnicodeDecodeError):
-            continue
-        if PROFILE_BEGIN in old:
-            path.write_text(_without_block(old), encoding='utf-8')
+        old = c.files.read_text(path)
+        if old is not None and PROFILE_BEGIN in old:
+            c.files.write_text(path, _without_block(old))
             s.say('Removed Orchestrator from the command list in ' + value)
 
 
@@ -749,31 +1235,57 @@ def install(s):
     if kind != 'same' and _inside(target, c.source.resolve()):
         raise Refused('Choose a folder outside the downloaded files ({}).'.format(c.source))
     previous = read_manifest(target) or {}
-    with ProjectsHeld(c, target, 'installation', check=kind != 'new'):
+    names = managed_names(kind, previous)
+    with InstallLock(target), ProjectsHeld(c, target, 'installation', check=kind != 'new'):
+        check_overlap(target, names, project_folders(c, target), 'installation')
+        if kind == 'update':
+            confirm_replacing(s, target, names, previous)
         manifest = install_files(s, target, kind, previous, version)
-    return finish_install(s, target, manifest)
+    return finish_install(s, target, manifest, previous)
+
+
+def managed_names(kind, previous):
+    """What the installation replaces (update) or adds (new folder, downloaded folder)."""
+    if kind == 'same':
+        return set(ROOT_LAUNCHERS) | {PYTHON_FILE}
+    return set(ENGINE_ITEMS) | set(ROOT_LAUNCHERS) | set(_names(previous.get('items')))
+
+
+def confirm_replacing(s, target, names, previous):
+    """Before an update: say which files were not made by the installation or were changed since; replacing
+    changed files needs a yes. Nothing is deleted either way: they are moved to kept-files."""
+    inventory = read_inventory(previous)
+    changed, added = foreign_files(target, names, inventory or {})
+    describe_foreign(s, changed, added, inventory is None, target / KEPT)
+    if changed and inventory is not None:
+        if not s.confirm('Update Orchestrator and move your changed copies to {}?'.format(target / KEPT)):
+            raise Refused('Nothing was changed.')
 
 
 def install_files(s, target, kind, previous, version):
     c = s.c
     s.step('Engine files')
     if kind == 'same':
-        items = sorted(set(_names(previous.get('items'))) | set(refresh_root_launchers(c, target))
+        files = read_inventory(previous) or {}
+        kept = Kept(c, target)
+        items = sorted(set(_names(previous.get('items'))) | set(refresh_root_launchers(c, target, files, kept))
                        | {n for n in ENGINE_ITEMS if (target / n).exists()})
         s.say('Using the files already in {}.'.format(target), 'OK')
     else:
-        old_items = _names(previous.get('items')) if kind == 'update' else []
-        items = copy_engine(c, target, old_items)
+        items, files, kept = copy_engine(c, target, previous if kind == 'update' else {})
         if kind == 'update':
             s.say('Updated Orchestrator {} to {} in {}. Your projects and settings were kept.'.format(
                 previous.get('version', '(unknown)'), version, target), 'OK')
         else:
             s.say('Copied Orchestrator to {}.'.format(target), 'OK')
+    kept.report(s)
     # "In place": the downloaded folder became the engine folder. An installed copy that runs its
     # own install.py again keeps what it was.
     in_place = kind == 'same' and (previous.get('in_place') is True if previous else True)
     manifest = {'version': version, 'platform': c.platform, 'items': items, 'in_place': in_place,
-                'shortcuts': previous.get('shortcuts', []), 'path': previous.get('path', []),
+                'files': files, 'shortcuts': previous.get('shortcuts', []),
+                'shortcut_files': shortcut_hashes(previous), 'path': previous.get('path', []),
+                'shortcuts_wanted': previous.get('shortcuts_wanted'),
                 'installed': int(c.now())}
     write_manifest(target, manifest)
 
@@ -783,13 +1295,29 @@ def install_files(s, target, kind, previous, version):
     return manifest
 
 
-def finish_install(s, target, manifest):
+def wants_shortcuts(s, previous):
+    """Icons are added only after a yes, asked once: an update follows the earlier answer (an older
+    manifest without the answer: icons it recorded count as a yes)."""
+    wanted = previous.get('shortcuts_wanted')
+    if type(wanted) is bool:
+        return wanted
+    if previous.get('shortcuts'):
+        return True
+    return s.confirm('Add an Orchestrator icon to your desktop{}?'.format(
+        '' if s.c.platform == 'darwin' else ' and menu'), default_yes=True)
+
+
+def finish_install(s, target, manifest, previous):
     c = s.c
     s.step('Icons')
     if s.opts.no_shortcuts:
         s.say('Skipped (--no-shortcuts).')
+    elif wants_shortcuts(s, previous):
+        manifest['shortcuts_wanted'] = True
+        manifest['shortcuts'], manifest['shortcut_files'] = create_shortcuts(s, target, previous)
     else:
-        manifest['shortcuts'] = create_shortcuts(s, target)
+        manifest['shortcuts_wanted'] = False
+        s.say('No icons were added. You can always use: ' + str(target / launcher_name(c)))
     write_manifest(target, manifest)
 
     s.step('Typing "ork" or "orchestrator" in any terminal window')
@@ -852,26 +1380,29 @@ def uninstall(s):
                       .format(target))
     projects = project_folders(c, target)
     in_place = manifest.get('in_place') is True
-    with ProjectsHeld(c, target, 'removal'):
+    # Installed in the downloaded folder itself: only what the installation added goes away.
+    names = set(ROOT_LAUNCHERS) | {PYTHON_FILE}
+    if not in_place:
+        names |= set(_names(manifest.get('items'))) | set(ENGINE_ITEMS)
+    inventory = read_inventory(manifest)
+    kept = None
+    with InstallLock(target, 'removal'), ProjectsHeld(c, target, 'removal'):
+        check_overlap(target, names, projects, 'removal')
         s.say('This removes Orchestrator from {}, its icons and its entry in your command list (PATH).'
               .format(target))
         s.say('Your projects are kept.')
+        changed, added = foreign_files(target, names, inventory or {})
+        describe_foreign(s, changed, added, inventory is None, target / KEPT)
         if not s.confirm('Remove Orchestrator now?'):
             s.say('Nothing was removed.')
             return 1
-        remove_shortcuts(s, manifest)
+        remove_shortcuts(s, target, manifest)
         if manifest.get('path'):
             remove_from_path(s, target, manifest)
-        # Installed in the downloaded folder itself: only what the installation added goes away.
-        names = set(ROOT_LAUNCHERS)
-        if not in_place:
-            names |= set(_names(manifest.get('items'))) | set(ENGINE_ITEMS)
-        for name in sorted(names):
-            path = target / name
-            try:
-                _remove(path)
-            except OSError as ex:
-                s.say('Could not remove {}: {}'.format(path, ex), 'WARN')
+        try:
+            kept = retire(c, target, names, inventory or {})
+        except OSError as ex:
+            s.say('Could not remove every file of Orchestrator: {}'.format(ex), 'WARN')
     try:
         (target / MANIFEST).unlink()
     except OSError:
@@ -885,6 +1416,8 @@ def uninstall(s):
         pass
 
     s.say('Orchestrator was removed.', 'OK')
+    if kept is not None:
+        kept.report(s)
     if in_place:
         s.say('The downloaded files are still in {}. Delete that folder yourself when you no longer need it.'
               .format(target))

@@ -18,19 +18,34 @@ else
     engine=$(CDPATH= cd -- "$here/.." && pwd)
 fi
 
+# First the Python that the installation checked (saved in launchers/python-path), then the same
+# names as install.command; each one must be Python 3.10 or newer.
+saved=
+if [ -f "$engine/launchers/python-path" ]; then
+    IFS= read -r saved < "$engine/launchers/python-path" || true
+fi
 python=
-for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-        python=$candidate
+old=
+for candidate in "$saved" python3.13 python3.12 python3.11 python3.10 python3 python; do
+    [ -n "$candidate" ] || continue
+    found=$(command -v "$candidate" 2>/dev/null) || continue
+    # On macOS without Apple's developer tools, /usr/bin/python3 only opens an installation window.
+    if [ "$found" = /usr/bin/python3 ] && command -v xcode-select >/dev/null 2>&1 \
+            && ! xcode-select -p >/dev/null 2>&1; then
+        continue
+    fi
+    if "$found" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
+        python=$found
         break
     fi
+    old=$found
 done
 if [ -z "$python" ]; then
-    echo "Python is not installed. Download it from https://www.python.org/downloads/ and try again." >&2
-    exit 1
-fi
-if ! "$python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
-    echo "Orchestrator needs Python 3.10 or newer. Download it from https://www.python.org/downloads/" >&2
+    if [ -n "$old" ]; then
+        echo "Orchestrator needs Python 3.10 or newer. Download it from https://www.python.org/downloads/" >&2
+    else
+        echo "Python is not installed. Download it from https://www.python.org/downloads/ and try again." >&2
+    fi
     exit 1
 fi
 

@@ -40,6 +40,8 @@ from .core.plan import plan_hash, validate_plan
 from .core import controlauth
 from .core.util import iso, is_locked, read_json, stamp, write_json
 
+ENGINE_ROOT = Path(__file__).resolve().parent.parent   # the installation this code runs from
+
 
 def post(instance, cmd, who, args):
     """Deposit a signed operator request in control/inbox and return its id."""
@@ -212,6 +214,58 @@ def cmd_plan(instance, a):
     return 2
 
 
+def _engine_with_use(a, instance, p):
+    """Every engine start holds a shared use of the installation it runs from, so that install.py does
+    not replace or remove the engine files while it runs (V20, X09). ``supervise`` passes its use to the
+    ``start`` processes it launches."""
+    from .core.util import INSTALL_USE_ENV, InstallationBusy, InstallationUse
+    use = InstallationUse(ENGINE_ROOT, instance, a.cmd)
+    try:
+        use.acquire()
+    except InstallationBusy as ex:
+        print(ex, file=sys.stderr)
+        return 3
+    before = os.environ.get(INSTALL_USE_ENV)
+    try:
+        if a.cmd == 'supervise' and use.path is not None:
+            os.environ[INSTALL_USE_ENV] = str(use.path)
+        return _engine(a, instance, p)
+    finally:
+        if a.cmd == 'supervise' and use.path is not None:
+            if before is None:
+                os.environ.pop(INSTALL_USE_ENV, None)
+            else:
+                os.environ[INSTALL_USE_ENV] = before
+        use.release()
+
+
+def _engine(a, instance, p):
+    if a.cmd == 'supervise':
+        from .supervisor import supervise
+        return supervise(instance, a.approve_plan and a.who)
+    from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, Service, StartupRefused
+    try:
+        svc = Service(instance)
+    except (ConfigError, ValueError, TypeError, KeyError) as ex:
+        print(f'Configurazione o stato non leggibile: {ex}', file=sys.stderr)
+        return EXIT_CONFIG
+    try:
+        if a.recover_only and a.approve_plan:
+            p.error('--recover-only cannot install a plan')
+        svc.start(a.who if a.approve_plan else None, recover_only=a.recover_only,
+                  managed_token=a.managed_token)
+    except InstanceBusy as ex:
+        print(ex, file=sys.stderr)
+        return EXIT_BUSY
+    except StartupRefused as ex:
+        svc.log.error('ORCHESTRATOR', f'Avvio rifiutato: {ex}', event='start_refused')
+        return EXIT_CONFIG
+    except Exception as ex:  # errori transitori (file bloccati, rete): il supervisore riprova
+        svc.log.error('ORCHESTRATOR', f'Avvio non riuscito: {type(ex).__name__}: {ex}', event='start_failed')
+        return EXIT_CRASH
+    return svc.run_forever()
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ['ork']:
@@ -320,30 +374,7 @@ def main(argv=None):
         if a.cmd in ('start', 'supervise'):
             if a.approve_plan:
                 a.who = load_config(instance).resolve_human(a.who, 'plan_approvers')
-            if a.cmd == 'supervise':
-                from .supervisor import supervise
-                return supervise(instance, a.approve_plan and a.who)
-            from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, Service, StartupRefused
-            try:
-                svc = Service(instance)
-            except (ConfigError, ValueError, TypeError, KeyError) as ex:
-                print(f'Configurazione o stato non leggibile: {ex}', file=sys.stderr)
-                return EXIT_CONFIG
-            try:
-                if a.recover_only and a.approve_plan:
-                    p.error('--recover-only cannot install a plan')
-                svc.start(a.who if a.approve_plan else None, recover_only=a.recover_only,
-                          managed_token=a.managed_token)
-            except InstanceBusy as ex:
-                print(ex, file=sys.stderr)
-                return EXIT_BUSY
-            except StartupRefused as ex:
-                svc.log.error('ORCHESTRATOR', f'Avvio rifiutato: {ex}', event='start_refused')
-                return EXIT_CONFIG
-            except Exception as ex:  # errori transitori (file bloccati, rete): il supervisore riprova
-                svc.log.error('ORCHESTRATOR', f'Avvio non riuscito: {type(ex).__name__}: {ex}', event='start_failed')
-                return EXIT_CRASH
-            return svc.run_forever()
+            return _engine_with_use(a, instance, p)
         if a.cmd == 'status':
             return cmd_status(instance)
         if a.cmd == 'progress':
