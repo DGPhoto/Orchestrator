@@ -20,9 +20,9 @@ class CleanInstallLinux(V07Case):
         self.assertTrue((t / 'install.py').is_file())
         self.assertFalse((t / 'tests').exists(), 'development files are not installed')
         self.assertFalse((t / 'orchestrator' / '__pycache__').exists())
-        for name in ('orch', 'orch.cmd'):
+        for name in ('ork', 'ork.cmd'):
             self.assertEqual((t / name).read_bytes(), (ROOT / 'launchers' / name).read_bytes())
-        for name in ('orch', 'launchers/orch', 'launchers/Orchestrator.command'):
+        for name in ('ork', 'launchers/ork', 'launchers/Orchestrator.command'):
             self.assertTrue((t / name).stat().st_mode & stat.S_IXUSR, name)
         manifest = self.manifest()
         self.assertEqual(manifest['version'], '4.0.0-test')
@@ -40,10 +40,10 @@ class CleanInstallLinux(V07Case):
     def test_doctor_runs_with_the_installed_engine_and_nothing_else_runs(self):
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
         [(argv, cwd)] = self.ex.runs
-        self.assertEqual(argv, ['/usr/bin/python3', '-m', 'orchestrator', 'orch', 'doctor'])
+        self.assertEqual(argv, ['/usr/bin/python3', '-m', 'orchestrator', 'ork', 'doctor'])
         self.assertEqual(cwd, str(self.target))
         self.assertEqual(self.ex.envs[0]['PYTHONPATH'], str(self.target))
-        self.assertIn('orch new-project', self.text)
+        self.assertIn('ork new-project', self.text)
 
     def test_path_added_to_profile_with_consent(self):
         (self.home / '.bashrc').write_text('alias ll="ls -l"', encoding='utf-8')
@@ -64,14 +64,14 @@ class CleanInstallLinux(V07Case):
         import subprocess
         done = subprocess.run(['sh', '-c', script], capture_output=True, text=True,
                               env={'PATH': '/usr/bin:/bin'}, timeout=30)
-        self.assertEqual(done.stdout, f'{self.root}/with space:/usr/bin:/bin')
+        self.assertEqual(done.stdout, f'{self.root}/with space:{self.root}/with space/launchers:/usr/bin:/bin')
 
     def test_path_not_changed_without_consent(self):
         self.answers = ['n']                # the folder is not asked with --target; PATH: no
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
         self.assertFalse((self.home / '.profile').exists())
         self.assertEqual(self.manifest()['path'], [])
-        self.assertIn(f'You can always use: {self.target / "orch"}', self.text)
+        self.assertIn(f'You can always use: {self.target / "ork"}', self.text)
 
     def test_no_answer_means_no_change(self):
         self.answers = []                   # input closed: every question gets "no"
@@ -114,7 +114,7 @@ class CleanInstallLinux(V07Case):
 
     def test_installing_in_the_downloaded_folder_keeps_the_files(self):
         self.assertEqual(self.install('--yes', '--no-path', '--target', str(self.src)), 0, self.text)
-        self.assertTrue((self.src / 'orch').is_file())
+        self.assertTrue((self.src / 'ork').is_file())
         self.assertTrue((self.src / 'tests').is_dir())
         self.assertEqual(self.manifest(self.src)['version'], '4.0.0-test')
 
@@ -125,7 +125,7 @@ class CleanInstallLinux(V07Case):
         from orchestrator import __version__
         self.assertEqual(self.manifest()['version'], __version__)
         for name in ('orchestrator/ui/commands.py', 'supervisor_runtime/__init__.py', 'schemas/plan.schema.json',
-                     'launchers/Orchestrator.command', 'orch', 'orch.cmd', 'install.cmd', 'install.command'):
+                     'launchers/Orchestrator.command', 'ork', 'ork.cmd', 'install.cmd', 'install.command'):
             self.assertTrue((self.target / name).is_file(), name)
         for name in ('tests', 'tools', '.git', '.gitignore'):
             self.assertFalse((self.target / name).exists(), name)
@@ -164,12 +164,12 @@ class CleanInstallWindows(V07Case):
         self.assertIn("GetFolderPath('Desktop')", shortcut)
         self.assertIn("GetFolderPath('Programs')", shortcut)
         self.assertIn('Orchestrator.lnk', shortcut)
-        self.assertIn(f'/s /k ""{self.target}\\orch.cmd""', shortcut)
+        self.assertIn(f'/s /k ""{self.target}\\ork.cmd""', shortcut)
         self.assertIn(f"$d = '{self.target}'", path)
         self.assertIn("'DoNotExpandEnvironmentNames'", path)
         self.assertIn('$parts += $d', path)
         self.assertIn("'ExpandString'", path)
-        self.assertTrue((self.target / 'orch.cmd').is_file())
+        self.assertTrue((self.target / 'ork.cmd').is_file())
         self.assertEqual(self.settings()['engine_dir'], str(self.target))
         self.assertTrue(str(self.settings_file()).startswith(self.env['APPDATA']))
         self.assertEqual(self.manifest()['path'], ['windows'])

@@ -51,7 +51,7 @@ def interrupt():
 class MenuCase(V03Case):
     def session(self, *lines, **over):
         over.setdefault('stdin', Keys(*lines))
-        return self.orch('menu', **over)
+        return self.ork('menu', **over)
 
     def inbox(self):
         return [json.loads(p.read_text(encoding='utf-8'))
@@ -110,12 +110,12 @@ class OpensTheMenu(MenuCase):
         self.out = Terminal()
         ctx = self.system(stdin=Terminal('0\n'), stdout=self.out)
         with patch('orchestrator.ui.commands.System', lambda: ctx):
-            self.assertEqual(cli.main(['orch', '--instance', str(self.instance)]), 0)
+            self.assertEqual(cli.main(['ork', '--instance', str(self.instance)]), 0)
         self.assertIn('Orchestrator menu', self.text)
 
     def test_help_names_the_menu(self):
-        self.assertIn('orch menu', commands.HELP)
-        [line] = [x for x in commands.HELP.splitlines() if 'orch menu' in x]
+        self.assertIn('ork menu', commands.HELP)
+        [line] = [x for x in commands.HELP.splitlines() if 'ork menu' in x]
         self.assertNotIn('later version', line)
 
 
@@ -179,7 +179,7 @@ class InputHandling(MenuCase):
     def test_errors_are_red_with_a_hint_and_the_menu_continues(self):
         with patch('orchestrator.ui.term.supports_color', return_value=True):
             self.assertEqual(self.orch_default('menu', stdin=Keys('3', '0')), 0)
-        self.assertIn('\033[31mNo project is selected. Create one with: orch new-project', self.text)
+        self.assertIn('\033[31mNo project is selected. Create one with: ork new-project', self.text)
         self.assertIn('no project found: choose 8', self.text)
         self.assertEqual(self.menus_shown(), 2)
 

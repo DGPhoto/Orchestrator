@@ -16,9 +16,9 @@
   python -m orchestrator --instance DIR service enable|disable|retry SERVICE [--as ID]
   python -m orchestrator --instance DIR integration accept REPO BRANCH [--as ID]
   python -m orchestrator --instance DIR migrate-v2 --v2-home DIR [--apply --confirm-v2-stopped] [--as ID]
-  python -m orchestrator orch [--instance DIR] start|stop|pause|resume|status|log|questions|answer|doctor|...
-      (comandi semplici dei lanciatori orch / orch.cmd: vedi orchestrator/ui/commands.py)
-  python -m orchestrator orch [--instance DIR] [menu]
+  python -m orchestrator ork [--instance DIR] start|stop|pause|resume|status|log|questions|answer|doctor|...
+      (comandi semplici dei lanciatori ork / ork.cmd: vedi orchestrator/ui/commands.py)
+  python -m orchestrator ork [--instance DIR] [menu]
       (senza comando, in un terminale, apre il menu numerato: vedi orchestrator/ui/menu.py)
 
 I comandi di modifica non scrivono lo stato: depositano una richiesta in control/inbox che il servizio
@@ -209,8 +209,8 @@ def cmd_plan(instance, a):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
-    if argv[:1] == ['orch']:
-        # Simple commands of the orch launchers (start, stop, status, log, doctor...).
+    if argv[:1] == ['ork']:
+        # Simple commands of the ork launchers (start, stop, status, log, doctor...).
         from .ui.commands import main as orch_main
         return orch_main(argv[1:])
     p = argparse.ArgumentParser(prog='orchestrator', description='Orchestratore generico per lo sviluppo assistito da agenti')

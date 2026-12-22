@@ -92,7 +92,7 @@ class WindowLauncher(unittest.TestCase):
         (self.engine / 'orchestrator').mkdir(parents=True)
         (self.engine / 'orchestrator' / '__init__.py').write_text('', encoding='utf-8')
         (self.engine / 'launchers').mkdir()
-        for name in ('orch', 'Orchestrator.command'):
+        for name in ('ork', 'Orchestrator.command'):
             shutil.copy2(ROOT / 'launchers' / name, self.engine / 'launchers' / name)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
@@ -114,7 +114,7 @@ class WindowLauncher(unittest.TestCase):
                               env={'PATH': str(self.bin)}, stdin=subprocess.DEVNULL, cwd=str(desktop))
         self.assertEqual(done.returncode, 3)
         self.assertEqual(self.log.read_text().splitlines(),
-                         [f'python3 -m orchestrator orch status | {self.engine} | {self.engine}'])
+                         [f'python3 -m orchestrator ork status | {self.engine} | {self.engine}'])
         self.assertIn('Press Enter to close this window.', done.stdout)
 
 

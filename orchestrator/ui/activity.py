@@ -83,10 +83,10 @@ CATALOG = {
     'storage_backup_failed': ('WARN', 'The backup of the project history could not be saved. Will try again.'),
     'storage_busy': ('WARN', 'Some files in the project folder are in use. Will try again.'),
     'storage_changes': ('QUESTION', 'Files in the project folder were changed by hand. Nothing was overwritten. '
-                                    'See the choices with: orch questions.'),
+                                    'See the choices with: ork questions.'),
     'storage_conflict': ('WARN', 'Your changes could not be combined with the latest version.'),
     'storage_link': ('WARN', 'Your changes were not saved: a folder has the same name as a link in the project. '
-                             'See what to do with: orch questions.'),
+                             'See what to do with: ork questions.'),
     'storage_discard': ('WARN', 'Your changes were set aside in .orchestrator-backup and the approved version was restored.'),
     'storage_error': ('ERROR', 'The project folder could not be updated. Will try again.'),
     'storage_import': ('OK', 'Your changes in the project folder were saved as a new version.'),
@@ -164,7 +164,7 @@ def describe(record, tz=None):
         }.get(data.get('step'), phrase)
     if level == 'QUESTION':
         question = data.get('question')
-        phrase += f' Answer with: orch answer {question}' if question else ' Open the menu, option 4.'
+        phrase += f' Answer with: ork answer {question}' if question else ' Open the menu, option 4.'
     if record.get('task'):
         subject = f'Task {record["task"]}'
         if data.get('title'):

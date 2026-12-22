@@ -1,5 +1,6 @@
 #!/bin/sh
-# Orchestrator launcher for Linux and macOS: orch start | stop | status | log | doctor | help ...
+# Orchestrator launcher for Linux and macOS: ork start | stop | status | log | doctor | help ...
+# "ork" and "orchestrator" are the same launcher: the short and the full name of the command.
 # Works from the engine folder or from its launchers/ subfolder, also through a symbolic link.
 
 self=$0
@@ -35,4 +36,4 @@ fi
 
 PYTHONPATH="$engine${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
-exec "$python" -m orchestrator orch "$@"
+exec "$python" -m orchestrator ork "$@"

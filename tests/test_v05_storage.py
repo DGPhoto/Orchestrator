@@ -184,7 +184,7 @@ class LocalMode(StorageEnv):
         [event] = self.events('storage_changes')
         level, phrase = describe(event)
         self.assertEqual(level, 'QUESTION')
-        self.assertIn(f"orch answer {q['id']}", phrase)
+        self.assertIn(f"ork answer {q['id']}", phrase)
         bad = self.answer(svc, q['id'], 'maybe later')
         self.assertFalse(bad['ok'])
         self.assertIn('1', bad['error'])
@@ -564,7 +564,7 @@ class GithubAndCompat(Env):
     def test_activity_catalog_has_storage_events(self):
         level, phrase = describe({'event': 'storage_changes', 'data': {'question': 'Q-004'}})
         self.assertEqual(level, 'QUESTION')
-        self.assertIn('orch answer Q-004', phrase)
+        self.assertIn('ork answer Q-004', phrase)
         self.assertEqual(describe({'event': 'storage_updated'})[0], 'OK')
 
 

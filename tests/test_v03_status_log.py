@@ -21,7 +21,7 @@ class TTY(io.StringIO):
 LINES = ['2026-12-21 08:00:00 +00:00  INFO      Orchestrator started.',
          '2026-12-21 08:24:00 +00:00  WARN      Task T03 — Checks failed.',
          '2026-12-21 09:00:00 +00:00  ERROR     Task T03 — This step failed.',
-         '2026-12-21 09:05:00 +00:00  QUESTION  Task T03 — Work is on hold. Answer with: orch answer Q-007',
+         '2026-12-21 09:05:00 +00:00  QUESTION  Task T03 — Work is on hold. Answer with: ork answer Q-007',
          '2026-12-21 15:04:05 +00:00  OK        Task T03 finished and merged.']
 
 
@@ -45,21 +45,21 @@ class Status(V03Case):
         lock = ProcessLock(self.instance / 'instance.lock')
         self.assertTrue(lock.try_acquire())
         self.addCleanup(lock.release)
-        self.assertEqual(self.orch('status'), 0)
+        self.assertEqual(self.ork('status'), 0)
         lines = self.out.getvalue().splitlines()
         self.assertLessEqual(len(lines), 8)
         self.assertEqual(lines[0], 'Orchestrator: running')
         self.assertIn('Project: Demo', lines[1])
         self.assertIn('Tasks: 2 done, 1 in progress, 1 blocked, 1 waiting', self.text)
-        self.assertIn('Questions: 1 waiting for your answer. See them with: orch questions', self.text)
+        self.assertIn('Questions: 1 waiting for your answer. See them with: ork questions', self.text)
         self.assertIn('AI claude: subscription limit reached. Next attempt at 2027-01-15 09:00:00 +00:00.', self.text)
         self.assertNotIn('codex', self.text)
         self.assertIn('Last error: 2026-12-21 09:00:00 +00:00  ERROR     Task T03 — This step failed.', self.text)
 
     def test_stopped_and_empty_instance(self):
-        self.assertEqual(self.orch('status'), 0)
+        self.assertEqual(self.ork('status'), 0)
         self.assertEqual(self.out.getvalue().splitlines(), [
-            'Orchestrator: stopped (start it with: orch start)',
+            'Orchestrator: stopped (start it with: ork start)',
             f'Project: instance ({self.instance})',
             'Tasks: none yet', 'Questions: none', 'AI limits: none reached', 'Last error: none'])
 
@@ -71,7 +71,7 @@ class Status(V03Case):
         self.addCleanup(lock.release)
         self.out = TTY()
         with colors_allowed():
-            self.assertEqual(self.orch('status', stdout=self.out), 0)
+            self.assertEqual(self.ork('status', stdout=self.out), 0)
         text = self.out.getvalue()
         self.assertIn('\033[33mOrchestrator: running, work is paused', text)
         self.assertIn('\033[31mWork is paused for safety', text)
@@ -83,7 +83,7 @@ class Status(V03Case):
             path = self.instance / 'state' / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('{broken', encoding='utf-8')
-        self.assertEqual(self.orch('status'), 0)
+        self.assertEqual(self.ork('status'), 0)
         self.assertIn('Orchestrator: stopped', self.text)
 
 
@@ -99,7 +99,7 @@ class Log(V03Case):
 
     def test_last_lines_without_follow(self):
         self.write_activity(*LINES)
-        self.assertEqual(self.orch('log', '--lines', '2', '--no-follow'), 0)
+        self.assertEqual(self.ork('log', '--lines', '2', '--no-follow'), 0)
         self.assertEqual(self.out.getvalue().splitlines(), LINES[-2:])
 
     def test_follow_prints_new_lines_and_ctrl_c_exits_cleanly(self):
@@ -116,7 +116,7 @@ class Log(V03Case):
                 raise KeyboardInterrupt
             step()
         self.clock.hooks.append(hook)
-        self.assertEqual(self.orch('log', '--lines', '1'), 0)
+        self.assertEqual(self.ork('log', '--lines', '1'), 0)
         out = self.out.getvalue().splitlines()
         self.assertEqual(out[0], LINES[1])
         self.assertIn('Press Ctrl+C to close', out[1])
@@ -135,7 +135,7 @@ class Log(V03Case):
                 raise KeyboardInterrupt
             step()
         self.clock.hooks.append(hook)
-        self.assertEqual(self.orch('log'), 0)
+        self.assertEqual(self.ork('log'), 0)
         out = self.out.getvalue().splitlines()
         self.assertEqual(out[0], 'No activity yet.')
         self.assertEqual(out[2:], [LINES[0], LINES[4], LINES[1], ''])
@@ -144,7 +144,7 @@ class Log(V03Case):
         self.write_activity(*LINES)
         tty = TTY()
         with colors_allowed():
-            self.assertEqual(self.orch('log', '--no-follow', stdout=tty), 0)
+            self.assertEqual(self.ork('log', '--no-follow', stdout=tty), 0)
         text = tty.getvalue()
         self.assertIn('\033[32m' + LINES[4], text)
         self.assertIn('\033[31m' + LINES[2], text)
@@ -153,7 +153,7 @@ class Log(V03Case):
         self.assertTrue(text.startswith(LINES[0] + '\n'))
         tty = TTY()
         with colors_allowed():
-            self.orch('log', '--no-follow', stdout=tty, env={**self.env, 'NO_COLOR': ''})
+            self.ork('log', '--no-follow', stdout=tty, env={**self.env, 'NO_COLOR': ''})
         self.assertNotIn('\033[', tty.getvalue())
 
 

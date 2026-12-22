@@ -88,7 +88,7 @@ class V03Case(unittest.TestCase):
         options.update(over)
         return commands.System(**options)
 
-    def orch(self, *args, **over):
+    def ork(self, *args, **over):
         self.out.seek(0)
         self.out.truncate()
         self.err.seek(0)

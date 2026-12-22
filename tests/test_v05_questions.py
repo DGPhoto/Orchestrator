@@ -1,4 +1,4 @@
-"""V05 (dopo il gate su 225e9bc): la domanda con tre scelte come la legge l'utente in `orch questions`,
+"""V05 (dopo il gate su 225e9bc): la domanda con tre scelte come la legge l'utente in `ork questions`,
 e importazione che non scrive mai attraverso i collegamenti simbolici della storia.
 
 Repository Git reali in cartelle temporanee, agenti, orologio e computer simulati, nessuna rete.
@@ -22,8 +22,8 @@ LONG = [f'documents of the project/a rather long folder name {i:02d}/annual repo
         for i in range(45)]
 
 
-def orch(instance, home, *args):
-    """Il vero comando `orch`, con un computer simulato."""
+def ork(instance, home, *args):
+    """Il vero comando `ork`, con un computer simulato."""
     out = io.StringIO()
     system = commands.System(platform='linux', env={'NO_COLOR': '1'}, home_dir=home, which=lambda name: None,
                              popen=None, run=None, sleep=lambda s: None, now=lambda: 0.0, stdout=out, stderr=out,
@@ -43,7 +43,7 @@ class QuestionAsShown(StorageEnv):
             self.write(rel, 'text\n')
 
     def shown(self):
-        code, text = orch(self.instance, self.root, 'questions')
+        code, text = ork(self.instance, self.root, 'questions')
         self.assertEqual(code, 0)
         return text
 
@@ -70,14 +70,14 @@ class QuestionAsShown(StorageEnv):
         self.assertIn('My Project', text)
         self.assertLessEqual(len(q['problem']), 800)
         for choice in CHOICES:
-            self.assertEqual(text.count(choice), 1)  # le scelte non sono ripetute da `orch questions`
+            self.assertEqual(text.count(choice), 1)  # le scelte non sono ripetute da `ork questions`
         self.assertEqual(len(q['alternatives']), 3)
         self.assertIn(LONG[25], q['context'])  # elenco più lungo in QUESTIONS.md, mai tagliato a metà nome
         self.assertRegex(q['context'], r'\.txt and \d+ more$')
         [notice] = self.notices()
         self.assert_choices(notice)
         [event] = self.events('storage_changes')
-        self.assertIn('orch questions', describe(event)[1])
+        self.assertIn('ork questions', describe(event)[1])
 
     def test_many_missing_files_show_the_warning_and_the_choices(self):
         svc = self.service()

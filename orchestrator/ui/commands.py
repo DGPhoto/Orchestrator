@@ -1,10 +1,10 @@
-"""Simple commands for the ``orch`` launchers.
+"""Simple commands for the ``ork`` and ``orchestrator`` launchers (short and full name, same command).
 
-  orch start [--no-log-window] [--approve-plan]   orch stop [--now] [--wait SECONDS]
-  orch pause | resume | status | questions | doctor | version | help
-  orch log [--lines N] [--no-follow]              orch answer Q-007 "text" | --file FILE
-  orch menu                                       numbered menu (also: orch alone, in a terminal)
-  orch new-project                                (available in a later version)
+  ork start [--no-log-window] [--approve-plan]    ork stop [--now] [--wait SECONDS]
+  ork pause | resume | status | questions | doctor | version | help
+  ork log [--lines N] [--no-follow]               ork answer Q-007 "text" | --file FILE
+  ork menu                                        numbered menu (also: ork alone, in a terminal)
+  ork new-project                                 (available in a later version)
 
 Every command works on the default project saved in the user settings, or on the
 folder given with ``--instance``. The engine commands of version 3 stay unchanged.
@@ -34,7 +34,7 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 EXIT_BUSY = 3
-NO_PROJECT = ('No project is selected. Create one with: orch new-project '
+NO_PROJECT = ('No project is selected. Create one with: ork new-project '
               '(or choose an existing project folder with --instance FOLDER).')
 LEVEL_NAMES = ('OK', 'INFO', 'WARN', 'ERROR', 'QUESTION')
 
@@ -117,7 +117,7 @@ def find_instance(a, ctx):
             raise Stop(NO_PROJECT)
     path = path.expanduser().resolve()
     if not (path / 'project.json').is_file():
-        raise Stop(f'No project was found in {path}. Create one with: orch new-project '
+        raise Stop(f'No project was found in {path}. Create one with: ork new-project '
                    '(or choose another project folder with --instance FOLDER).')
     return path
 
@@ -138,10 +138,10 @@ def identity(instance, group):
     try:
         return load_config(instance).resolve_human(None, group)
     except ConfigError as ex:
-        raise Stop(f'The project settings have a problem: {one_line(ex)} Check your computer with: orch doctor') from ex
+        raise Stop(f'The project settings have a problem: {one_line(ex)} Check your computer with: ork doctor') from ex
     except (OSError, ValueError) as ex:
         raise Stop(f'The project settings could not be read ({type(ex).__name__}). '
-                   'Check your computer with: orch doctor') from ex
+                   'Check your computer with: ork doctor') from ex
 
 
 def request(ctx, instance, cmd, args, group, done, queued):
@@ -170,7 +170,7 @@ def request(ctx, instance, cmd, args, group, done, queued):
         # Ctrl+C ends the wait, it does not take the request back: never call this "cancelled".
         ctx.write('')
         ctx.write(('The request was already sent' if rid else 'The request may already have been sent')
-                  + ' and cannot be taken back: Orchestrator will still read it. Check with: orch status', 'WARN')
+                  + ' and cannot be taken back: Orchestrator will still read it. Check with: ork status', 'WARN')
     return 0
 
 
@@ -207,8 +207,8 @@ def cmd_start(a, ctx):
             raise
         ctx.write('')
         ctx.write(f'Orchestrator was already launched (process {launched[0].pid}) and keeps working in the '
-                  'background. Check with: orch status', 'WARN')
-        ctx.write('Stop it with: orch stop')
+                  'background. Check with: ork status', 'WARN')
+        ctx.write('Stop it with: ork stop')
         return 0
 
 
@@ -221,7 +221,7 @@ def _start(a, ctx, launched):
     try:
         if engine_state(instance, ctx) != 'stopped':
             ctx.write('Orchestrator is already running. No second copy was started.', 'WARN')
-            ctx.write('See what it is doing with: orch status')
+            ctx.write('See what it is doing with: ork status')
             return EXIT_BUSY
         svc = _read(instance / 'state' / 'service.json', {})
         approve = a.approve_plan or not svc.get('plan')
@@ -234,13 +234,13 @@ def _start(a, ctx, launched):
         console.parent.mkdir(parents=True, exist_ok=True)
         started = ctx.now()
         with open(console, 'ab') as log:
-            log.write(f'--- {iso(started)} orch start ---\n'.encode('utf-8'))
+            log.write(f'--- {iso(started)} ork start ---\n'.encode('utf-8'))
             log.flush()
             try:
                 proc = spawn_engine(ctx, command, log)
             except OSError as ex:
                 raise Stop(f'Orchestrator could not start ({type(ex).__name__}: {ex}). '
-                           'Check your computer with: orch doctor', 1) from ex
+                           'Check your computer with: ork doctor', 1) from ex
         launched.append(proc)
         write_json(instance / 'state' / LAUNCHER_RECORD,
                    {'pid': proc.pid, 'started': iso(started), 'epoch': started, 'command': command[4:]})
@@ -263,21 +263,21 @@ def _start(a, ctx, launched):
         ctx.write('Orchestrator could not start.', 'ERROR')
         for line in _tail(console):
             ctx.write('  ' + line)
-        ctx.write(f'Details are in {console}. Check your computer with: orch doctor')
+        ctx.write(f'Details are in {console}. Check your computer with: ork doctor')
         return 1
     if outcome == 'running':
         ctx.write(f'Orchestrator is running in the background (process {proc.pid}).', 'OK')
     else:
-        ctx.write(f'Orchestrator is still starting (process {proc.pid}). Check with: orch status', 'WARN')
+        ctx.write(f'Orchestrator is still starting (process {proc.pid}). Check with: ork status', 'WARN')
     if a.no_log_window:
-        ctx.write('Follow the activity with: orch log')
+        ctx.write('Follow the activity with: ork log')
     else:
         opened, message = ctx.open_window(instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen,
                                           env=ctx.env, python=ctx.python, engine=ctx.engine)
         ctx.write(message, None if opened else 'WARN')
         if opened:
-            ctx.write('If no window appears, follow the activity with: orch log')
-    ctx.write('Stop it with: orch stop')
+            ctx.write('If no window appears, follow the activity with: ork log')
+    ctx.write('Stop it with: ork stop')
     return 0
 
 
@@ -309,13 +309,13 @@ def cmd_stop(a, ctx):
         pass
     ctx.write('')
     ctx.write('Orchestrator is still finishing its current work and will stop by itself. '
-              'Check with: orch status', 'WARN')
+              'Check with: ork status', 'WARN')
     return 0
 
 
 def cmd_pause(a, ctx):
     return request(ctx, find_instance(a, ctx), 'pause', {}, 'operator_roles',
-                   'Work is paused. Running steps finish first. Continue with: orch resume',
+                   'Work is paused. Running steps finish first. Continue with: ork resume',
                    'Orchestrator is not running. Work will stay paused when it starts.')
 
 
@@ -359,7 +359,7 @@ def cmd_questions(a, ctx):
                 ctx.write('   - ' + choice.replace('\n', ' '))
         if q.get('recommendation'):
             ctx.write('   Suggested answer: ' + str(q['recommendation'])[:400])
-        ctx.write(f'   Answer with: orch answer {q.get("id")} "your answer"')
+        ctx.write(f'   Answer with: ork answer {q.get("id")} "your answer"')
     return 0
 
 
@@ -373,10 +373,10 @@ def cmd_answer(a, ctx):
     else:
         text = a.text
     if not text or not text.strip():
-        raise Stop(f'Write the answer after the question number, for example: orch answer {a.question} "Yes, go ahead"')
+        raise Stop(f'Write the answer after the question number, for example: ork answer {a.question} "Yes, go ahead"')
     match = [q for q in _questions(instance) if q.get('id') == a.question]
     if not match:
-        raise Stop(f'Question {a.question} was not found. See the open questions with: orch questions', 1)
+        raise Stop(f'Question {a.question} was not found. See the open questions with: ork questions', 1)
     if match[0].get('status') != 'open':
         raise Stop(f'Question {a.question} was already answered or closed.', 1)
     return request(ctx, instance, 'answer', {'question': a.question, 'text': text, 'lift_quarantine': False}, None,
@@ -464,16 +464,16 @@ def cmd_status(a, ctx):
     svc = _read(instance / 'state' / 'service.json', {})
     state = engine_state(instance, ctx)
     if state == 'running' and svc.get('paused'):
-        ctx.write('Orchestrator: running, work is paused (continue with: orch resume)', 'WARN')
+        ctx.write('Orchestrator: running, work is paused (continue with: ork resume)', 'WARN')
     elif state == 'running':
         ctx.write('Orchestrator: running', 'OK')
     elif state == 'starting':
         ctx.write('Orchestrator: starting', 'WARN')
     else:
-        ctx.write('Orchestrator: stopped (start it with: orch start)')
+        ctx.write('Orchestrator: stopped (start it with: ork start)')
     ctx.write(f"Project: {svc.get('project_name') or instance.name} ({instance})")
     if svc.get('safe_mode'):
-        ctx.write('Work is paused for safety. See the open questions with: orch questions', 'ERROR')
+        ctx.write('Work is paused for safety. See the open questions with: ork questions', 'ERROR')
 
     plan = _read(instance / 'state' / 'plan' / 'current.json', {}).get('tasks') or []
     counts = {'done': 0, 'in progress': 0, 'blocked': 0, 'waiting': 0}
@@ -492,7 +492,7 @@ def cmd_status(a, ctx):
 
     waiting = [q for q in _questions(instance) if q.get('status') == 'open']
     if waiting:
-        ctx.write(f'Questions: {len(waiting)} waiting for your answer. See them with: orch questions', 'QUESTION')
+        ctx.write(f'Questions: {len(waiting)} waiting for your answer. See them with: ork questions', 'QUESTION')
     else:
         ctx.write('Questions: none')
 
@@ -506,7 +506,7 @@ def cmd_status(a, ctx):
             when = s.get('next_attempt') or s.get('until')
             ctx.write(f'AI {sid}: {text}.' + (f' Next attempt at {_when(when, ctx)}.' if when else ''), 'WARN')
         else:
-            ctx.write(f'AI {sid}: needs your attention. See: orch questions', 'ERROR')
+            ctx.write(f'AI {sid}: needs your attention. See: ork questions', 'ERROR')
     if not problems:
         ctx.write('AI limits: none reached')
 
@@ -531,7 +531,7 @@ def _writable(path):
         if path.parent == path:
             return False
         path = path.parent
-    probe = path / f'.orch-doctor-{os.getpid()}.tmp'
+    probe = path / f'.ork-doctor-{os.getpid()}.tmp'
     try:
         probe.write_bytes(b'')
         probe.unlink()
@@ -583,7 +583,7 @@ def doctor_checks(ctx, instance=None, project_error=None):
             'Check the folder permissions, or ask the computer administrator.'
 
     if instance is None:
-        yield 'WARN', project_error or 'No project is selected.', 'Create a project with: orch new-project'
+        yield 'WARN', project_error or 'No project is selected.', 'Create a project with: ork new-project'
         return
     yield 'OK', f'Project folder: {instance}', None
     for folder in (instance, instance / 'logs', instance / 'state'):
@@ -594,7 +594,7 @@ def doctor_checks(ctx, instance=None, project_error=None):
         cfg = load_config(instance)
     except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
         yield 'ERROR', f'The project settings have a problem: {one_line(ex)}', \
-            f'Correct {instance / "project.json"} or create the project again with: orch new-project'
+            f'Correct {instance / "project.json"} or create the project again with: ork new-project'
         return
     yield 'OK', 'Project settings are valid', None
     for aid, agent in sorted(cfg.agents.items()):
@@ -636,7 +636,7 @@ def cmd_doctor(a, ctx):
         warnings += level == 'WARN'
     ctx.write('')
     if errors:
-        ctx.write(f'{errors} problem(s) found. Follow the "Fix" lines above, then run: orch doctor', 'ERROR')
+        ctx.write(f'{errors} problem(s) found. Follow the "Fix" lines above, then run: ork doctor', 'ERROR')
         return 1
     ctx.write('Everything needed is in place.' + (' See the notes above.' if warnings else ''), 'OK')
     return 0
@@ -645,19 +645,20 @@ def cmd_doctor(a, ctx):
 # --- version, help and later commands ----------------------------------------------------------
 
 HELP = """Orchestrator commands:
-  orch start          Start working in the background and open the activity window
+  (ork is the short name of orchestrator: type either one, they work the same)
+  ork start           Start working in the background and open the activity window
                       (--no-log-window: do not open the window)
-  orch stop           Stop after the current work (--now: stop immediately, work is kept)
-  orch pause          Pause new work            orch resume    Continue the work
-  orch status         Show what is happening
-  orch log            Follow the activity (--lines N: lines shown first; Ctrl+C closes)
-  orch questions      Show the questions waiting for your answer
-  orch answer Q-007 "your answer"
-  orch doctor         Check this computer and tell how to fix problems
-  orch menu           Menu with numbered choices (also: orch with nothing after it)
-  orch new-project    Create a new project (coming in a later version)
-  orch version        Show the version
-  orch help           Show this help
+  ork stop            Stop after the current work (--now: stop immediately, work is kept)
+  ork pause           Pause new work            ork resume     Continue the work
+  ork status          Show what is happening
+  ork log             Follow the activity (--lines N: lines shown first; Ctrl+C closes)
+  ork questions       Show the questions waiting for your answer
+  ork answer Q-007 "your answer"
+  ork doctor          Check this computer and tell how to fix problems
+  ork menu            Menu with numbered choices (also: ork with nothing after it)
+  ork new-project     Create a new project (coming in a later version)
+  ork version         Show the version
+  ork help            Show this help
 Every command uses your default project; add --instance FOLDER to use another project folder."""
 
 
@@ -674,7 +675,7 @@ def cmd_help(a, ctx):
 
 def not_available(feature):
     def command(a, ctx):
-        ctx.write(f'{feature} is not available in this version yet. See the available commands with: orch help', 'WARN')
+        ctx.write(f'{feature} is not available in this version yet. See the available commands with: ork help', 'WARN')
         return 2
     return command
 
@@ -691,12 +692,12 @@ COMMANDS = {
     'version': cmd_version, 'help': cmd_help,
     'menu': cmd_menu, 'new-project': not_available('Creating a new project'),
 }
-DEFAULT_COMMAND = 'help'    # orch alone when nobody is typing (scripts, pipes)
+DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
 
 
 def parser():
-    p = argparse.ArgumentParser(prog='orch', description='Orchestrator simple commands.', add_help=False)
+    p = argparse.ArgumentParser(prog='ork', description='Orchestrator simple commands.', add_help=False)
     p.add_argument('--instance', metavar='FOLDER', help='project folder (default: your default project)')
     p.add_argument('-h', '--help', action='store_true', help=argparse.SUPPRESS)
     sub = p.add_subparsers(dest='cmd', metavar='COMMAND')

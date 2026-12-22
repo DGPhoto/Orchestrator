@@ -68,7 +68,7 @@ class Update(UpdateMixin, V07Case):
                 self.assertEqual(self.update(), installer.EXIT_BUSY)
             finally:
                 lock.release()
-            self.assertIn(f'Orchestrator is running for: {project}. Stop it first with: orch stop', self.text)
+            self.assertIn(f'Orchestrator is running for: {project}. Stop it first with: ork stop', self.text)
             self.assert_untouched()
 
     def test_update_refused_while_engine_is_starting(self):
@@ -127,11 +127,11 @@ class Update(UpdateMixin, V07Case):
     def test_updating_from_the_engine_folder_itself(self):
         """install.py started from the installed copy (no new download) refreshes the launchers only."""
         self.first_install()
-        (self.target / 'orch').unlink()
+        (self.target / 'ork').unlink()
         engine_installer = self.target / 'install.py'
         self.assertTrue(engine_installer.is_file())
         self.assertEqual(self.install('--yes', '--target', str(self.target), source=self.target), 0, self.text)
-        self.assertTrue((self.target / 'orch').is_file())
+        self.assertTrue((self.target / 'ork').is_file())
         self.assertEqual((self.project / 'state' / 'notes.json').read_text(), '{"keep": true}')
         self.assertTrue((self.target / 'orchestrator' / 'old_module.py').exists())
         self.assertFalse(self.manifest()['in_place'], 'still a copied installation')
@@ -175,7 +175,7 @@ class Uninstall(UpdateMixin, V07Case):
         self.assertTrue(menu.is_file())
         self.assertEqual(self.install('--uninstall', '--yes'), 0, self.text)   # folder from the settings
         t = self.target
-        for name in ('orchestrator', 'schemas', 'launchers', 'orch', 'orch.cmd', 'install.py', installer.MANIFEST):
+        for name in ('orchestrator', 'schemas', 'launchers', 'ork', 'ork.cmd', 'install.py', installer.MANIFEST):
             self.assertFalse((t / name).exists(), name)
         self.assertFalse(menu.exists())
         self.assertFalse((self.home / 'Desktop' / 'orchestrator.desktop').exists())
@@ -212,7 +212,7 @@ class Uninstall(UpdateMixin, V07Case):
         self.assertTrue(lock.try_acquire())
         self.addCleanup(lock.release)
         self.assertEqual(self.install('--uninstall', '--yes'), installer.EXIT_BUSY)
-        self.assertIn('Stop it first with: orch stop', self.text)
+        self.assertIn('Stop it first with: ork stop', self.text)
         self.assertTrue((self.target / 'orchestrator').is_dir())
 
     def test_no_installation_found(self):
@@ -240,7 +240,7 @@ class Uninstall(UpdateMixin, V07Case):
         self.assertEqual(self.install('--yes', '--no-path', '--target', str(self.src)), 0, self.text)
         self.assertTrue(self.manifest(self.src)['in_place'])
         self.assertEqual(self.install('--uninstall', '--yes', '--target', str(self.src)), 0, self.text)
-        self.assertFalse((self.src / 'orch').exists())
+        self.assertFalse((self.src / 'ork').exists())
         self.assertFalse((self.src / installer.MANIFEST).exists())
         self.assertTrue((self.src / 'orchestrator' / '__init__.py').is_file())
         self.assertTrue((self.src / 'tests').is_dir())
@@ -278,7 +278,7 @@ class UninstallWindows(UpdateMixin, V07Case):
         self.assertIn(f"$d = '{self.target}'", ps[1])
         self.assertNotIn('$parts += $d', ps[1])
         self.assertIn("SetValue('Path'", ps[1])
-        self.assertFalse((self.target / 'orch.cmd').exists())
+        self.assertFalse((self.target / 'ork.cmd').exists())
         self.assertTrue((self.project / 'project.json').is_file())
 
     def test_path_left_alone_if_it_was_never_added(self):

@@ -9,7 +9,7 @@
 Windows users double-click ``install.cmd``, macOS users double-click ``install.command``.
 
 Every action on the computer (winget, xcode-select, PowerShell for shortcuts and the
-user PATH, the final ``orch doctor``) goes through ``Executor``, so tests can check
+user PATH, the final ``ork doctor``) goes through ``Executor``, so tests can check
 the commands that *would* run. Files are written only in the chosen folder and in
 the user folders taken from ``Computer`` (tests use temporary folders).
 
@@ -36,8 +36,11 @@ MANIFEST = '.orchestrator-install.json'
 # What the installation copies into the engine folder. Anything else there is left alone.
 ENGINE_ITEMS = ('orchestrator', 'supervisor_runtime', 'schemas', 'launchers', 'examples', 'docs',
                 'README.md', 'CHANGELOG.md', 'LICENSE', 'install.py', 'install.cmd', 'install.command')
-ROOT_LAUNCHERS = ('orch', 'orch.cmd')           # copies of launchers/ in the engine folder
-EXECUTABLES = ('orch', 'launchers/orch', 'launchers/Orchestrator.command', 'install.command')
+# Copies of launchers/ in the engine folder. A POSIX launcher named "orchestrator" cannot be copied
+# there: the engine package folder has that name. orchestrator.cmd can (see docs/V4-V16.md).
+ROOT_LAUNCHERS = ('ork', 'ork.cmd', 'orchestrator.cmd')
+EXECUTABLES = ('ork', 'launchers/ork', 'launchers/orchestrator', 'launchers/Orchestrator.command',
+               'install.command')
 PROTECTED = ('instances',)                       # never replaced nor removed
 IGNORE = shutil.ignore_patterns('__pycache__', '*.pyc', '.git', '.DS_Store')
 SHORTCUT_NAMES = ('Orchestrator.command', 'orchestrator.desktop')
@@ -245,8 +248,8 @@ def project_folders(c, target):
 
 
 class ProjectsHeld:
-    """Checks that no engine runs for the projects of this installation and keeps ``orch start``
-    away while the files change: it holds each project's start lock (the one ``orch start`` takes)."""
+    """Checks that no engine runs for the projects of this installation and keeps ``ork start``
+    away while the files change: it holds each project's start lock (the one ``ork start`` takes)."""
 
     def __init__(self, c, target, action, check=True):
         self.c, self.target, self.action, self.check = c, target, action, check
@@ -265,7 +268,7 @@ class ProjectsHeld:
                 if (project / 'state').is_dir():
                     lock = ProcessLock(project / 'state' / 'launcher.lock')
                     if not lock.try_acquire():
-                        busy.append(project)            # "orch start" is starting it right now
+                        busy.append(project)            # "ork start" is starting it right now
                         continue
                     self.locks.append(lock)
                 if engine_state(project, ctx) != 'stopped':
@@ -275,7 +278,7 @@ class ProjectsHeld:
             raise
         if busy:
             self.release()
-            raise Refused('Orchestrator is running for: {}. Stop it first with: orch stop '
+            raise Refused('Orchestrator is running for: {}. Stop it first with: ork stop '
                           '(then run the {} again).'.format(', '.join(str(p) for p in busy), self.action),
                           EXIT_BUSY)
         return self
@@ -401,12 +404,12 @@ WINDOWS_SHORTCUT_DIRS = "@([Environment]::GetFolderPath('Desktop'), [Environment
 
 
 def windows_shortcut_script(target):
-    orch = str(target) + '\\orch.cmd'
+    ork = str(target) + '\\ork.cmd'
     return ('$ws = New-Object -ComObject WScript.Shell; '
             'foreach ($dir in ' + WINDOWS_SHORTCUT_DIRS + ') { '
             "$s = $ws.CreateShortcut((Join-Path $dir 'Orchestrator.lnk')); "
             '$s.TargetPath = $env:ComSpec; '
-            '$s.Arguments = ' + _ps_quote('/s /k ""' + orch + '""') + '; '
+            '$s.Arguments = ' + _ps_quote('/s /k ""' + ork + '""') + '; '
             '$s.WorkingDirectory = ' + _ps_quote(target) + '; '
             "$s.Description = 'Orchestrator'; $s.Save() }")
 
@@ -463,7 +466,7 @@ def create_shortcuts(s, target):
         if code == 0:
             s.say('Added an Orchestrator icon to the Desktop and to the Start menu.', 'OK')
             return ['windows']
-        s.say('The Desktop icon could not be created. You can still type: orch', 'WARN')
+        s.say('The Desktop icon could not be created. You can still type: ork', 'WARN')
         return []
     made = []
     if c.platform == 'darwin':
@@ -536,11 +539,16 @@ def _without_block(text):
 
 
 def profile_block(target):
-    folder = str(target)
-    for ch in ('\\', '"', '`', '$'):
-        folder = folder.replace(ch, '\\' + ch)
-    return ('{}\ncase ":$PATH:" in *":{}:"*) ;; *) PATH="{}:$PATH"; export PATH ;; esac\n{}\n'
-            .format(PROFILE_BEGIN, folder, folder, PROFILE_END))
+    """PATH lines for a POSIX shell profile: the engine folder ("ork") and, after it, <engine>/launchers
+    ("orchestrator": that name cannot sit in the engine folder, next to the orchestrator/ package)."""
+    lines = []
+    # launchers first: each line puts its folder in front, so the engine folder ends up first in PATH.
+    for path in (Path(target) / 'launchers', Path(target)):
+        folder = str(path)
+        for ch in ('\\', '"', '`', '$'):
+            folder = folder.replace(ch, '\\' + ch)
+        lines.append('case ":$PATH:" in *":{}:"*) ;; *) PATH="{}:$PATH"; export PATH ;; esac'.format(folder, folder))
+    return '{}\n{}\n{}\n'.format(PROFILE_BEGIN, '\n'.join(lines), PROFILE_END)
 
 
 def add_to_path(s, target):
@@ -698,7 +706,7 @@ def guide_agents(s):
 # --- final checks ----------------------------------------------------------------------------
 
 def orch_command(c, *args):
-    return [c.python, '-m', 'orchestrator', 'orch'] + list(args)
+    return [c.python, '-m', 'orchestrator', 'ork'] + list(args)
 
 
 def orch_env(s, target):
@@ -784,17 +792,17 @@ def finish_install(s, target, manifest):
         manifest['shortcuts'] = create_shortcuts(s, target)
     write_manifest(target, manifest)
 
-    s.step('Typing "orch" in any terminal window')
+    s.step('Typing "ork" or "orchestrator" in any terminal window')
     if manifest['path'] and not s.opts.no_path:
         manifest['path'] = add_to_path(s, target)
         s.say('Orchestrator is already in your command list (PATH).', 'OK')
     elif s.opts.no_path:
         s.say('Skipped (--no-path). You can always use: ' + str(target / launcher_name(c)))
-    elif s.confirm('Add {} to your command list (PATH), so you can type "orch" in any new terminal window?'
+    elif s.confirm('Add {} to your command list (PATH), so you can type "ork" in any new terminal window?'
                    .format(target)):
         manifest['path'] = add_to_path(s, target)
         if manifest['path']:
-            s.say('Done. Open a new terminal window to use "orch".', 'OK')
+            s.say('Done. Open a new terminal window to use "ork".', 'OK')
         else:
             s.say('The command list could not be changed. You can always use: '
                   + str(target / launcher_name(c)), 'WARN')
@@ -805,21 +813,21 @@ def finish_install(s, target, manifest):
     ensure_git(s)
     guide_agents(s)
 
-    s.step('Checking this computer (orch doctor)')
+    s.step('Checking this computer (ork doctor)')
     c.executor.run(orch_command(c, 'doctor'), env=orch_env(s, target), cwd=str(target))
 
     s.say('')
     s.say('Orchestrator is installed in {}.'.format(target), 'OK')
-    orch = 'orch' if manifest['path'] else '"{}"'.format(target / launcher_name(c))
+    ork = 'ork' if manifest['path'] else '"{}"'.format(target / launcher_name(c))
     if not s.opts.yes and s.confirm('Create your first project now?'):
         c.executor.run(orch_command(c, 'new-project'), env=orch_env(s, target), cwd=str(target))
     else:
-        s.say('When you are ready, create your first project with: {} new-project'.format(orch))
+        s.say('When you are ready, create your first project with: {} new-project'.format(ork))
     return 0
 
 
 def launcher_name(c):
-    return 'orch.cmd' if c.windows else 'orch'
+    return 'ork.cmd' if c.windows else 'ork'
 
 
 def write_manifest(target, data):

@@ -78,7 +78,7 @@ class V07Case(unittest.TestCase):
         (folder / 'orchestrator' / '__pycache__').mkdir()
         (folder / 'orchestrator' / '__pycache__' / 'engine.cpython-312.pyc').write_bytes(b'x')
         (folder / 'launchers').mkdir()
-        for name in ('orch', 'orch.cmd', 'Orchestrator.command'):
+        for name in ('ork', 'ork.cmd', 'Orchestrator.command'):
             shutil.copy2(ROOT / 'launchers' / name, folder / 'launchers' / name)
         (folder / 'schemas').mkdir()
         (folder / 'schemas' / 'project.schema.json').write_text('{}', encoding='utf-8')

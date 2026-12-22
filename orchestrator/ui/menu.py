@@ -1,4 +1,4 @@
-"""Numbered text menu: ``orch`` with nothing after it, or ``orch menu``.
+"""Numbered text menu: ``ork`` with nothing after it, or ``ork menu``.
 
 Only ``input()``/``print()`` style reading and writing: no curses, no extra packages.
 Every choice reuses the simple commands of ``commands.py``; the input and output come

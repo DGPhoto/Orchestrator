@@ -36,7 +36,7 @@ class PlatformOpen(unittest.TestCase):
 
     def test_log_command_follows_this_project(self):
         self.assertEqual(platform_open.log_command(INSTANCE, 'py'),
-                         ['py', '-m', 'orchestrator', 'orch', '--instance', str(INSTANCE), 'log'])
+                         ['py', '-m', 'orchestrator', 'ork', '--instance', str(INSTANCE), 'log'])
 
     def test_windows_new_console_shows_output(self):
         (ok, message), [(argv, kw)] = self.open('win32')
@@ -86,22 +86,22 @@ class PlatformOpen(unittest.TestCase):
             (ok, message), calls = self.open(platform, which, env)
             self.assertFalse(ok)
             self.assertEqual(calls, [])
-            self.assertIn(f'orch log --instance "{INSTANCE}"', message)
+            self.assertIn(f'ork log --instance "{INSTANCE}"', message)
 
     def test_failing_terminal_does_not_raise(self):
         (ok, message), calls = self.open('win32', error=OSError('denied'))
         self.assertFalse(ok)
-        self.assertIn('orch log', message)
+        self.assertIn('ork log', message)
 
 
 class StartOpensWindowOnEachSystem(V03Case):
-    """orch start with the real window opener and simulated processes, for the three systems."""
+    """ork start with the real window opener and simulated processes, for the three systems."""
 
     def check(self, platform, which, env):
         self.which_map = which
         self.env.update(env)
         self.clock.hooks.append(lambda: self.popen_calls and self.write_state('heartbeat.json', {'epoch': self.clock.now()}))
-        self.assertEqual(self.orch('start', platform=platform, open_window=platform_open.open_log_window), 0)
+        self.assertEqual(self.ork('start', platform=platform, open_window=platform_open.open_log_window), 0)
         self.assertEqual(len(self.popen_calls), 2)
         engine, window = self.popen_calls
         self.assertIn('supervise', engine[0])
@@ -110,7 +110,7 @@ class StartOpensWindowOnEachSystem(V03Case):
 
     def test_windows(self):
         argv, kw = self.check('win32', {}, {})
-        self.assertEqual(argv[1:], ['-m', 'orchestrator', 'orch', '--instance', str(self.instance), 'log'])
+        self.assertEqual(argv[1:], ['-m', 'orchestrator', 'ork', '--instance', str(self.instance), 'log'])
         self.assertEqual(kw['creationflags'], platform_open.CREATE_NEW_CONSOLE)
 
     def test_macos(self):
@@ -125,9 +125,9 @@ class StartOpensWindowOnEachSystem(V03Case):
 
     def test_linux_without_terminal_explains(self):
         self.clock.hooks.append(lambda: self.popen_calls and self.write_state('heartbeat.json', {'epoch': self.clock.now()}))
-        self.assertEqual(self.orch('start', platform='linux', open_window=platform_open.open_log_window), 0)
+        self.assertEqual(self.ork('start', platform='linux', open_window=platform_open.open_log_window), 0)
         self.assertEqual(len(self.popen_calls), 1)
-        self.assertIn('orch log --instance', self.text)
+        self.assertIn('ork log --instance', self.text)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,6 @@
 @echo off
-rem Orchestrator launcher for Windows: orch start, stop, status, log, doctor, help ...
+rem Orchestrator launcher for Windows: ork start, stop, status, log, doctor, help ...
+rem "ork.cmd" and "orchestrator.cmd" are the same launcher: the short and the full name of the command.
 rem Works from the engine folder or from its launchers subfolder.
 setlocal
 set "ENGINE=%~dp0"
@@ -11,7 +12,7 @@ if not defined PYEXE goto nopython
 %PYEXE% -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
 if errorlevel 1 goto oldpython
 set "PYTHONPATH=%ENGINE%;%PYTHONPATH%"
-%PYEXE% -m orchestrator orch %*
+%PYEXE% -m orchestrator ork %*
 exit /b %ERRORLEVEL%
 
 :nopython

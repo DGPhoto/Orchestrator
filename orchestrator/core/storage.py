@@ -53,7 +53,7 @@ CHOICES = {
     'pause': ('3', 'pause', 'pausa'),
 }
 OTHER = '<not a regular file>'
-# `orch questions` mostra i primi 800 caratteri della domanda, la notifica i primi 300.
+# `ork questions` mostra i primi 800 caratteri della domanda, la notifica i primi 300.
 QUESTION_CHARS = 800
 NOTICE_CHARS = 300
 SHOWN_PATH_CHARS = 80
@@ -865,7 +865,7 @@ class Storage:
 
     def _ask(self, st, paths, reason='changed', shown=None):
         """Domanda con tre scelte. Fatto, avviso e scelte precedono l'elenco dei file, che si accorcia:
-        `orch questions` e le notifiche mostrano solo l'inizio del testo."""
+        `ork questions` e le notifiche mostrano solo l'inizio del testo."""
         fact, label, recommendation = {
             'changed': ('Files in the project folder were changed by hand. Nothing was overwritten.', 'Files',
                         'Choose 1 if you made these changes on purpose.'),
@@ -894,7 +894,7 @@ class Storage:
             problem=problem,
             context=f'Project folder: {self.project_dir}\nFiles:\n'
                     + list_paths(shown, 3000, most=500, sep='\n', path_chars=1000),
-            # Stesso testo delle righe nella domanda: `orch questions` non le ripete.
+            # Stesso testo delle righe nella domanda: `ork questions` non le ripete.
             alternatives=CHOICE_LINES.split('\n'),
             recommendation=recommendation + ' Answer with the number or the word.',
             consequences='The project folder is not updated until you answer. Other work continues. '

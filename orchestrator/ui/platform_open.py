@@ -22,11 +22,11 @@ _QUIET = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': s
 
 def log_command(instance, python=None):
     python = sys.executable if python is None else python
-    return [python, '-m', 'orchestrator', 'orch', '--instance', str(instance), 'log']
+    return [python, '-m', 'orchestrator', 'ork', '--instance', str(instance), 'log']
 
 
 def manual_command(instance):
-    return f'orch log --instance "{instance}"'
+    return f'ork log --instance "{instance}"'
 
 
 def _applescript_string(text):

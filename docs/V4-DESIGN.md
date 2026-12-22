@@ -39,7 +39,7 @@ orchestrator/ui/            nuovo pacchetto
   platform_open.py          apertura di una nuova finestra di terminale per il log
 orchestrator/core/storage.py  modi di archiviazione (github / gdrive / local) e copia nella cartella progetto
 install.py                  installazione (solo Python), alla radice del repository
-launchers/                  orch.cmd, orch (sh), Orchestrator.command (macOS), ecc.
+launchers/                  ork / orchestrator (sh), ork.cmd / orchestrator.cmd, Orchestrator.command, ecc.
 ```
 
 ### Identità `human` (V01)
@@ -54,7 +54,7 @@ launchers/                  orch.cmd, orch (sh), Orchestrator.command (macOS), e
 - Ora **locale del computer con offset**, inclusa l'ora legale; i file di stato restano in UTC.
 - Livelli: `OK`, `INFO`, `WARN`, `ERROR`, `QUESTION`. Messaggi in inglese da un catalogo
   `tipo di evento → frase`; un evento sconosciuto produce comunque una riga leggibile (livello dedotto).
-- Ogni `QUESTION` dice cosa fare: `Answer with: orch answer Q-007` o "open the menu, option 4".
+- Ogni `QUESTION` dice cosa fare: `Answer with: ork answer Q-007` o "open the menu, option 4".
 - Il catalogo copre almeno: avvio/arresto, task iniziato/finito/bloccato, validazione superata/fallita,
   review approvata/da correggere, integrazione, domanda aperta, limite dell'abbonamento AI raggiunto
   e ripresa prevista (con ora locale), errori di rete, errori di configurazione.
@@ -63,25 +63,28 @@ launchers/                  orch.cmd, orch (sh), Orchestrator.command (macOS), e
   contiene codici colore.
 
 ### Comandi semplici e finestra di log (V03)
-- Programma di avvio `orch` (Linux/macOS) e `orch.cmd` (Windows) installati nella cartella del motore.
+- Il comando per l'utente si chiama `ork` (nome breve) o `orchestrator` (nome per intero): sono equivalenti
+  in tutto (V16, vedi `docs/V4-V16.md`). Programmi di avvio `ork`/`orchestrator` (Linux/macOS) e
+  `ork.cmd`/`orchestrator.cmd` (Windows) in `launchers/`; `ork`, `ork.cmd` e `orchestrator.cmd` sono copiati
+  anche nella cartella del motore.
 - L'istanza predefinita è salvata in un file di impostazioni utente (`home.py`: Windows
   `%APPDATA%\Orchestrator\settings.json`, macOS `~/Library/Application Support/Orchestrator/`,
   Linux `$XDG_CONFIG_HOME/orchestrator/`); `--instance` resta disponibile.
-- Comandi: `orch start`, `orch stop`, `orch pause`, `orch resume`, `orch status`, `orch log`
-  (segue `activity.log` a colori), `orch questions`, `orch answer Q-xxx "testo"`, `orch doctor`
+- Comandi: `ork start`, `ork stop`, `ork pause`, `ork resume`, `ork status`, `ork log`
+  (segue `activity.log` a colori), `ork questions`, `ork answer Q-xxx "testo"`, `ork doctor`
   (controlla Python, git, agenti AI, connessione, cartelle; dice in chiaro cosa manca e come risolvere),
-  `orch menu`, `orch new-project`, `orch version`, `orch help`.
-- `orch start` avvia il motore in background (stesso meccanismo di `supervise`), registra il PID,
+  `ork menu`, `ork new-project`, `ork version`, `ork help`.
+- `ork start` avvia il motore in background (stesso meccanismo di `supervise`), registra il PID,
   e **apre automaticamente una nuova finestra con il log** (`--no-log-window` per disattivarlo):
   Windows nuova console; macOS Terminal via `osascript`; Linux primo disponibile tra
   `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `xterm`; se nessuno, stampa
   il comando da usare. Se il motore è già attivo lo dice e non ne avvia un secondo.
-- `orch stop` ferma in modo ordinato (comando `stop` esistente), attende, e conferma l'arresto.
-- `orch status` mostra in poche righe colorate: motore attivo/fermo, task fatti/in corso/bloccati,
+- `ork stop` ferma in modo ordinato (comando `stop` esistente), attende, e conferma l'arresto.
+- `ork status` mostra in poche righe colorate: motore attivo/fermo, task fatti/in corso/bloccati,
   domande aperte, limiti degli abbonamenti AI, ultimo errore.
 
 ### Menu interattivo (V04)
-- `orch` senza argomenti (o doppio clic sull'icona) apre il menu numerato:
+- `ork` senza argomenti (o doppio clic sull'icona) apre il menu numerato:
   `1) Start  2) Stop  3) Status  4) Questions to answer (n)  5) Show log  6) New task
    7) Project settings  8) New project  9) Check my computer (doctor)  0) Exit`
 - Solo `input()`/`print()`; nessun curses. Ogni scelta spiega in una riga cosa fa; nessuna scelta
@@ -114,7 +117,7 @@ versione approvata del programma, come **file normali, senza cartella `.git`**.
 - Esclusioni dalla copia: `.git`, cartelle di stato dell'istanza, file segreti (`.env`, `.pem`, `.key`).
 
 ### Creazione guidata del progetto (V06)
-`orch new-project` (anche dal menu) chiede, con predefiniti:
+`ork new-project` (anche dal menu) chiede, con predefiniti:
 1. nome del progetto; 2. cartella di progetto (esistente o nuova); 3. archiviazione: GitHub
 (predefinito consigliato se `gh` autenticato o se l'utente incolla un URL valido), Google Drive
 (proposto se rilevato), cartella locale; 4. agenti AI: rileva `claude` e `codex` sul PATH e se hanno
@@ -138,7 +141,7 @@ predefinita. Ogni file generato passa la validazione di configurazione esistente
   `xcode-select --install`, Linux mostra il comando per il gestore di pacchetti rilevato) e attende;
   crea i programmi di avvio e un'icona sul Desktop/menu (Windows `.lnk` via PowerShell, macOS
   `.command`, Linux `.desktop`); aggiunge la cartella al PATH dell'utente solo se l'utente accetta;
-  alla fine lancia `orch doctor` e propone `orch new-project`.
+  alla fine lancia `ork doctor` e propone `ork new-project`.
 - Rilevamento degli agenti AI: se mancano, mostra i comandi ufficiali di installazione e il link
   alla documentazione, chiede conferma prima di eseguirli. Nessun login automatico: spiega come farlo.
 - Reinstallazione/aggiornamento: rilancia `install.py` sopra una cartella esistente senza toccare

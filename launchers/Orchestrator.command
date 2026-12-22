@@ -1,6 +1,7 @@
 #!/bin/sh
-# Double-click launcher for macOS (Finder) and Linux (desktop icon): runs orch and keeps the
-# window open until Enter is pressed. Extra arguments are passed to orch.
+# Double-click launcher for macOS (Finder) and Linux (desktop icon): runs ork and keeps the
+# window open until Enter is pressed. Extra arguments are passed to ork
+# (the short name of the orchestrator command).
 # Works from the engine folder or from its launchers/ subfolder, also through a symbolic link.
 
 self=$0
@@ -19,7 +20,7 @@ else
 fi
 
 cd "$engine" || exit 1
-sh "$engine/launchers/orch" "$@"
+sh "$engine/launchers/ork" "$@"
 code=$?
 echo
 printf 'Press Enter to close this window. '

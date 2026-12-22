@@ -84,7 +84,7 @@ class ActivityTests(unittest.TestCase):
                          ('WARN', 'The reviewer requested changes.'))
         level, message = describe({'event': 'blocked', 'data': {'question': 'Q-007'}})
         self.assertEqual(level, 'QUESTION')
-        self.assertIn('Answer with: orch answer Q-007', message)
+        self.assertIn('Answer with: ork answer Q-007', message)
         for event, expected in [('validation_ok', 'OK'), ('validation_failed', 'WARN'),
                                 ('start', 'INFO'), ('config_reload_rejected', 'ERROR')]:
             self.assertEqual(describe({'event': event})[0], expected)

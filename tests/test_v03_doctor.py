@@ -32,7 +32,7 @@ class Doctor(V03Case):
         return found
 
     def test_all_good(self):
-        self.assertEqual(self.orch('doctor'), 0, self.text)
+        self.assertEqual(self.ork('doctor'), 0, self.text)
         self.assertEqual(self.problems(), [])
         self.assertIn('OK     Python 3.12.1', self.text)
         self.assertIn('Everything needed is in place.', self.text)
@@ -43,7 +43,7 @@ class Doctor(V03Case):
         self.assertEqual(self.run_calls[1][1]['stdin'], subprocess.DEVNULL)
 
     def test_never_runs_ai_assistants(self):
-        self.orch('doctor')
+        self.ork('doctor')
         self.assertEqual(self.popen_calls, [])
         for argv, _ in self.run_calls:
             self.assertNotIn(argv[0], ('claude', 'codex', ALL['claude'], ALL['codex']))
@@ -52,7 +52,7 @@ class Doctor(V03Case):
         del self.which_map['git']
         fixes = {}
         for platform in ('win32', 'darwin', 'linux'):
-            self.assertEqual(self.orch('doctor', platform=platform), 1)
+            self.assertEqual(self.ork('doctor', platform=platform), 1)
             [(line, fix)] = self.problems()
             self.assertIn('git is missing', line)
             fixes[platform] = fix
@@ -62,14 +62,14 @@ class Doctor(V03Case):
         self.assertEqual(self.run_calls, [])
 
     def test_old_python(self):
-        self.assertEqual(self.orch('doctor', version_info=(3, 8, 10)), 1)
+        self.assertEqual(self.ork('doctor', version_info=(3, 8, 10)), 1)
         [(line, fix)] = self.problems()
         self.assertIn('Python 3.8 is too old', line)
         self.assertIn('https://www.python.org/downloads/', fix)
 
     def test_no_ai_assistant(self):
         del self.which_map['claude'], self.which_map['codex']
-        self.assertEqual(self.orch('doctor'), 1)
+        self.assertEqual(self.ork('doctor'), 1)
         problems = self.problems()
         self.assertIn('No AI assistant was found', problems[0][0])
         # The project's configured assistants are named, each with its fix.
@@ -80,7 +80,7 @@ class Doctor(V03Case):
         def run(argv, **kw):
             self.run_calls.append((argv, kw))
             return type('R', (), {'returncode': 128 if 'ls-remote' in argv else 0})()
-        self.assertEqual(self.orch('doctor', run=run), 1)
+        self.assertEqual(self.ork('doctor', run=run), 1)
         [(line, fix)] = self.problems()
         self.assertIn('"app" cannot be reached', line)
         self.assertNotIn('github.com', line)  # addresses may contain credentials
@@ -89,7 +89,7 @@ class Doctor(V03Case):
     def test_remote_timeout_and_broken_git(self):
         def run(argv, **kw):
             raise subprocess.TimeoutExpired(argv, 1)
-        self.assertEqual(self.orch('doctor', run=run), 1)
+        self.assertEqual(self.ork('doctor', run=run), 1)
         lines = [line for line, _ in self.problems()]
         self.assertTrue(any('does not work' in line for line in lines))
         self.assertTrue(any('cannot be reached' in line for line in lines))
@@ -101,29 +101,29 @@ class Doctor(V03Case):
         with patch('orchestrator.ui.commands.load_config') as load:
             load.return_value.agents = {}
             load.return_value.data = data
-            self.orch('doctor')
+            self.ork('doctor')
         self.assertEqual([argv[1] for argv, _ in self.run_calls], ['--version'])
 
     def test_unwritable_folders(self):
         real = commands._writable
         with patch('orchestrator.ui.commands._writable', side_effect=lambda p: 'logs' not in str(p) and real(p)):
-            self.assertEqual(self.orch('doctor'), 1)
+            self.assertEqual(self.ork('doctor'), 1)
         [(line, fix)] = self.problems()
         self.assertIn('logs', line)
         self.assertIn('permissions', fix)
 
     def test_broken_project_settings(self):
         (self.instance / 'project.json').write_text('{"schema_version": 1}', encoding='utf-8')
-        self.assertEqual(self.orch('doctor'), 1)
+        self.assertEqual(self.ork('doctor'), 1)
         [(line, fix)] = self.problems()
         self.assertIn('project settings have a problem', line)
-        self.assertIn('orch new-project', fix)
+        self.assertIn('ork new-project', fix)
 
     def test_no_default_project_is_a_note_not_an_error(self):
         self.assertEqual(self.orch_default('doctor'), 0)
         [(line, fix)] = self.problems()
         self.assertIn('No project is selected', line)
-        self.assertEqual(fix, 'Create a project with: orch new-project')
+        self.assertEqual(fix, 'Create a project with: ork new-project')
         self.assertFalse((self.root / 'config').exists())  # checking does not create folders
 
 

@@ -49,17 +49,17 @@ class DefaultProject(V03Case):
     def test_instance_option_overrides_default(self):
         other = self.root / 'missing'
         home.set_default_instance(self.settings('linux'), other)
-        self.assertEqual(self.orch('status'), 0)
+        self.assertEqual(self.ork('status'), 0)
         self.assertEqual(self.orch_default('status'), 2)
         self.assertIn(str(other), self.text)
-        self.assertIn('orch new-project', self.text)
+        self.assertIn('ork new-project', self.text)
 
     def test_missing_default_suggests_new_project(self):
         for platform in ('win32', 'darwin', 'linux'):
             for command in (['start'], ['stop'], ['pause'], ['resume'], ['status'], ['log', '--no-follow'],
                             ['questions'], ['answer', 'Q-001', 'yes']):
                 self.assertEqual(self.orch_default(*command, platform=platform), 2, command)
-                self.assertIn('No project is selected. Create one with: orch new-project', self.err.getvalue())
+                self.assertIn('No project is selected. Create one with: ork new-project', self.err.getvalue())
                 self.assertEqual(self.popen_calls, [])
         self.assertFalse(self.home.joinpath('.config').exists())
 
