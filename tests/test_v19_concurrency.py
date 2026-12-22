@@ -104,13 +104,13 @@ class LateSave(V19Env):
         self.change_keep()
         svc = self.service()
         self.until_done(svc)
-        real = storage_mod._replace
+        real = storage_mod._move_aside
 
         def power_cut(src, dst):
             real(src, dst)
             if same(src, self.pdir / 'src' / 'keep.txt'):
                 raise Crash()  # il file vecchio è stato spostato, quello nuovo non ancora pubblicato
-        with patch.object(storage_mod, '_replace', power_cut), self.assertRaises(Crash):
+        with patch.object(storage_mod, '_move_aside', power_cut), self.assertRaises(Crash):
             svc.tick()
         self.assertFalse((self.pdir / 'src' / 'keep.txt').exists())
         svc = self.restart(svc)
@@ -126,13 +126,13 @@ class LateSave(V19Env):
         self.change_keep()
         svc = self.service()
         self.until_done(svc)
-        real = storage_mod._replace
+        real = storage_mod._move_aside
 
         def power_cut(src, dst):
             real(src, dst)
             if same(src, self.pdir / 'src' / 'keep.txt'):
                 raise Crash()
-        with patch.object(storage_mod, '_replace', power_cut), self.assertRaises(Crash):
+        with patch.object(storage_mod, '_move_aside', power_cut), self.assertRaises(Crash):
             svc.tick()
         self.write('src/keep.txt', 'written while stopped\n')
         svc = self.restart(svc)
@@ -142,6 +142,161 @@ class LateSave(V19Env):
         [q] = self.storage_questions(svc)
         self.assertIn('src/keep.txt', q['problem'])
         self.assertEqual(self.staging_dirs(), [])
+
+
+class SaveDuringTheMove(V19Env):
+    """X01 (gate): un salvataggio con file temporaneo e rinomina che arriva DURANTE lo spostamento del
+    file dell'utente (fra collegamento o copia e rimozione, o subito dopo la rinomina) non si perde mai.
+
+    Il salvataggio si inietta dentro `os.link`/`os.unlink`/`os.rename`: con collegamento+rimozione la
+    rimozione cancellerebbe proprio il file appena salvato."""
+
+    def atomic_save(self, rel, text):
+        dest = self.pdir / rel
+        tmp = dest.with_name(dest.name + '.tmp~')
+        tmp.write_bytes(text.encode('utf-8'))
+        os.replace(str(tmp), str(dest))  # come un editor: file temporaneo e rinomina
+
+    def saving_during_move(self, rel, text, no_links=False):
+        """Patch che salva `rel` una volta, appena il motore ha preso il file ma prima che lo tolga."""
+        target = self.pdir / rel
+        real_link, real_unlink, real_rename = os.link, os.unlink, os.rename
+        done = []
+
+        def save_once():
+            if not done:
+                done.append(True)
+                self.atomic_save(rel, text)
+
+        def link(src, dst, *a, **kw):
+            if no_links:
+                raise OSError(errno.EPERM, 'hard links not permitted')
+            return real_link(src, dst, *a, **kw)
+
+        def unlink(path, *a, **kw):
+            if same(path, target):
+                save_once()  # fra collegamento (o copia) e rimozione
+            return real_unlink(path, *a, **kw)
+
+        def rename(src, dst, *a, **kw):
+            out = real_rename(src, dst, *a, **kw)
+            if same(src, target):
+                save_once()  # subito dopo la rinomina atomica
+            return out
+        patches = [patch.object(storage_mod.os, 'link', link), patch.object(storage_mod.os, 'unlink', unlink),
+                   patch.object(storage_mod.os, 'rename', rename)]
+        return patches, done
+
+    def run_patched(self, svc, patches):
+        for p in patches:
+            p.start()
+        try:
+            svc.tick()
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def update(self, no_links):
+        self.change_keep()
+        svc = self.service()
+        self.until_done(svc)
+        patches, done = self.saving_during_move('src/keep.txt', 'late save\n', no_links)
+        self.run_patched(svc, patches)
+        self.assertTrue(done)
+        self.assertEqual(self.read('src/keep.txt'), 'late save\n')
+        self.assertEqual(self.read('src/a.txt'), 'A')
+        svc.tick()
+        self.assertEqual(self.read('src/keep.txt'), 'late save\n')
+        [q] = self.storage_questions(svc)
+        self.assertIn('src/keep.txt', q['problem'])
+        self.assertEqual(self.origin_show('src/keep.txt'), 'new keep\n')
+
+    def test_update_keeps_a_save_made_during_the_move(self):
+        self.update(no_links=False)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX branch')
+    def test_update_keeps_a_save_made_during_the_move_without_hard_links(self):
+        self.update(no_links=True)
+
+    def discard(self, no_links):
+        svc = self.service()
+        self.write('src/keep.txt', 'my keep\n')
+        svc.tick()
+        [q] = self.storage_questions(svc)
+        self.assertTrue(self.answer(svc, q['id'], '2')['ok'])
+        patches, done = self.saving_during_move('src/keep.txt', 'late save\n', no_links)
+        self.run_patched(svc, patches)
+        self.assertTrue(done)
+        self.assertEqual(self.read('src/keep.txt'), 'late save\n')
+        [aside] = list((self.pdir / storage_mod.BACKUP_DIR / 'discarded').iterdir())
+        self.assertEqual((aside / 'src' / 'keep.txt').read_text(encoding='utf-8'), 'my keep\n')
+        svc.tick()
+        self.assertEqual(self.read('src/keep.txt'), 'late save\n')
+        [q2] = self.storage_questions(svc)
+        self.assertIn('src/keep.txt', q2['problem'])
+
+    def test_discard_keeps_a_save_made_during_the_move(self):
+        self.discard(no_links=False)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX branch')
+    def test_discard_keeps_a_save_made_during_the_move_without_hard_links(self):
+        self.discard(no_links=True)
+
+    def test_failed_publication_puts_the_moved_file_back_in_place(self):
+        """La pubblicazione e il ripristino con collegamento falliscono: il file torna al suo posto con la
+        rinomina inversa, non resta nascosto nella cartella di lavoro."""
+        self.change_keep()
+        svc = self.service()
+        self.until_done(svc)
+        dest = self.pdir / 'src' / 'keep.txt'
+        real = storage_mod._replace
+
+        def broken(src, dst):
+            if same(dst, dest):
+                raise OSError(errno.EIO, 'input/output error')
+            return real(src, dst)
+        with patch.object(storage_mod, '_replace', broken):
+            svc.tick()
+        self.assertEqual(self.read('src/keep.txt'), 'keep\n')
+        self.assertEqual(self.read('src/a.txt'), 'A')
+        self.assertTrue(self.events('storage_error'))
+        self.assertEqual(self.recovered(), {})
+        svc.tick()
+        self.assertEqual(self.read('src/keep.txt'), 'new keep\n')
+        self.assertEqual(self.storage_questions(svc), [])
+
+    def test_user_file_is_never_copied_when_it_cannot_be_renamed(self):
+        """Se la rinomina non riesce il file resta dov'è: mai copia seguita da rimozione."""
+        self.change_keep()
+        svc = self.service()
+        self.until_done(svc)
+        target = self.pdir / 'src' / 'keep.txt'
+        real_rename, real_copy, real_link = os.rename, storage_mod._copy_exclusive, os.link
+        touched = []
+
+        def rename(src, dst, *a, **kw):
+            if same(src, target):
+                raise OSError(errno.EXDEV, 'cross-device link')
+            return real_rename(src, dst, *a, **kw)
+
+        def copy(src, dst):
+            if same(src, target):
+                touched.append('copy')
+            return real_copy(src, dst)
+
+        def link(src, dst, *a, **kw):
+            if same(src, target):
+                touched.append('link')
+            return real_link(src, dst, *a, **kw)
+        with patch.object(storage_mod.os, 'rename', rename), patch.object(storage_mod.os, 'link', link), \
+                patch.object(storage_mod, '_copy_exclusive', copy):
+            svc.tick()
+        self.assertEqual(touched, [])
+        self.assertEqual(self.read('src/keep.txt'), 'keep\n')
+        self.assertTrue(self.events('storage_error'))
+        svc.tick()
+        self.assertEqual(self.read('src/keep.txt'), 'new keep\n')
+        self.assertEqual(self.read('src/a.txt'), 'A')
 
 
 class EngineFolder(V19Env):

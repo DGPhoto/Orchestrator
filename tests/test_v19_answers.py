@@ -112,7 +112,7 @@ class AnswerCoversWhatWasShown(StorageEnv):
         svc = self.service()
         self.write('src/keep.txt', 'my keep\n')
         self.ask(svc, '2')
-        real = storage_mod._replace
+        real = storage_mod._move_aside
         moved = []
 
         def power_cut(src, dst):
@@ -121,7 +121,7 @@ class AnswerCoversWhatWasShown(StorageEnv):
                 if len(moved) == 2:
                     raise Crash()
             return real(src, dst)
-        with patch.object(storage_mod, '_replace', power_cut), self.assertRaises(Crash):
+        with patch.object(storage_mod, '_move_aside', power_cut), self.assertRaises(Crash):
             svc.tick()
         svc = self.restart(svc)
         svc.tick()

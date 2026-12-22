@@ -96,13 +96,32 @@ _NO_LINK = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS, getattr(errno,
             getattr(errno, 'EOPNOTSUPP', -1), errno.EACCES, errno.EINVAL}
 
 
-def _replace(src, dst):
-    """Sposta `src` in `dst` SENZA mai rimpiazzare: se `dst` esiste solleva FileExistsError.
+def _move_aside(src, dst):
+    """Sposta un file DELL'UTENTE (`src`, nella cartella di progetto) in un percorso nuovo `dst` dentro
+    una cartella del motore (`<copia>/old/`, `discarded/`), con una sola `os.rename`.
 
-    Unico punto di spostamento (i test simulano qui uno spegnimento o un salvataggio concorrente).
+    La rinomina è atomica: il file spostato è esattamente quello presente in quell'istante e un
+    salvataggio successivo (anche con file temporaneo e rinomina) crea un file nuovo al suo posto, che
+    resta all'utente. Mai collegamento+rimozione né copia+rimozione su un file dell'utente: fra le due
+    operazioni un salvataggio andrebbe perso. Se la rinomina non riesce (disco che non la ammette,
+    file in uso) il file resta dov'è e l'errore risale al chiamante. `dst` deve essere un percorso
+    nuovo (su Windows `os.rename` non rimpiazza mai; su POSIX si controlla prima che non esista).
+    """
+    if os.name != 'nt' and os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, 'File exists', dst)
+    os.rename(src, dst)
+
+
+def _replace(src, dst):
+    """Sposta un file DEL MOTORE `src` in `dst` SENZA mai rimpiazzare: se `dst` esiste solleva
+    FileExistsError. Per spostare un file dell'utente si usa `_move_aside`.
+
+    Unico punto di pubblicazione (i test simulano qui uno spegnimento o un salvataggio concorrente).
     Windows: `os.rename` non rimpiazza mai. POSIX: collegamento fisico (fallisce se `dst` esiste),
     poi rimozione di `src`; dove i collegamenti non sono ammessi (alcuni dischi di rete o di
-    sincronizzazione) copia in creazione esclusiva. Le cartelle (solo nell'istanza) con `os.rename`.
+    sincronizzazione) copia in creazione esclusiva. Non è atomico rispetto a `src`: ammesso solo
+    perché `src` è nella cartella di lavoro del motore, che nessun altro scrive. Le cartelle (solo
+    nell'istanza) con `os.rename`.
     """
     if os.name == 'nt' or os.path.isdir(src):
         if os.name != 'nt' and os.path.lexists(dst):
@@ -1179,7 +1198,7 @@ class Storage:
             else:
                 os.makedirs(os.path.dirname(_fs(parked)), exist_ok=True)
                 try:
-                    _replace(_fs(dest), _fs(parked))
+                    _move_aside(_fs(dest), _fs(parked))
                 except FileNotFoundError:
                     return 'skipped'  # tolto a mano proprio ora
                 if file_hash(parked) != prev or self._shortcut_file(rel, parked):
@@ -1220,6 +1239,16 @@ class Storage:
             _replace(_fs(src), _fs(dest))
         except FileExistsError:
             self._keep(src, rel)
+        except OSError as err:
+            # Collegamento o copia non riusciti: rinomina inversa dello stesso file, mai sopra un file
+            # esistente. Se fallisce anche questa il file resta nella cartella di lavoro registrata e
+            # il giro successivo lo riprende (mai cancellato).
+            try:
+                _move_aside(_fs(src), _fs(dest))
+            except FileExistsError:
+                self._keep(src, rel)
+            except OSError:
+                raise err
 
     def _keep(self, src, rel):
         """Conserva (mai cancella) un file trovato dove il motore non se lo aspettava."""
@@ -1449,7 +1478,7 @@ class Storage:
             src, dst = self.project_dir / rel, aside / rel
             os.makedirs(os.path.dirname(_fs(dst)), exist_ok=True)
             try:
-                _replace(_fs(src), _fs(dst))
+                _move_aside(_fs(src), _fs(dst))
             except PermissionError as err:
                 raise StorageBusy(f'{rel}: {err}')
             except FileNotFoundError:
