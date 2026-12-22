@@ -14,6 +14,7 @@ from pathlib import Path
 from test_v03_support import V03Case  # noqa: I001  (sets up the test environment first)
 from test_v04_menu import Keys
 from orchestrator.core.config import ConfigError, ProjectConfig, load_config
+from orchestrator.core import storage as storage_mod
 from orchestrator.core.plan import validate_plan
 from orchestrator.ui import home, wizard
 
@@ -381,7 +382,8 @@ class EmptyRepositoryWithRealGit(WizardCase):
             subprocess.run([self.git, '-C', str(seed), *args], check=True)
         (seed / 'a.txt').write_text('a', encoding='utf-8')
         subprocess.run([self.git, '-C', str(seed), 'add', '.'], check=True)
-        subprocess.run([self.git, '-C', str(seed), '-c', 'user.name=t', '-c', 'user.email=t@t', '-c',
+        subprocess.run([self.git, '-C', str(seed), '-c', 'user.name=t',
+                        '-c', f'user.email={storage_mod.GIT_EMAIL}', '-c',
                         'commit.gpgsign=false', 'commit', '-qm', 'x'], check=True)
         subprocess.run([self.git, '-C', str(seed), 'push', '-q', str(self.bare), 'trunk'], check=True)
         self.assertEqual(self.new('--name', 'Clinic agenda', '--github-url', str(self.bare)), 0, self.text)
