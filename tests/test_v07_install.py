@@ -67,7 +67,7 @@ class CleanInstallLinux(V07Case):
         self.assertEqual(done.stdout, f'{self.root}/with space:{self.root}/with space/launchers:/usr/bin:/bin')
 
     def test_path_not_changed_without_consent(self):
-        self.answers = ['n']                # the folder is not asked with --target; PATH: no
+        self.answers = ['y', 'n']           # the folder is not asked with --target; icons: yes; PATH: no
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
         self.assertFalse((self.home / '.profile').exists())
         self.assertEqual(self.manifest()['path'], [])
@@ -86,7 +86,7 @@ class CleanInstallLinux(V07Case):
         self.assertEqual(list((self.home / 'Desktop').iterdir()), [])
 
     def test_asks_for_the_folder_with_a_default(self):
-        self.answers = ['', 'n', 'n']
+        self.answers = ['', 'y', 'n', 'n']
         self.assertEqual(self.install(), 0, self.text)
         self.assertIn(str(self.home / 'Orchestrator'), self.prompts[0])
         self.assertTrue((self.home / 'Orchestrator' / 'orchestrator' / '__init__.py').is_file())
@@ -178,7 +178,7 @@ class CleanInstallWindows(V07Case):
         self.assertFalse((self.home / '.profile').exists())
 
     def test_path_refused_runs_no_registry_command(self):
-        self.answers = ['n', 'n']                            # PATH: no, first project: no
+        self.answers = ['y', 'n', 'n']                       # icons: yes, PATH: no, first project: no
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
         self.assertEqual(self.ex.ran('Registry'), [])
         self.assertEqual(len(self.ex.ran('Orchestrator.lnk')), 1)
@@ -201,7 +201,7 @@ class MissingGit(V07Case):
 
     def test_windows_winget_only_after_confirmation(self):
         self.which_map.update(winget='C:\\winget.exe', powershell='powershell.exe')
-        self.answers = ['n', 'n']                            # PATH: no, git: no
+        self.answers = ['y', 'n', 'n']                       # icons: yes, PATH: no, git: no
         self.assertEqual(self.install('--target', str(self.target), platform='win32'), 0, self.text)
         self.assertEqual(self.ex.ran('Git.Git'), [])
         self.assertIn('winget install --id Git.Git -e', self.text)
@@ -218,7 +218,7 @@ class MissingGit(V07Case):
             return 0
         self.ex.result = result
         self.env['ProgramFiles'] = str(self.root / 'pf')
-        self.answers = ['n', 'y']
+        self.answers = ['y', 'n', 'y']
         self.assertEqual(self.install('--target', str(self.target), platform='win32'), 0, self.text)
         self.assertIn(['C:\\winget.exe', 'install', '--id', 'Git.Git', '-e'], self.ex.calls)
         self.assertIn('git is installed.', self.text)
@@ -235,7 +235,7 @@ class MissingGit(V07Case):
     def test_mac_developer_tools_after_confirmation(self):
         self.which_map['git'] = '/usr/bin/git'       # the shim exists, the developer tools do not
         self.ex.captured = lambda argv: (2, '')
-        self.answers = ['n', 'y', '']
+        self.answers = ['y', 'n', 'y', '']
         self.assertEqual(self.install('--target', str(self.target), platform='darwin'), 0, self.text)
         self.assertIn(['xcode-select', '--install'], self.ex.calls)
         self.assertIn('Then press Enter here. ', self.prompts)
@@ -244,13 +244,13 @@ class MissingGit(V07Case):
     def test_mac_declined(self):
         self.which_map['git'] = '/usr/bin/git'
         self.ex.captured = lambda argv: (2, '')
-        self.answers = ['n', 'n']
+        self.answers = ['y', 'n', 'n']
         self.assertEqual(self.install('--target', str(self.target), platform='darwin'), 0, self.text)
         self.assertNotIn(['xcode-select', '--install'], self.ex.calls)
 
     def test_linux_shows_the_package_command_and_never_runs_it(self):
         self.which_map['dnf'] = '/usr/bin/dnf'
-        self.answers = ['n', '']
+        self.answers = ['y', 'n', '']
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
         self.assertIn('Open a terminal and type: sudo dnf install git', self.text)
         self.assertEqual(self.ex.ran('sudo'), [])
@@ -272,7 +272,7 @@ class AIAssistants(V07Case):
         self.which_map.update(curl='/usr/bin/curl', bash='/bin/bash', npm='/usr/bin/npm')
 
     def test_shows_official_commands_and_installs_only_after_yes(self):
-        self.answers = ['n', 'n', 'n']                       # PATH, Claude Code, Codex
+        self.answers = ['y', 'n', 'n', 'n']                  # icons, PATH, Claude Code, Codex
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
         self.assertEqual(self.ex.ran('claude.ai'), [])
         self.assertEqual(self.ex.ran('@openai/codex'), [])
@@ -283,7 +283,7 @@ class AIAssistants(V07Case):
         self.assertIn('Signing in is never automatic', self.text)
 
     def test_installs_after_yes_and_never_signs_in(self):
-        self.answers = ['n', 'y', 'y']
+        self.answers = ['y', 'n', 'y', 'y']
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
         self.assertIn(['/bin/bash', '-c', 'curl -fsSL https://claude.ai/install.sh | bash'], self.ex.calls)
         self.assertIn(['/usr/bin/npm', 'install', '-g', '@openai/codex'], self.ex.calls)
@@ -293,7 +293,7 @@ class AIAssistants(V07Case):
     def test_windows_uses_powershell_installer(self):
         self.which_map.update(powershell='powershell.exe')
         del self.which_map['npm']
-        self.answers = ['n', 'y']
+        self.answers = ['y', 'n', 'y']
         self.assertEqual(self.install('--target', str(self.target), platform='win32'), 0, self.text)
         self.assertEqual(self.ex.ran('irm https://claude.ai/install.ps1 | iex')[0][0], 'powershell.exe')
         self.assertIn('It needs Node.js first: https://nodejs.org', self.text)

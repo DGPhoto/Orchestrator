@@ -21,7 +21,8 @@ from pathlib import Path
 
 from .. import __version__
 from ..core.config import ConfigError, load_config
-from ..core.util import ProcessLock, iso, is_locked, pid_alive as _pid_alive, read_json, write_json
+from ..core.util import (InstallationBusy, InstallationUse, ProcessLock, iso, is_locked, pid_alive as _pid_alive,
+                         read_json, write_json)
 from . import home, platform_open
 from .activity import local_time
 from .term import colorize
@@ -218,6 +219,15 @@ def _start(a, ctx, launched):
     if not guard.try_acquire():
         ctx.write('Orchestrator is already starting. No second copy was started.', 'WARN')
         return EXIT_BUSY
+    # Until the engine holds its own use of the installation, this start holds one, so that an
+    # installation, update or removal cannot begin in between (V20, X09).
+    use = InstallationUse(ctx.engine, instance, 'ork start', env={})
+    try:
+        use.acquire()
+    except InstallationBusy as ex:
+        guard.release()
+        ctx.write(str(ex), 'WARN')
+        return EXIT_BUSY
     try:
         if engine_state(instance, ctx) != 'stopped':
             ctx.write('Orchestrator is already running. No second copy was started.', 'WARN')
@@ -258,6 +268,7 @@ def _start(a, ctx, launched):
             ctx.sleep(0.5)
         ctx.write('')
     finally:
+        use.release()
         guard.release()
     if outcome == 'failed':
         ctx.write('Orchestrator could not start.', 'ERROR')

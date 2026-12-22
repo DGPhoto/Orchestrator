@@ -282,7 +282,7 @@ class UninstallWindows(UpdateMixin, V07Case):
         self.assertTrue((self.project / 'project.json').is_file())
 
     def test_path_left_alone_if_it_was_never_added(self):
-        self.answers = ['n', 'n']
+        self.answers = ['y', 'n', 'n']
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
         self.ex.calls.clear()
         self.assertEqual(self.install('--uninstall', '--yes'), 0, self.text)
