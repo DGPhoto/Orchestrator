@@ -4,11 +4,15 @@ Ripreso dalla v2 (rc3.1): append serializzato fra processi con un lock su file s
 (msvcrt su Windows, fcntl su Linux), nessuna eccezione verso lo scheduler.
 Nuovo: livelli, campi strutturati, rotazione, mascheramento dei secret, stato di audit.
 """
+import atexit
+import collections
 import json
 import os
 import re
 import sys
+import threading
 import time
+import weakref
 from pathlib import Path
 
 from ..ui.activity import format_activity
@@ -26,6 +30,15 @@ SECRET_PATTERNS = [
     re.compile(r'(?i)(bearer\s+)[A-Za-z0-9._\-]{12,}'),
     re.compile(r'(?i)((?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*)["\']?[^\s"\',;]{6,}'),
 ]
+# activity.log is optional: its writes never happen under the audit lock (V17). Lines go, in order,
+# to one writer thread per log through a bounded queue. The caller waits for its line at most
+# ACTIVITY_WAIT_SECONDS, and not at all while a previous write is still slow. When the queue is full
+# the line is dropped (one warning). The queue is drained at stop and at exit, within a time limit.
+ACTIVITY_QUEUE_LINES = 1000
+ACTIVITY_WAIT_SECONDS = 0.05
+ACTIVITY_DRAIN_SECONDS = 2.0
+_LOGS = weakref.WeakSet()
+
 SENSITIVE_ENV = re.compile(r'(?i)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)')
 
 
@@ -123,6 +136,13 @@ class EventLog:
         self.activity_path = self.dir / 'activity.log'
         self.activity_tz = activity_tz
         self._activity_warned = False
+        self._activity_lock_path = self.dir / '.activity.lock'
+        self._activity_queue = collections.deque()
+        self._activity_cond = threading.Condition()
+        self._activity_writer = None
+        self._activity_slow = False
+        self.activity_dropped = 0
+        _LOGS.add(self)
         self.lock_path = self.dir / '.log.lock'
         self.project = project
         self.clock = clock
@@ -172,6 +192,8 @@ class EventLog:
         payload_json = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')
         for attempt in range(3):
             try:
+                queued = []
+
                 def write():
                     try:
                         self._rotate_if_needed()
@@ -179,10 +201,12 @@ class EventLog:
                         pass  # file aperto da un lettore (Windows): si ruota al prossimo evento, si scrive comunque
                     _write_all(self.text_path, payload_text)
                     _write_all(self.json_path, payload_json)
-                    self._append_activity(record)
+                    # Only queued here (same order as the audit); written outside the audit lock.
+                    queued.append(self._queue_activity(record))
                 _locked(self.lock_path, write)
                 if self.failures:
                     self.failures = 0
+                self._wait_activity(queued[0] if queued else None)
                 return record
             except Exception as ex:
                 err = ex
@@ -196,20 +220,72 @@ class EventLog:
             pass
         return record
 
-    def _append_activity(self, record):
-        # Already serialized by the audit lock. Never retry the audit writes here.
+    def _activity_failed(self, message='Could not write activity.log. Check disk space and permissions.'):
+        if not self._activity_warned:
+            self._activity_warned = True
+            try:
+                print(message, file=sys.stderr, flush=True)
+            except Exception:
+                pass
+
+    def _queue_activity(self, record):
+        """Called under the audit lock: formats the line and queues it, never touches the file."""
         try:
-            line = format_activity(record, self.activity_tz)
-            _write_all(self.activity_path, (line + '\n').encode('utf-8'),
-                       getattr(os, 'O_NONBLOCK', 0))
+            data = (format_activity(record, self.activity_tz) + '\n').encode('utf-8')
         except Exception:
-            if not self._activity_warned:
-                self._activity_warned = True
-                try:
-                    print('Could not write activity.log. Check disk space and permissions.',
-                          file=sys.stderr, flush=True)
-                except Exception:
-                    pass
+            self._activity_failed()
+            return None
+        done = threading.Event()
+        with self._activity_cond:
+            if len(self._activity_queue) >= ACTIVITY_QUEUE_LINES:
+                self.activity_dropped += 1
+                self._activity_failed()
+                return None
+            self._activity_queue.append((data, done))
+            if self._activity_writer is None:
+                self._activity_writer = threading.Thread(target=self._activity_worker, name='activity-log',
+                                                         daemon=True)
+                self._activity_writer.start()
+        return done
+
+    def _wait_activity(self, done):
+        # Outside every lock. A healthy write takes microseconds, so the line is in the file when
+        # emit returns; a slow one delays this caller at most once, never the audit or other writers.
+        if done is None or self._activity_slow:
+            return
+        if not done.wait(ACTIVITY_WAIT_SECONDS):
+            self._activity_slow = True
+
+    def _activity_worker(self):
+        while True:
+            with self._activity_cond:
+                if not self._activity_queue:
+                    self._activity_writer = None
+                    self._activity_slow = False
+                    self._activity_cond.notify_all()
+                    return
+                data, done = self._activity_queue[0]
+            try:
+                # Own lock between processes, separate from the audit lock.
+                _locked(self._activity_lock_path,
+                        lambda: _write_all(self.activity_path, data, getattr(os, 'O_NONBLOCK', 0)))
+            except Exception:
+                self._activity_failed()
+            finally:
+                with self._activity_cond:
+                    self._activity_queue.popleft()
+                done.set()
+
+    def flush(self, timeout=ACTIVITY_DRAIN_SECONDS):
+        """Wait (at most ``timeout`` seconds) until the queued activity lines are written."""
+        end = time.monotonic() + timeout
+        with self._activity_cond:
+            while self._activity_writer is not None:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                self._activity_cond.wait(left)
+        return True
 
     def _rotate_if_needed(self):
         if not self.max_bytes:
@@ -245,6 +321,13 @@ class EventLog:
 
     def debug(self, component, message, **kw):
         return self.emit('DEBUG', component, message, **kw)
+
+
+@atexit.register
+def _drain_at_exit():
+    end = time.monotonic() + ACTIVITY_DRAIN_SECONDS
+    for log in list(_LOGS):
+        log.flush(max(0.0, end - time.monotonic()))
 
 
 def read_events(log_dir, include_archive=False):

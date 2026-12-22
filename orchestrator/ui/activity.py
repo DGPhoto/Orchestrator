@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 
 _ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 
+SEE_QUESTIONS = 'See the questions with: ork questions, or the menu, option 4.'
+
 # None preserves the severity of events emitted at different levels.
 CATALOG = {
     'agent_error': ('WARN', 'The AI could not finish this step. It will try again.'),
@@ -42,7 +44,7 @@ CATALOG = {
     'plan_recover': ('WARN', 'Resuming an interrupted plan installation.'),
     'plan_verified': ('OK', 'The plan passed its checks.'),
     'plan_warning': ('WARN', 'Please check the plan.'),
-    'process_hold': ('QUESTION', 'Work is on hold while an earlier process is checked.'),
+    'process_hold': ('QUESTION', 'Work is on hold until an earlier process has ended. It resumes by itself.'),
     'process_registry_error': ('WARN', 'Running processes could not be tracked reliably.'),
     'protocol_error': ('WARN', 'The AI response could not be understood.'),
     'protocol_recovery': ('INFO', 'Checking the AI response again.'),
@@ -147,7 +149,7 @@ def describe(record, tz=None):
             'RUNNING': 'Orchestrator is running.',
             'IDLE': 'No work is running.',
             'WAITING_QUOTA': 'Waiting for the AI subscription limit to reset.',
-            'WAITING_HUMAN': 'Waiting for an answer. Open the menu, option 4.',
+            'WAITING_HUMAN': 'Waiting for an answer. ' + SEE_QUESTIONS,
             'WAITING_TASKS': 'Waiting for tasks.',
             'WAITING_BUDGET': 'Waiting for more budget.',
             'DEGRADED': 'Some services are unavailable.',
@@ -164,7 +166,14 @@ def describe(record, tz=None):
         }.get(data.get('step'), phrase)
     if level == 'QUESTION':
         question = data.get('question')
-        phrase += f' Answer with: ork answer {question}' if question else ' Open the menu, option 4.'
+        if event == 'process_hold':
+            # Not a question to answer: it closes by itself when the earlier process has ended.
+            phrase += f' Details: ork questions ({question}), or the menu, option 4.' if question \
+                else ' Details: ork questions, or the menu, option 4.'
+        elif question:
+            phrase += f' Answer with: ork answer {question}'
+        else:
+            phrase += ' ' + SEE_QUESTIONS
     if record.get('task'):
         subject = f'Task {record["task"]}'
         if data.get('title'):

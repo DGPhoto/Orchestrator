@@ -19,7 +19,8 @@ from ..core.plan import plan_hash, validate_plan
 from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
 from . import commands
-from .commands import Stop, _questions, _read, _when, engine_state, find_instance, identity, one_line
+from .commands import (Stop, _questions, _read, _when, engine_state, find_instance, identity, one_line,
+                       settings_problem)
 
 ITEMS = (  # (key, title, one-line explanation, method)
     ('1', 'Start', 'Start working in the background and open the activity window.', 'do_start'),
@@ -327,7 +328,7 @@ class Menu:
         try:
             cfg = load_config(instance)
         except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
-            raise Stop(f'The project settings have a problem: {one_line(ex)} '
+            raise Stop(f'The project settings have a problem. {settings_problem(ex)} '
                        'Check your computer with menu choice 9.') from ex
         project = cfg.data.get('project') or {}
         self.say(f"Name: {project.get('name') or project.get('id') or instance.name}")
@@ -477,7 +478,7 @@ class Menu:
         try:
             cfg = load_config(instance)
         except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
-            raise Stop(f'The project settings have a problem: {one_line(ex)} '
+            raise Stop(f'The project settings have a problem. {settings_problem(ex)} '
                        'Check your computer with menu choice 9.') from ex
         identity(instance, 'plan_approvers')  # clear message now, not after all the questions
         check_ready_for_new_task(instance)

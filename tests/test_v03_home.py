@@ -1,4 +1,5 @@
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -8,9 +9,12 @@ from orchestrator.ui import home
 
 class SettingsLocation(unittest.TestCase):
     def test_per_platform_folder(self):
-        h = Path('/u/home')
-        self.assertEqual(home.settings_path('win32', {'APPDATA': r'C:\Users\x\AppData\Roaming'}, h),
-                         Path(r'C:\Users\x\AppData\Roaming') / 'Orchestrator' / 'settings.json')
+        tmp = tempfile.TemporaryDirectory()  # V17 (X08): a temporary base, no user folder as example
+        self.addCleanup(tmp.cleanup)
+        h = Path(tmp.name) / 'home'
+        appdata = Path(tmp.name) / 'AppData' / 'Roaming'
+        self.assertEqual(home.settings_path('win32', {'APPDATA': str(appdata)}, h),
+                         appdata / 'Orchestrator' / 'settings.json')
         self.assertEqual(home.settings_path('win32', {}, h), h / 'AppData' / 'Roaming' / 'Orchestrator' / 'settings.json')
         self.assertEqual(home.settings_path('darwin', {'XDG_CONFIG_HOME': '/x'}, h),
                          h / 'Library' / 'Application Support' / 'Orchestrator' / 'settings.json')
