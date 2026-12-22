@@ -37,23 +37,75 @@ def process_scope(registry, owner, cancel=None):
         _process_scope.reset(token)
 
 
-def linux_identity(pid):
-    try:
-        stat = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        return {'start_ticks': stat[19], 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
-    except (OSError, IndexError):
+# --- Evidence rules (V21) ---------------------------------------------------
+# A registry record is released only on positive, well-formed evidence. Every
+# read distinguishes three outcomes: PRESENT (with identity), ABSENT (the kernel
+# certainly has no such process) and UNKNOWN (read error, malformed data). An
+# UNKNOWN is never treated as ABSENT, and a malformed boot identifier (current
+# or persisted) is never treated as proof of a reboot.
+PRESENT, ABSENT, UNKNOWN = 'present', 'absent', 'unknown'
+_UUID = re.compile(r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
+_NIL_UUID = '00000000-0000-0000-0000-000000000000'
+_START_TICKS = re.compile(r'[0-9]+')
+_START_TIME = re.compile(r'[1-9][0-9]*\.[0-9]{6}')
+_PROC = Path('/proc')
+
+
+def _canonical_uuid(value):
+    """The UUID in lower case if value is exactly a canonical, non-nil UUID; else None."""
+    if not isinstance(value, str) or not _UUID.fullmatch(value) or value == _NIL_UUID:
         return None
+    return value.lower()
+
+
+def _valid_pid(pid):
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def _proc_read(path):
+    return path.read_text()
+
+
+def linux_boot_id():
+    try:
+        return _canonical_uuid(_proc_read(_PROC / 'sys' / 'kernel' / 'random' / 'boot_id').strip())
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def linux_lookup(pid):
+    """(PRESENT, identity) | (ABSENT, None) | (UNKNOWN, None) from /proc."""
+    if not _valid_pid(pid) or not (_PROC / 'self' / 'stat').exists():
+        return UNKNOWN, None
+    try:
+        text = _proc_read(_PROC / str(pid) / 'stat')
+    except (FileNotFoundError, ProcessLookupError):
+        return ABSENT, None
+    except (OSError, UnicodeDecodeError):
+        return UNKNOWN, None
+    parts = text.rsplit(')', 1)
+    stat = parts[1].split() if len(parts) == 2 else []
+    if len(stat) < 20 or not _START_TICKS.fullmatch(stat[19]):
+        return UNKNOWN, None
+    boot = linux_boot_id()
+    if boot is None:
+        return UNKNOWN, None
+    return PRESENT, {'start_ticks': stat[19], 'boot_id': boot}
+
+
+def linux_identity(pid):
+    return linux_lookup(pid)[1]
 
 
 def linux_group_live(pid):
     # Detect descendants even if the group leader has exited; zombies own no files.
-    if not Path('/proc/self/stat').exists():
+    if not (_PROC / 'self' / 'stat').exists():
         return None
-    for p in Path('/proc').iterdir():
+    for p in _PROC.iterdir():
         if not p.name.isdigit():
             continue
         try:
-            stat = (p / 'stat').read_text().rsplit(')', 1)[1].split()
+            stat = _proc_read(p / 'stat').rsplit(')', 1)[1].split()
             if int(stat[2]) == pid and stat[0] != 'Z':
                 return True
         except (OSError, ValueError, IndexError):
@@ -145,23 +197,36 @@ def darwin_boot_session():
     stepped, which would make a live group look like it belonged to a past boot.
     """
     raw = _darwin_sysctlbyname('kern.bootsessionuuid')
-    if not raw:
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
         return None
-    value = raw.split(b'\0', 1)[0].decode('ascii', 'replace').strip()
-    return value if re.fullmatch(r'[0-9A-Fa-f-]{32,36}', value) else None
+    value = bytes(raw).split(b'\0', 1)[0].decode('ascii', 'replace').strip()
+    # Canonical 8-4-4-4-12 only (V21, X13): anything else is "unknown", never a new boot.
+    return value if _canonical_uuid(value) else None
+
+
+def darwin_lookup(pid):
+    """(PRESENT, identity) | (ABSENT, None) | (UNKNOWN, None) from sysctl.
+
+    ABSENT only when the kernel answered successfully with no record; a failed
+    call or an unexpected layout is UNKNOWN (V21, X14).
+    """
+    if not _valid_pid(pid):
+        return UNKNOWN, None
+    raw = _darwin_sysctl([_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid])
+    if raw == b'':
+        return ABSENT, None
+    recs = _darwin_records(raw)
+    if not recs or len(recs) != 1 or recs[0][0] != pid:
+        return UNKNOWN, None
+    boot = darwin_boot_session()
+    if boot is None:
+        return UNKNOWN, None
+    _, _, sec, usec = recs[0]
+    return PRESENT, {'start_time': f'{sec}.{usec:06d}', 'boot_session': boot}
 
 
 def darwin_identity(pid):
-    if not isinstance(pid, int) or pid <= 0:
-        return None
-    recs = _darwin_records(_darwin_sysctl([_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid]))
-    if not recs or len(recs) != 1 or recs[0][0] != pid:
-        return None
-    boot = darwin_boot_session()
-    if boot is None:
-        return None
-    _, _, sec, usec = recs[0]
-    return {'start_time': f'{sec}.{usec:06d}', 'boot_session': boot}
+    return darwin_lookup(pid)[1]
 
 
 def darwin_group_live(pgid):
@@ -174,6 +239,10 @@ def darwin_group_live(pgid):
     return any(stat != _SZOMB for _, stat, _, _ in recs)
 
 
+def process_lookup(pid):
+    return darwin_lookup(pid) if _is_darwin() else linux_lookup(pid)
+
+
 def process_identity(pid):
     return darwin_identity(pid) if _is_darwin() else linux_identity(pid)
 
@@ -182,15 +251,34 @@ def group_live(pgid):
     return darwin_group_live(pgid) if _is_darwin() else linux_group_live(pgid)
 
 
-def _darwin_same_boot(identity):
-    """True same boot, False proven different boot, None unknown (stay fail-closed)."""
-    if not isinstance(identity, dict) or not isinstance(identity.get('boot_session'), str) \
-            or not isinstance(identity.get('start_time'), str):
+def _recorded_boot(identity):
+    """Boot identifier of a persisted identity for this platform, or None if the
+    record is not a complete, well-formed identity of this platform."""
+    if not isinstance(identity, dict):
         return None
-    current = darwin_boot_session()
+    if _is_darwin():
+        start, boot = identity.get('start_time'), identity.get('boot_session')
+        start_ok = isinstance(start, str) and _START_TIME.fullmatch(start)
+    else:
+        start, boot = identity.get('start_ticks'), identity.get('boot_id')
+        start_ok = isinstance(start, str) and _START_TICKS.fullmatch(start)
+    return _canonical_uuid(boot) if start_ok else None
+
+
+def _same_boot(identity):
+    """True same boot, False proven different boot, None unknown (stay fail-closed).
+
+    Both the persisted and the current identifier must be canonical UUIDs: a
+    malformed, empty or foreign value is never evidence of a reboot (V21, X13).
+    """
+    recorded = _recorded_boot(identity)
+    if recorded is None:
+        return None
+    current = darwin_boot_session() if _is_darwin() else linux_boot_id()
+    current = _canonical_uuid(current)
     if current is None:
         return None
-    return current.lower() == identity['boot_session'].lower()
+    return current == recorded
 
 
 # Serialise marker I/O within the coordinator. External sharing violations
@@ -232,9 +320,13 @@ def _drain_group(pid, identity, *, grace=.15, timeout=3):
     live = group_live(pid)
     if live is not True:
         return live is False
-    current = process_identity(pid)
-    if current and current != identity:
+    state, current = process_lookup(pid)
+    if state == UNKNOWN:
+        return False  # unreadable leader is not a vanished leader (V21, X14): no signal
+    if state == PRESENT and current != identity:
         return False  # possible reuse: never signal an unrelated group
+    # PRESENT and matching, or certainly ABSENT: a live group keeps its PGID
+    # reserved, so the group is still the one we created.
     try:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -266,21 +358,18 @@ def _ended(rec, recover=False):
     if kind == 'linux-gated' and not pid:
         # The launcher cannot execute the command before durable registration.
         return os.name != 'nt'
-    if os.name != 'nt' and isinstance(pid, int) and pid > 0 and identity:
-        if _is_darwin():
-            same = _darwin_same_boot(identity)
-            if same is None:
-                return False  # foreign/unknown identity or unreadable boot: no evidence
-            if same is False:
-                return True   # rebooted: the recorded group cannot exist any more
-        else:
-            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-            if boot != identity['boot_id']:
-                return True
+    if os.name != 'nt' and _valid_pid(pid) and identity:
+        same = _same_boot(identity)
+        if same is None:
+            return False  # foreign/malformed identity or unreadable boot: no evidence
+        if same is False:
+            return True   # well-formed different boot: the recorded group cannot exist any more
         if group_live(pid) is False:
             return True
-        if recover and process_identity(pid) == identity:
-            return _drain_group(pid, identity, grace=0)
+        if recover:
+            state, current = process_lookup(pid)
+            if state == PRESENT and current == identity:
+                return _drain_group(pid, identity, grace=0)
     return False
 
 
