@@ -92,6 +92,10 @@ CATALOG = {
     'storage_discard': ('WARN', 'Your changes were set aside in .orchestrator-backup and the approved version was restored.'),
     'storage_error': ('ERROR', 'The project folder could not be updated. Will try again.'),
     'storage_import': ('OK', 'Your changes in the project folder were saved as a new version.'),
+    'storage_kept': ('WARN', 'A file in the project folder changed while it was being updated. Nothing was lost: '
+                             'a copy is in .orchestrator-backup/recovered.'),
+    'storage_recheck': ('WARN', 'Files in the project folder changed again after your answer, so nothing was '
+                                'done. See the new question with: ork questions.'),
     'storage_imported': ('OK', 'The files in the project folder were saved as the first version.'),
     'storage_no_drive': ('WARN', 'The project folder is not in Google Drive.'),
     'storage_pause': ('WARN', 'Work is paused. The project folder was left as it is.'),

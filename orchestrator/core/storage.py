@@ -8,23 +8,31 @@ La cartella di progetto contiene sempre l'ultima versione approvata come file no
   diventano il primo commit. In `gdrive` dopo ogni aggiornamento si salva anche un `git bundle`
   in `<cartella>/.orchestrator-backup/` (ultimi N).
 
-Ogni aggiornamento della cartella passa da una copia completa in `.orchestrator-update/`
-(stessa unità, quindi sostituzioni atomiche file per file) e da un journal persistito prima
-di toccare un file: un'interruzione si riprende al giro successivo senza perdere nulla.
+Ogni aggiornamento della cartella passa da una copia completa in una cartella univoca
+`.orchestrator-update-<codice>/` creata in esclusiva e registrata nello stato prima di crearla (V19),
+e da un journal persistito prima di toccare un file: un'interruzione si riprende al giro successivo.
+Un file della cartella non viene mai sovrascritto né cancellato: si sposta atomicamente nella copia
+di lavoro, si verificano i byte effettivamente spostati e la nuova versione si pubblica senza mai
+rimpiazzare un file arrivato nel frattempo (`_replace`). Si cancellano solo contenuti creati dal
+motore e inventariati nello stato, dopo averne ricontrollato l'impronta.
 Un file la cui impronta non è né quella dell'ultima esportazione né quella di destinazione è
-una modifica a mano: non si sovrascrive, si apre una domanda (importa / scarta / pausa).
+una modifica a mano: non si sovrascrive, si apre una domanda (importa / scarta / pausa). La
+risposta vale solo per i file e le impronte mostrati nella domanda.
 Assenza di `storage` in project.json: nessuna di queste funzioni fa qualcosa (comportamento 3.x).
 
 Esclusioni: un unico insieme (`Exclusions`) vale per il rilevamento delle modifiche a mano, per
-l'importazione e per l'aggiornamento della cartella. Predefiniti in sintassi `.gitignore`
-(`DEFAULT_IGNORE`), estesi dal `.gitignore` del repository e della cartella e da `storage.ignore`.
+l'importazione e per l'aggiornamento della cartella. Predefiniti in sintassi `.gitignore` nella
+risorsa `storage_ignore.txt`, estesi dai `.gitignore` del repository e della cartella (anche nelle
+sottocartelle, relativi alla loro posizione) e da `storage.ignore`.
 """
+import errno
 import hashlib
 import json
 import ntpath
 import os
 import platform
 import re
+import secrets
 import shutil
 import string
 import sys
@@ -38,7 +46,9 @@ from .util import OrchestratorError, iso, safe_name, stamp
 MODES = ('github', 'gdrive', 'local')
 LOCAL_MODES = ('gdrive', 'local')
 BACKUP_DIR = '.orchestrator-backup'
-UPDATE_DIR = '.orchestrator-update'
+UPDATE_DIR = '.orchestrator-update'  # V05: nome fisso, mai più creato; ora `UPDATE_DIR-<codice>`
+RESERVED_PREFIX = '.orchestrator-'  # nomi riservati al motore in cima alla cartella di progetto
+RECOVERED_DIR = 'recovered'  # in BACKUP_DIR: file trovati dove il motore non se li aspettava
 DEFAULT_KEEP = 5
 DEFAULT_SCAN_SECONDS = 300
 DEFAULT_BRANCH = 'main'
@@ -61,35 +71,20 @@ SHOWN_FOLDER_CHARS = 60
 CHOICE_LINES = ('1 import: keep my changes as a new version (saved without a review)\n'
                 '2 discard: restore the approved version, a copy of my changes is kept\n'
                 '3 pause: leave everything as it is and pause all work')
-# Predefiniti, sintassi .gitignore (documentati in docs/V4-V05.md). Mai copiati, importati, cancellati,
-# sovrascritti o segnalati come modifiche a mano. I `.gitignore` e `storage.ignore` li estendono (anche `!`).
-DEFAULT_IGNORE = r"""
-# Files that the operating system creates by itself
-.DS_Store
-._*
-.Spotlight-V100/
-.Trashes/
-.fseventsd/
-.TemporaryItems/
-Thumbs.db
-ehthumbs.db
-desktop.ini
-$RECYCLE.BIN/
-# Lock and temporary files of Office and LibreOffice
-~$*
-.~lock.*#
-# Editor swap and backup files
-*.swp
-*.swo
-*~
-.#*
-# Google Drive and other sync programs (temporary transfer folders)
-.tmp.drivedownload/
-.tmp.driveupload/
-# Caches
-__pycache__/
-*.pyc
-"""
+# Predefiniti, sintassi .gitignore (documentati in docs/V4-V05.md), in una risorsa del pacchetto (V19).
+# Mai copiati, importati, cancellati, sovrascritti o segnalati come modifiche a mano.
+# I `.gitignore` e `storage.ignore` li estendono (anche `!`).
+DEFAULT_IGNORE_FILE = Path(__file__).with_name('storage_ignore.txt')
+
+
+def _load_default_ignore(path=DEFAULT_IGNORE_FILE):
+    try:
+        return path.read_text(encoding='utf-8')
+    except OSError as ex:  # installazione incompleta: meglio fermarsi che copiare file di sistema
+        raise ImportError(f'Orchestrator is incomplete: {path} is missing ({ex}). Install it again.') from ex
+
+
+DEFAULT_IGNORE = _load_default_ignore()
 # Scorciatoie di Google Drive (piccoli JSON che puntano a un documento online): escluse solo se lo sono.
 DRIVE_SHORTCUT_SUFFIXES = ('.gdoc', '.gsheet', '.gslides', '.gdraw', '.gform', '.gmap', '.gsite',
                            '.gjam', '.gtable', '.gscript', '.gnote')
@@ -97,7 +92,48 @@ SHORTCUT_MAX_BYTES = 64 * 1024
 GITIGNORE_MAX_BYTES = 1 << 20
 RACY_NS = 2 * 10 ** 9  # un file cambiato da meno di 2 s rispetto alla lettura si rilegge sempre
 _ICASE = os.name == 'nt' or sys.platform == 'darwin'  # file system di solito insensibile alle maiuscole
-_replace = os.replace  # unico punto di sostituzione (i test simulano qui uno spegnimento)
+_NO_LINK = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS, getattr(errno, 'ENOTSUP', -1),
+            getattr(errno, 'EOPNOTSUPP', -1), errno.EACCES, errno.EINVAL}
+
+
+def _replace(src, dst):
+    """Sposta `src` in `dst` SENZA mai rimpiazzare: se `dst` esiste solleva FileExistsError.
+
+    Unico punto di spostamento (i test simulano qui uno spegnimento o un salvataggio concorrente).
+    Windows: `os.rename` non rimpiazza mai. POSIX: collegamento fisico (fallisce se `dst` esiste),
+    poi rimozione di `src`; dove i collegamenti non sono ammessi (alcuni dischi di rete o di
+    sincronizzazione) copia in creazione esclusiva. Le cartelle (solo nell'istanza) con `os.rename`.
+    """
+    if os.name == 'nt' or os.path.isdir(src):
+        if os.name != 'nt' and os.path.lexists(dst):
+            raise FileExistsError(errno.EEXIST, 'File exists', dst)
+        os.rename(src, dst)
+        return
+    try:
+        os.link(src, dst, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError as err:
+        if err.errno not in _NO_LINK:
+            raise
+        _copy_exclusive(src, dst)
+    os.unlink(src)
+
+
+def _copy_exclusive(src, dst):
+    """Copia in un file creato in esclusiva (mai sopra un file esistente); restituisce l'impronta."""
+    h = hashlib.sha256()
+    with open(src, 'rb') as fi, open(dst, 'xb') as fo:
+        for chunk in iter(lambda: fi.read(1 << 20), b''):
+            h.update(chunk)
+            fo.write(chunk)
+        fo.flush()
+        os.fsync(fo.fileno())
+    try:
+        shutil.copymode(src, dst)
+    except OSError:
+        pass
+    return h.hexdigest()
 
 
 class StorageError(OrchestratorError):
@@ -338,8 +374,10 @@ def parse_ignore_line(line, icase=_ICASE):
         return None  # modello non valido: ignorato, come fa Git
 
 
-def _rules(lines, icase=_ICASE):
-    return [r for r in (parse_ignore_line(x, icase) for x in lines) if r]
+def _rules(lines, icase=_ICASE, base=''):
+    """Regole (regex, negazione, solo cartelle, origine). `base` è la cartella del `.gitignore`
+    (`''` in cima, altrimenti `sotto/cartella/`): i modelli valgono solo sotto di essa, relativi a essa."""
+    return [(*r, base) for r in (parse_ignore_line(x, icase) for x in lines) if r]
 
 
 _DEFAULT_RULES = _rules(DEFAULT_IGNORE.splitlines(), icase=True)
@@ -359,23 +397,29 @@ def is_drive_shortcut(rel, data):
 class Exclusions:
     """Un unico insieme di esclusioni per rilevamento, importazione e aggiornamento della cartella.
 
-    Fissi e non annullabili: `.git`, cartelle del motore, segreti, istanza dentro la cartella.
-    Poi i predefiniti (`DEFAULT_IGNORE`) e i modelli aggiuntivi in sintassi .gitignore, nell'ordine
-    dato: decide l'ultimo modello che corrisponde; un file dentro una cartella esclusa è escluso.
+    Fissi e non annullabili: `.git`, nomi riservati `.orchestrator-*` in cima alla cartella, segreti,
+    istanza dentro la cartella. Poi i predefiniti (`DEFAULT_IGNORE`), i `.gitignore` (`sources`:
+    coppie (cartella, righe), dalla cima verso il basso; ogni modello vale relativo alla sua cartella)
+    e infine i modelli aggiuntivi (`patterns`, relativi alla cima): decide l'ultimo modello che
+    corrisponde; un file dentro una cartella esclusa è escluso.
     Le scorciatoie di Google Drive sono escluse in base al contenuto (`shortcut`).
     """
 
-    def __init__(self, patterns=(), extra=()):
+    def __init__(self, patterns=(), extra=(), sources=()):
         self.extra = tuple(extra)
         self.patterns = tuple(patterns)
-        self.rules = list(_DEFAULT_RULES) + _rules(self.patterns)
+        self.sources = tuple((_base(b), tuple(lines)) for b, lines in sources)
+        self.rules = list(_DEFAULT_RULES)
+        for base, lines in sorted(self.sources, key=lambda s: s[0].count('/')):  # stabile: cima prima
+            self.rules += _rules(lines, base=base)
+        self.rules += _rules(self.patterns)
 
     def fixed(self, rel):
         parts = PurePosixPath(rel).parts
         if not parts:
             return True
         low = [p.lower() for p in parts]
-        if '.git' in low or low[0] in (BACKUP_DIR, UPDATE_DIR):
+        if '.git' in low or low[0] in (BACKUP_DIR, UPDATE_DIR) or low[0].startswith(RESERVED_PREFIX):
             return True
         name = low[-1]
         if name == '.env' or name.startswith('.env.') or name.endswith(('.pem', '.key')):
@@ -384,8 +428,20 @@ class Exclusions:
 
     def _match(self, rel, is_dir):
         hit = False
-        for rx, neg, dir_only in self.rules:
-            if (is_dir or not dir_only) and rx.match(rel):
+        folded = None
+        for rx, neg, dir_only, base in self.rules:
+            if dir_only and not is_dir:
+                continue
+            sub = rel
+            if base:
+                if _ICASE:
+                    folded = folded or rel.casefold()
+                    if not folded.startswith(base.casefold()):
+                        continue
+                elif not rel.startswith(base):
+                    continue
+                sub = rel[len(base):]
+            if rx.match(sub):
                 hit = not neg
         return hit
 
@@ -408,6 +464,11 @@ class Exclusions:
     def keep(self, files):
         """Le sole voci non escluse di un elenco {percorso: impronta}."""
         return {k: v for k, v in files.items() if not self.excluded(k)}
+
+
+def _base(folder):
+    folder = (folder or '').replace('\\', '/').strip('/')
+    return folder + '/' if folder else ''
 
 
 _DEFAULT_EXCLUSIONS = Exclusions()
@@ -434,12 +495,14 @@ def file_hash(path):
         return None
 
 
-def scan(root, exclusions=None, cache=None):
+def scan(root, exclusions=None, cache=None, by_content=None):
     """Impronte dei file regolari della cartella (link simbolici ed esclusioni ignorati).
 
     `cache` (facoltativa) evita di rileggere i file con dimensione, date e inode invariati: un file di
     Drive solo online non viene scaricato a ogni controllo. Un file cambiato da meno di `RACY_NS`
     rispetto alla lettura non entra nella cache e viene sempre riletto (stessa regola di Git).
+    `by_content` (insieme facoltativo) riceve i percorsi presenti ma esclusi per il contenuto
+    (scorciatoie di Google Drive): non sono assenti, quindi non sono cancellazioni (V19).
     """
     ex = exclusions or _DEFAULT_EXCLUSIONS
     base = _fs(root)
@@ -467,8 +530,12 @@ def scan(root, exclusions=None, cache=None):
             if rel.lower().endswith(DRIVE_SHORTCUT_SUFFIXES):
                 try:
                     if os.path.getsize(full) <= SHORTCUT_MAX_BYTES and ex.shortcut(rel, _read(full)):
+                        if by_content is not None:
+                            by_content.add(rel)
                         continue
                 except OSError:
+                    if by_content is not None:
+                        by_content.add(rel)  # illeggibile ora: mai trattato come cancellato
                     continue
             out[rel] = h
     if cache is not None:
@@ -510,9 +577,14 @@ def _remove_empty_parents(root, rel):
 
 
 def _rmtree(path):
+    """Solo per cartelle dell'istanza (`tmp/storage`), mai nella cartella di progetto (V19)."""
     p = _fs(path)
     if os.path.lexists(p):
         shutil.rmtree(p, ignore_errors=False)
+
+
+def _hash_bytes(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 def parse_choice(text):
@@ -557,8 +629,11 @@ class Storage:
         self._last_scan = None
         self._reported = None
         self._hashes = {}  # prefiltro su dimensione/date: nessuna rilettura dei file invariati
-        self._repo_ignore = {}  # commit -> righe del .gitignore del repository
+        self._repo_ignore = {}  # commit -> [(cartella, righe)] dei .gitignore della storia
         self._ex = None  # esclusioni del giro in corso: le stesse per rilevare, preparare, applicare
+        self._snap = {}  # impronte dei percorsi cambiati trovati dall'ultimo `changes` (None = assente)
+        self._backup_retry_at = None  # dopo un errore del backup: prossimo tentativo (orologio del servizio)
+        self._backup_error = None
     # --- configurazione
     @property
     def cfg(self):
@@ -589,10 +664,6 @@ class Storage:
         return self.ctx.instance / 'tmp' / 'storage'
 
     @property
-    def staging(self):
-        return self.project_dir / UPDATE_DIR
-
-    @property
     def backup_dir(self):
         return self.project_dir / BACKUP_DIR
 
@@ -617,31 +688,58 @@ class Storage:
         return (_key(rel.as_posix()),)
 
     def exclusions(self, commit=None):
-        """Insieme unico di esclusioni: predefiniti, `.gitignore` del repository (al commit dato) e della
-        cartella, `storage.ignore`. Lo stesso oggetto serve a rilevare, importare e aggiornare."""
-        patterns = list(self._repo_gitignore(commit)) if commit else []
-        try:
-            p = _fs(self.project_dir / '.gitignore')
-            if os.path.isfile(p) and not os.path.islink(p) and os.path.getsize(p) <= GITIGNORE_MAX_BYTES:
-                patterns += _read(p).decode('utf-8', 'replace').splitlines()
-        except OSError:
-            pass
-        patterns += list(self.cfg.get('ignore') or [])
-        return Exclusions(patterns, self.extra_excluded())
+        """Insieme unico di esclusioni: predefiniti, `.gitignore` della storia (al commit dato) e della
+        cartella, in cima e nelle sottocartelle, `storage.ignore`. Lo stesso oggetto serve a rilevare,
+        importare e aggiornare."""
+        sources = list(self._repo_gitignore(commit)) if commit else []
+        patterns = list(self.cfg.get('ignore') or [])
+        extra = self.extra_excluded()
+        sources += self._folder_gitignore(sources, patterns, extra)
+        return Exclusions(patterns, extra, sources)
+
+    def _folder_gitignore(self, sources, patterns, extra):
+        """I `.gitignore` della cartella (cima e sottocartelle). Non si entra nelle cartelle escluse."""
+        found = []
+        base = _fs(self.project_dir)
+        if not os.path.isdir(base):
+            return found
+        prune = None
+        for dirpath, dirnames, filenames in os.walk(base):
+            rel_dir = os.path.relpath(dirpath, base)
+            rel_dir = '' if rel_dir == '.' else _key(rel_dir) + '/'
+            if '.gitignore' in filenames:
+                lines = _read_gitignore(os.path.join(dirpath, '.gitignore'))
+                if lines is not None:
+                    found.append((rel_dir, lines))
+                    prune = None
+            if prune is None:
+                prune = Exclusions(patterns, extra, sources + found)
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
+                           and not prune.excluded(rel_dir + _key(d), True, parents=False)]
+        return found
 
     def _repo_gitignore(self, commit):
         if commit not in self._repo_ignore:
             d = self.ctx.pipeline.integration_dir(self.rid, self.branch)
-            lines = []
+            out = []
             if d.exists():
-                r = self.ctx.pipeline.git('_integration')._run_result(d, 'show', f'{commit}:.gitignore', check=False)
+                gi = self.ctx.pipeline.git('_integration')
+                r = gi._run_result(d, 'ls-tree', '-r', '-z', '--name-only', commit, check=False)
                 if r.returncode == 0 and not r.timed_out:
-                    lines = r.stdout.splitlines()
-            self._repo_ignore = {commit: lines}  # solo l'ultimo: la testa cambia raramente
+                    for name in r.stdout.split('\0'):
+                        if name != '.gitignore' and not name.endswith('/.gitignore'):
+                            continue
+                        folder = name[:-len('.gitignore')]
+                        if folder and _DEFAULT_EXCLUSIONS.fixed(folder.rstrip('/')):
+                            continue
+                        s = gi._run_result(d, 'show', f'{commit}:{name}', check=False)
+                        if s.returncode == 0 and not s.timed_out:
+                            out.append((_key(folder), s.stdout.splitlines()))
+            self._repo_ignore = {commit: out}  # solo l'ultimo: la testa cambia raramente
         return self._repo_ignore[commit]
 
-    def scan(self, ex):
-        return scan(self.project_dir, ex, self._hashes)
+    def scan(self, ex, by_content=None):
+        return scan(self.project_dir, ex, self._hashes, by_content)
 
     def available(self):
         return os.path.isdir(_fs(self.project_dir))
@@ -681,7 +779,7 @@ class Storage:
             raise StorageError('The project folder must not be the instance folder or inside it. '
                                'Choose another folder in storage.project_dir.')
         if self.work.exists():
-            _rmtree(self.work)  # residui di un'operazione interrotta: solo file del motore
+            _rmtree(self.work)  # residui di un'operazione interrotta: cartella dell'istanza, solo file del motore
         st = self.load()
         used = st.get('project_dir') == str(self.project_dir) and (st.get('exported') or {}).get('commit')
         if used and not self.available():
@@ -696,7 +794,7 @@ class Storage:
         if st.get('project_dir') not in (None, str(self.project_dir)):
             # Cartella cambiata: nessuna impronta valida, ogni file presente va confrontato da capo.
             self.ctx.log.warn('STORAGE', f'Project folder changed to {self.project_dir}', event='storage_ready')
-            st.update(exported={'commit': None, 'files': {}}, changes=None, decision=None)
+            st.update(exported={'commit': None, 'files': {}}, changes=None, decision=None, stagings={})
             if (st.get('journal') or {}).get('op') == 'export':
                 st['journal'] = None
         st['project_dir'] = str(self.project_dir)
@@ -723,9 +821,12 @@ class Storage:
         g.run(work, 'symbolic-ref', 'HEAD', f'refs/heads/{self.branch}')
         files = {}
         # Stesse esclusioni del rilevamento: file di sistema, temporanei, .gitignore e storage.ignore restano fuori.
-        for rel in sorted(scan(self.project_dir, self.exclusions())):
+        ex = self.exclusions()
+        for rel in sorted(scan(self.project_dir, ex)):
             data = _read(self.project_dir / rel)
-            files[rel] = hashlib.sha256(data).hexdigest()
+            if ex.shortcut(rel, data):
+                continue  # diventato una scorciatoia dopo l'elenco: mai nella storia
+            files[rel] = _hash_bytes(data)
             _write(work / rel, data)
         g.run(work, *GIT_OPTS, 'add', '-A', '-f')
         g.run(work, *GIT_OPTS, 'commit', '-q', '--allow-empty', '--no-verify', '-m',
@@ -741,6 +842,8 @@ class Storage:
                   changes=None, decision=None, imported_at=iso(self.ctx.clock.now()))
         self.save(st)
         self.origin.parent.mkdir(parents=True, exist_ok=True)
+        if self.origin.is_dir() and not any(self.origin.iterdir()):
+            self.origin.rmdir()  # cartella vuota lasciata da un tentativo precedente (dentro l'istanza)
         _replace(str(bare), str(self.origin))
         _rmtree(self.work)
         self.ctx.log.info('STORAGE', f'{len(files)} files of {self.project_dir} imported as {sha[:12]}',
@@ -803,6 +906,10 @@ class Storage:
         if (st.get('journal') or {}).get('op') == 'export':
             self._apply(st, recovered=True)
             st = self.load()
+        self._cleanup_stagings(st)
+        # Il backup si recupera da sé, indipendentemente da aggiornamenti, domande e scelte (V19).
+        self._backup_if_due()
+        st = self.load()
         if st.get('decision'):
             return self._execute(st)
         if self._question(st):
@@ -827,29 +934,37 @@ class Storage:
             # Alcuni file non erano stati scritti (errore del motore, non dell'utente): nuovo tentativo.
         ex = self._ex = self.exclusions(target)
         d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
-        new = self._stage(d, target, ex)
+        name, new = self._stage(d, target, ex, st)
         changes = self.changes(st, new)
         if changes:
-            _rmtree(self.staging)
+            self._cleanup_stage(st, name)
             self._ask(st, changes)
             return
         st['journal'] = {'op': 'export', 'commit': target, 'old': st['exported']['files'], 'new': new,
-                         'started': iso(self.ctx.clock.now())}
+                         'staging': name, 'started': iso(self.ctx.clock.now())}
+        st['stagings'][name]['old'] = st['exported']['files']
         self.save(st)
         self._apply(st, ex=ex)
 
     def changes(self, st, target_files=None):
         """Percorsi diversi dall'ultima esportazione (e, se data, dalla versione di destinazione).
 
-        I file esclusi non contano mai: né quelli presenti nella cartella né quelli esportati in passato."""
+        I file esclusi non contano mai: né quelli presenti nella cartella né quelli esportati in passato.
+        Un file escluso per il contenuto (scorciatoia di Drive) è presente, non cancellato (V19).
+        Le impronte trovate restano in `self._snap` (None = assente): la domanda le conserva."""
         ex = self._ex or self.exclusions(st['exported']['commit'])  # insieme del giro in corso
         old = ex.keep(st['exported']['files'])
-        cur = self.scan(ex)
-        out = []
+        by_content = set()
+        cur = self.scan(ex, by_content)
+        out, snap = [], {}
         for rel in sorted(set(cur) | set(old)):
+            if rel in by_content:
+                continue
             h = cur.get(rel)
             if h != old.get(rel) and (target_files is None or h != target_files.get(rel)):
                 out.append(rel)
+                snap[rel] = h
+        self._snap = snap
         return out
 
     def _question(self, st):
@@ -865,10 +980,16 @@ class Storage:
 
     def _ask(self, st, paths, reason='changed', shown=None):
         """Domanda con tre scelte. Fatto, avviso e scelte precedono l'elenco dei file, che si accorcia:
-        `ork questions` e le notifiche mostrano solo l'inizio del testo."""
+        `ork questions` e le notifiche mostrano solo l'inizio del testo.
+
+        Con la domanda si conserva la fotografia completa dei percorsi e delle impronte mostrati: la
+        risposta vale solo per quella (V19)."""
         fact, label, recommendation = {
             'changed': ('Files in the project folder were changed by hand. Nothing was overwritten.', 'Files',
                         'Choose 1 if you made these changes on purpose.'),
+            'changed_again': ('Files in the project folder changed again after your answer, so nothing was done. '
+                              'Nothing was overwritten. Please choose again.', 'Files',
+                              'Choose 1 if you made these changes on purpose.'),
             'conflict': ('Your changes in the project folder could not be combined with the latest approved version: '
                          'both changed the same parts. Nothing was overwritten.', 'Files you changed',
                          'Choose 2 to continue with the approved version. A copy of your changes is kept, so you '
@@ -877,6 +998,7 @@ class Storage:
                      'folders. Nothing was overwritten. Rename that folder before choosing 1.', 'Files in that folder',
                      'Rename the folder that contains these files, then choose 1.'),
         }[reason]
+        files = {p: self._snap[p] if p in self._snap else _present_hash(self.project_dir / p) for p in paths}
         missing = [p for p in paths if file_hash(self.project_dir / p) is None]
         total = len(st['exported']['files'])
         if missing and len(missing) >= max(3, (total + 1) // 2):
@@ -902,7 +1024,10 @@ class Storage:
             category='technical')
         q['storage'] = self.rid
         self.ctx.questions.save()
-        st['changes'] = {'question': q['id'], 'paths': paths[:500], 'since': iso(self.ctx.clock.now())}
+        st['changes'] = {'question': q['id'], 'paths': paths[:500], 'files': files,
+                         'since': iso(self.ctx.clock.now())}
+        if reason == 'link':
+            st['changes']['rename'] = list(shown)  # file da spostare con la cartella da rinominare
         self.save(st)
         if new:
             line = problem.replace('\n', ' ')
@@ -911,85 +1036,87 @@ class Storage:
         return q
 
     # --- copia nella cartella
-    def _stage(self, d, commit, ex=None):
-        """Copia completa della versione in .orchestrator-update; restituisce le impronte.
+    @staticmethod
+    def _members(tf, ex):
+        for m in tf:
+            rel = m.name
+            if (not m.isreg() or rel.startswith('/') or '..' in PurePosixPath(rel).parts
+                    or (os.name == 'nt' and ':' in rel)):
+                continue
+            rel = _key(rel)
+            if not ex.excluded(rel):
+                yield m, rel
 
-        I file esclusi (stesso insieme del rilevamento) non vengono preparati, quindi mai scritti."""
-        ex = ex or self.exclusions(commit)
+    def _stage(self, d, commit, ex, st):
+        """Copia completa della versione in una cartella univoca `.orchestrator-update-<codice>/new/`.
+
+        La cartella è registrata nello stato con l'impronta di ogni file PRIMA di essere creata, ed è
+        creata in esclusiva: una cartella omonima non creata dal motore non viene mai toccata. I file
+        esclusi (stesso insieme del rilevamento) non vengono preparati, quindi mai scritti.
+        Restituisce (nome della cartella, impronte)."""
         g = self.ctx.pipeline.git('_integration')
-        _rmtree(self.staging)
-        self.require_folder()
-        os.mkdir(_fs(self.staging))  # mai ricreare la cartella di progetto se nel frattempo è sparita
         self.work.mkdir(parents=True, exist_ok=True)
         tar = self.work / 'export.tar'
         g.run(d, *GIT_OPTS, 'archive', '--format=tar', '-o', str(tar), commit)
         files = {}
         with tarfile.open(tar, encoding='utf-8') as tf:
-            for m in tf:
-                rel = m.name
-                if (not m.isreg() or rel.startswith('/') or '..' in PurePosixPath(rel).parts
-                        or (os.name == 'nt' and ':' in rel)):
-                    continue
-                rel = _key(rel)
-                if ex.excluded(rel):
-                    continue
+            for m, rel in self._members(tf, ex):
                 data = tf.extractfile(m).read()
-                if ex.shortcut(rel, data):
-                    continue
-                _write(self.staging / rel, data, m.mode & 0o111)
-                files[rel] = hashlib.sha256(data).hexdigest()
+                if not ex.shortcut(rel, data):
+                    files[rel] = _hash_bytes(data)
+        self.require_folder()  # mai ricreare la cartella di progetto se nel frattempo è sparita
+        name = f'{UPDATE_DIR}-{_token()}'
+        st.setdefault('stagings', {})[name] = {'commit': commit, 'new': files, 'old': {}}
+        self.save(st)
+        try:
+            os.mkdir(_fs(self.project_dir / name))
+        except FileExistsError:
+            st['stagings'].pop(name, None)
+            self.save(st)
+            raise StorageError(f'{name} already exists in the project folder and was not made by Orchestrator. '
+                               'Nothing was removed. Orchestrator will try again with another name.')
+        root = self.project_dir / name / 'new'
+        with tarfile.open(tar, encoding='utf-8') as tf:
+            for m, rel in self._members(tf, ex):
+                if rel in files:
+                    try:
+                        _write(root / rel, tf.extractfile(m).read(), m.mode & 0o111, exclusive=True)
+                    except FileExistsError:
+                        pass  # nomi che differiscono solo per maiuscole: quel file non si scrive (errore dopo)
         tar.unlink()
-        return files
+        return name, files
 
     def _apply(self, st, recovered=False, discard=None, ex=None):
         j = st['journal']
         ex = ex or self.exclusions(j['commit'])
-        if recovered:
+        name = j.get('staging')
+        if recovered and name not in (st.get('stagings') or {}):
+            # Journal della V05 (cartella fissa) o copia non registrata: nuova copia univoca. La vecchia
+            # cartella fissa perde solo i file identici a quelli preparati allora dal motore.
             d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
-            staged = self._stage(d, j['commit'], ex)
-            if staged != j['new']:
-                # Esclusioni cambiate fra interruzione e ripresa: vale la copia appena preparata. Ogni file
-                # viene comunque sostituito solo se ha l'impronta vecchia o già quella nuova.
-                j['new'] = staged
-                self.save(st)
+            if not name:
+                legacy = dict(j['new'])
+                self._cleanup_dir(self.project_dir / UPDATE_DIR, lambda rel, h: h == legacy.get(rel), move=False)
+            name, staged = self._stage(d, j['commit'], ex, st)
+            j.update(new=staged, staging=name)
+            st['stagings'][name]['old'] = j['old']
+            self.save(st)
         self.require_folder()
+        stage = self.project_dir / name
         old, new = j['old'], j['new']
         skipped = []
         failed = {}  # errori di scrittura del motore: non sono modifiche dell'utente
-        for rel in sorted(new):
-            dest = self.project_dir / rel
-            cur = file_hash(dest)
-            if cur == new[rel]:
-                continue
-            if cur != old.get(rel):
-                skipped.append(rel)  # modificato a mano durante l'aggiornamento: mai sovrascritto
-                continue
-            try:
-                os.makedirs(os.path.dirname(_fs(dest)), exist_ok=True)
-                _replace(_fs(self.staging / rel), _fs(dest))
-            except PermissionError as err:
-                raise StorageBusy(f'{rel}: {err}')
-            except OSError as err:
-                failed[rel] = err
-        for rel in sorted(set(old) - set(new)):
+        for rel in sorted(set(new) | set(old)):
             if ex.excluded(rel):
-                continue  # ora escluso: resta nella cartella, mai cancellato
-            dest = self.project_dir / rel
-            cur = file_hash(dest)
-            if cur is None:
-                continue
-            if cur != old[rel]:
-                skipped.append(rel)
-                continue
+                continue  # ora escluso: resta nella cartella com'è, mai scritto, spostato o cancellato
             try:
-                os.unlink(_fs(dest))
+                if self._place(rel, old.get(rel), new.get(rel), stage) == 'skipped':
+                    skipped.append(rel)  # modificato a mano durante l'aggiornamento: mai sovrascritto
             except PermissionError as err:
                 raise StorageBusy(f'{rel}: {err}')
             except OSError as err:
                 failed[rel] = err
-                continue
-            _remove_empty_parents(self.project_dir, rel)
-        files = dict(new)
+        files = {k: v for k, v in new.items() if not ex.excluded(k)}
         for rel in failed:
             # La cartella ha ancora la versione precedente: l'impronta registrata resta quella.
             if rel in old:
@@ -1004,7 +1131,7 @@ class Storage:
         if skipped:
             st['rescan'] = True
         self.save(st)
-        _rmtree(self.staging)
+        self._cleanup_stage(st, name)
         if failed:
             first = sorted(failed)[0]
             raise StorageError(
@@ -1018,34 +1145,236 @@ class Storage:
                               event='storage_recovered', sha=sha)
         else:
             self.ctx.log.info('STORAGE', f'{self.project_dir} updated to {sha[:12]}', event='storage_updated', sha=sha)
+        self._backup_if_due()
+
+    def _place(self, rel, prev, want, stage):
+        """Porta un percorso dalla versione `prev` alla versione `want` (None = da togliere).
+
+        Il file presente non viene mai sovrascritto né cancellato: si sposta atomicamente in
+        `<copia>/old/` e si verificano i byte spostati davvero; se non sono quelli scritti dal motore
+        (salvataggio arrivato un istante prima) tornano al loro posto. La nuova versione si pubblica
+        senza mai rimpiazzare un file arrivato nel frattempo. Idempotente: un'interruzione in qualsiasi
+        punto si riprende. Restituisce 'done' o 'skipped' (lasciato all'utente, nuova domanda dopo)."""
+        dest = self.project_dir / rel
+        parked = stage / 'old' / rel
+        incoming = stage / 'new' / rel
+        moved = os.path.lexists(_fs(parked))
+        if moved and file_hash(parked) != prev:
+            self._put_back(parked, dest, rel)  # byte dell'utente presi da uno spostamento interrotto
+            return 'skipped'
+        cur = file_hash(dest)
+        if want is not None and cur == want:
+            return 'done'
+        if moved and cur is not None:
+            return 'skipped'  # dopo lo spostamento è arrivato un file nuovo: è dell'utente
+        if not moved:
+            if want is None and cur is None:
+                return 'done'  # già tolto, anche dall'utente: niente da fare
+            if cur != prev:
+                return 'skipped'
+            if cur is None:
+                pass  # file nuovo: niente da spostare
+            elif self._shortcut_file(rel, dest):
+                return 'done'  # scorciatoia di Drive: esclusa per contenuto, mai spostata
+            else:
+                os.makedirs(os.path.dirname(_fs(parked)), exist_ok=True)
+                try:
+                    _replace(_fs(dest), _fs(parked))
+                except FileNotFoundError:
+                    return 'skipped'  # tolto a mano proprio ora
+                if file_hash(parked) != prev or self._shortcut_file(rel, parked):
+                    self._put_back(parked, dest, rel)  # salvato a mano proprio ora: vince l'utente
+                    return 'skipped'
+                moved = True
+        if want is None:
+            if moved:
+                _remove_empty_parents(self.project_dir, rel)
+            return 'done'
+        try:
+            os.makedirs(os.path.dirname(_fs(dest)), exist_ok=True)
+            if not os.path.lexists(_fs(incoming)):
+                raise FileNotFoundError(errno.ENOENT, 'the prepared copy is missing', str(incoming))
+            _replace(_fs(incoming), _fs(dest))
+        except FileExistsError:
+            return 'skipped'  # salvato a mano proprio ora: vince l'utente, la versione resta nella storia
+        except OSError:
+            if moved:
+                self._put_back(parked, dest, rel)  # la cartella conserva la versione precedente
+            raise
+        return 'done'
+
+    @staticmethod
+    def _shortcut_file(rel, path):
+        if not rel.lower().endswith(DRIVE_SHORTCUT_SUFFIXES):
+            return False
+        try:
+            return os.path.getsize(_fs(path)) <= SHORTCUT_MAX_BYTES and is_drive_shortcut(rel, _read(path))
+        except OSError:
+            return False
+
+    def _put_back(self, src, dest, rel):
+        """Riporta al suo posto un file spostato dal motore, senza rimpiazzare nulla; se il posto è
+        occupato lo conserva in `.orchestrator-backup/recovered/`."""
+        try:
+            os.makedirs(os.path.dirname(_fs(dest)), exist_ok=True)
+            _replace(_fs(src), _fs(dest))
+        except FileExistsError:
+            self._keep(src, rel)
+
+    def _keep(self, src, rel):
+        """Conserva (mai cancella) un file trovato dove il motore non se lo aspettava."""
+        base = self.backup_dir / RECOVERED_DIR / stamp(self.ctx.clock.now())
+        for attempt in range(2):
+            dst = (base if not attempt else base.with_name(f'{base.name}-{secrets.token_hex(3)}')) / rel
+            try:
+                os.makedirs(os.path.dirname(_fs(dst)), exist_ok=True)
+                _replace(_fs(src), _fs(dst))
+            except FileExistsError:
+                continue
+            self.ctx.log.warn('STORAGE', f'{rel} was kept in {dst}', event='storage_kept', path=str(dst))
+            return
+        raise StorageError(f'{rel} could not be kept aside; it was left where it is ({src})')
+
+    def _cleanup_dir(self, root, known, move=True):
+        """Svuota una cartella di lavoro del motore: si cancellano solo i file che `known(percorso,
+        impronta)` riconosce come scritti dal motore; gli altri si conservano (`move`) o restano dove sono.
+        Le cartelle si tolgono solo se vuote. Restituisce True se la cartella non esiste più."""
+        base = _fs(root)
+        if not os.path.lexists(base):
+            return True
+        if os.path.islink(base) or not os.path.isdir(base):
+            return False
+        for dirpath, dirnames, filenames in os.walk(base, topdown=False):
+            for f in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+                full = os.path.join(dirpath, f)
+                rel = _key(os.path.relpath(full, base))
+                try:
+                    h = file_hash(full)
+                    if h not in (None, OTHER) and known(rel, h):
+                        os.unlink(full)  # scritto dal motore e ancora identico all'inventario
+                    elif move:
+                        self._keep(full, f'{root.name}/{rel}')
+                except (OSError, StorageError) as err:
+                    self.ctx.log.warn('STORAGE', f'{root.name}/{rel}: {err}', event='storage_busy')
+            for dname in dirnames:
+                try:
+                    os.rmdir(os.path.join(dirpath, dname))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(base)
+        except OSError:
+            return False
+        return True
+
+    def _cleanup_stage(self, st, name):
+        rec = (st.get('stagings') or {}).get(name)
+        if rec is None:
+            return
+        new, old = rec.get('new') or {}, rec.get('old') or {}
+
+        def known(rel, h):
+            part, _, sub = rel.partition('/')
+            if part == 'new':
+                return h == new.get(sub)
+            return part == 'old' and h in (old.get(sub), new.get(sub))
+        if self._cleanup_dir(self.project_dir / name, known):
+            st['stagings'].pop(name, None)
+            self.save(st)
+
+    def _cleanup_stagings(self, st):
+        """Copie di lavoro rimaste da un'interruzione (non quella del journal in corso)."""
+        active = (st.get('journal') or {}).get('staging')
+        for name in list(st.get('stagings') or {}):
+            if name != active:
+                self._cleanup_stage(st, name)
+
+    # --- backup (solo gdrive)
+    def _backup_if_due(self):
+        """Backup della storia finché l'ultima versione non è in un bundle verificato (V19): dopo un
+        aggiornamento, un'importazione, un recupero o un errore precedente. Dopo un errore si riprova
+        a ogni controllo della cartella (`scan_seconds`)."""
+        if self.mode != 'gdrive' or not self.available():
+            return
+        want = (self.ctx.store.integration(self.rid, self.branch) or {}).get('head')
+        if not want or (self.load().get('backup') or {}).get('head') == want:
+            return
+        if self._backup_retry_at is not None and self.ctx.clock.now() < self._backup_retry_at:
+            return
         self._backup()
 
     def _backup(self):
         if self.mode != 'gdrive' or not self.available():
-            return
+            return False
+        now = self.ctx.clock.now()
+        st = self.load()
+        b = st.setdefault('backup', {})
+        b.setdefault('bundles', [])
         try:
-            _mkdirs(self.backup_dir)
             g = self.git()
-            head = g.run(self.origin, '--git-dir', str(self.origin), 'rev-parse', f'refs/heads/{self.branch}')
-            name = f'history-{stamp(self.ctx.clock.now())}-{head[:12]}.bundle'
-            tmp = self.backup_dir / (name + '.tmp')
-            g.run(self.origin, '--git-dir', str(self.origin), 'bundle', 'create', '-q', str(tmp), '--all')
-            _replace(_fs(tmp), _fs(self.backup_dir / name))
-            keep = self.cfg.get('backup_keep', DEFAULT_KEEP)
-            bundles = sorted(p for p in os.listdir(_fs(self.backup_dir))
-                             if p.startswith('history-') and p.endswith('.bundle'))
-            for old in bundles[:-keep]:
-                os.unlink(_fs(self.backup_dir / old))
-            for leftover in os.listdir(_fs(self.backup_dir)):
-                if leftover.startswith('history-') and leftover.endswith('.bundle.tmp') and leftover != name + '.tmp':
-                    os.unlink(_fs(self.backup_dir / leftover))
-            self.ctx.log.info('STORAGE', f'History backup {name}', event='storage_backup')
+            gd = ('--git-dir', str(self.origin))
+            head = g.run(self.origin, *gd, 'rev-parse', f'refs/heads/{self.branch}')
+            self.work.mkdir(parents=True, exist_ok=True)
+            tmp = self.work / 'history.bundle'
+            if tmp.exists():
+                tmp.unlink()  # cartella dell'istanza
+            g.run(self.origin, *gd, 'bundle', 'create', '-q', str(tmp), '--all')
+            g.run(self.origin, *gd, 'bundle', 'verify', '-q', str(tmp))
+            heads = g.run(self.origin, *gd, 'bundle', 'list-heads', str(tmp), f'refs/heads/{self.branch}')
+            if head not in heads.split():
+                raise StorageError('the backup does not contain the latest version')
+            _mkdirs(self.backup_dir)
+            self._drop_partial(st)
+            name = f'history-{stamp(now)}-{head[:12]}.bundle'
+            b['partial'] = f'{name}.partial-{secrets.token_hex(4)}'
+            self.save(st)  # registrato prima di crearlo: solo questo si cancella dopo un'interruzione
+            partial = self.backup_dir / b['partial']
+            sha = _copy_exclusive(_fs(tmp), _fs(partial))
+            try:
+                _replace(_fs(partial), _fs(self.backup_dir / name))
+            except FileExistsError:
+                name = f'history-{stamp(now)}-{head[:12]}-{secrets.token_hex(3)}.bundle'
+                _replace(_fs(partial), _fs(self.backup_dir / name))
+            b['bundles'].append({'name': name, 'sha256': sha})
+            b.update(partial=None, head=head, at=iso(now))
+            self.save(st)
+            tmp.unlink()
+            self._rotate(st)
         except (OrchestratorError, OSError) as ex:
-            self.ctx.log.warn('STORAGE', f'History backup failed: {ex}', event='storage_backup_failed')
+            self._backup_retry_at = now + self.cfg.get('scan_seconds', DEFAULT_SCAN_SECONDS)
+            if str(ex) != self._backup_error:
+                self._backup_error = str(ex)
+                self.ctx.log.warn('STORAGE', f'History backup failed: {ex}', event='storage_backup_failed')
+            return False
+        self._backup_retry_at = self._backup_error = None
+        self.ctx.log.info('STORAGE', f'History backup {name}', event='storage_backup')
+        return True
+
+    def _drop_partial(self, st):
+        b = st['backup']
+        if b.get('partial'):
+            p = _fs(self.backup_dir / b['partial'])
+            if os.path.lexists(p):
+                os.unlink(p)  # creato in esclusiva dal motore e registrato prima di crearlo
+            b['partial'] = None
+            self.save(st)
+
+    def _rotate(self, st):
+        """Restano gli ultimi `backup_keep` bundle creati dal motore; si cancella un bundle solo se è
+        nell'inventario e ha ancora l'impronta registrata. Gli altri file non si toccano."""
+        b = st['backup']
+        keep = self.cfg.get('backup_keep', DEFAULT_KEEP)
+        while len(b['bundles']) > keep:
+            old = b['bundles'].pop(0)
+            p = self.backup_dir / old['name']
+            if file_hash(p) == old.get('sha256'):
+                os.unlink(_fs(p))
+            self.save(st)
 
     # --- risposte
     def record_decision(self, q, choice, who):
-        """Registra la scelta (persistita): import e discard si eseguono nel ciclo, sotto il lock."""
+        """Registra la scelta (persistita): import e discard si eseguono nel ciclo, sotto il lock.
+        La scelta porta con sé la fotografia mostrata nella domanda: vale solo per quei file (V19)."""
         st = self.load()
         ch = st.get('changes') or {}
         if ch.get('question') != q['id'] or st.get('decision'):
@@ -1058,7 +1387,8 @@ class Storage:
             self.save(st)
             self.ctx.log.warn('STORAGE', f'Work paused by {who}; project folder left as it is', event='storage_pause')
             return
-        st['decision'] = {'choice': choice, 'by': who, 'question': q['id'], 'at': iso(self.ctx.clock.now())}
+        st['decision'] = {'choice': choice, 'by': who, 'question': q['id'], 'at': iso(self.ctx.clock.now()),
+                          'files': ch.get('files'), 'rename': ch.get('rename')}
         self.save(st)
 
     def _execute(self, st):
@@ -1067,40 +1397,81 @@ class Storage:
             return self._discard(st)
         return self._import(st)
 
-    def _discard(self, st):
-        d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
-        exported = st['exported']
-        ex = self.exclusions(exported['commit'])
-        if exported['commit'] is None:
-            staged = {}
-            _rmtree(self.staging)
-        else:
-            staged = self._stage(d, exported['commit'], ex)
-        self._ex = ex
-        changes = self.changes(st)  # i file esclusi non vengono mai spostati
-        aside = self.backup_dir / 'discarded' / stamp(self.ctx.clock.now())
-        for rel in changes:
-            src = self.project_dir / rel
-            if file_hash(src) not in (None, OTHER):
-                dst = aside / rel
-                os.makedirs(os.path.dirname(_fs(dst)), exist_ok=True)
-                try:
-                    _replace(_fs(src), _fs(dst))
-                except PermissionError as ex:
-                    raise StorageBusy(f'{rel}: {ex}')
-                _remove_empty_parents(self.project_dir, rel)
-        old = {k: v for k, v in exported['files'].items() if k not in changes}
-        st['journal'] = {'op': 'export', 'commit': exported['commit'], 'old': old, 'new': staged,
-                         'started': iso(self.ctx.clock.now())}
+    def _confirmed(self, st, changes):
+        """La cartella è ancora quella mostrata nella domanda? Stessi percorsi, stesse impronte."""
+        dec = st['decision']
+        shown = dec.get('files')
+        if shown is None:
+            # Scelta registrata prima della V19: si confrontano almeno i percorsi elencati.
+            paths = (st.get('changes') or {}).get('paths')
+            return paths is not None and len(paths) < 500 and sorted(paths) == list(changes)
+        aside = dec.get('aside')
+        now = {p: self._snap.get(p) if p in changes else _present_hash(self.project_dir / p)
+               for p in set(changes) | set(shown)}
+        if all(h == shown.get(p) or (aside and h is None and shown.get(p) is not None
+                                     and file_hash(Path(aside) / p) == shown[p])  # già messo da parte
+               for p, h in now.items()):
+            return True
+        rename = set(dec.get('rename') or ())
+        if rename:
+            # La domanda chiedeva di rinominare una cartella: valgono gli stessi contenuti con nuovi nomi,
+            # tutto il resto deve essere identico a quanto mostrato.
+            same = {p: h for p, h in shown.items() if p not in rename}
+            if all(now.get(p, _present_hash(self.project_dir / p)) == h for p, h in same.items()):
+                before = sorted(h for p, h in shown.items() if p in rename and h is not None)
+                after = sorted(h for p, h in now.items() if p not in same and p not in rename and h is not None)
+                return before == after and not any(now.get(p) for p in rename)
+        return False
+
+    def _drop_decision(self, st):
         st['decision'] = None
         st['changes'] = None
         self.save(st)
-        if exported['commit'] is None:
-            st['journal'] = None
+
+    def _discard(self, st):
+        d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
+        exported = st['exported']
+        ex = self._ex = self.exclusions(exported['commit'])
+        changes = self.changes(st)  # i file esclusi non vengono mai spostati
+        dec = st['decision']
+        if not self._confirmed(st, changes):
+            return self._ask_again(st, changes, 'changed_again')
+        shown = dec.get('files') or dict(self._snap)
+        if not dec.get('aside'):
+            # Registrato prima di spostare: una ripresa riconosce i file già messi da parte.
+            dec['aside'] = str(self.backup_dir / 'discarded' / stamp(self.ctx.clock.now()))
             self.save(st)
-            _rmtree(self.staging)
+        aside = Path(dec['aside'])
+        for rel in changes:
+            want = shown.get(rel)
+            if want is None or self._snap.get(rel) is None:
+                continue  # cancellato a mano, o già messo da parte prima di un'interruzione
+            src, dst = self.project_dir / rel, aside / rel
+            os.makedirs(os.path.dirname(_fs(dst)), exist_ok=True)
+            try:
+                _replace(_fs(src), _fs(dst))
+            except PermissionError as err:
+                raise StorageBusy(f'{rel}: {err}')
+            except FileNotFoundError:
+                continue
+            if file_hash(dst) != want:
+                # Salvato di nuovo fra il controllo e lo spostamento: torna al suo posto, nuova domanda dopo.
+                self._put_back(dst, src, rel)
+                continue
+            _remove_empty_parents(self.project_dir, rel)
+        old = {k: v for k, v in exported['files'].items() if k not in changes}
+        if exported['commit'] is None:
+            self._drop_decision(st)
             self.ctx.log.warn('STORAGE', f'Changes set aside in {aside}', event='storage_discard')
             return
+        name, staged = self._stage(d, exported['commit'], ex, st)
+        st['journal'] = {'op': 'export', 'commit': exported['commit'], 'old': old, 'new': staged,
+                         'staging': name, 'started': iso(self.ctx.clock.now())}
+        st['stagings'][name]['old'] = old
+        st['decision'] = None
+        st['changes'] = None
+        st['rescan'] = True
+        self.save(st)
         self._apply(st, discard=aside, ex=ex)
 
     def _import(self, st):
@@ -1117,6 +1488,10 @@ class Storage:
         base = exported['commit'] or head
         ex = self._ex = self.exclusions(head)
         changes = self.changes(st)  # nessun file escluso entra mai nella storia
+        if not self._confirmed(st, changes):
+            return self._ask_again(st, changes, 'changed_again')
+        if not changes:
+            return self._drop_decision(st)
         who = st['decision']['by']
         # I collegamenti della storia non arrivano nella cartella: un file dell'utente può averne il nome.
         # Si leggono da Git: su Windows il checkout può crearli come file normali.
@@ -1132,22 +1507,33 @@ class Storage:
         gi.run(self.work, 'clone', '-q', '--no-checkout', str(d), str(repo))
         gi.run(repo, *GIT_OPTS, 'checkout', '-q', '--detach', base)
         files = ex.keep(exported['files'])
+        snap = dict(self._snap)
         for rel in changes:
-            h = file_hash(self.project_dir / rel)
+            want = snap.get(rel)
             target = repo / rel
-            if h in (None, OTHER):
+            # Si rileggono i byte: entra nella storia solo ciò che è stato mostrato nella domanda (V19).
+            try:
+                data = None if want is None else _read(self.project_dir / rel)
+            except PermissionError as err:
+                raise StorageBusy(f'{rel}: {err}')
+            except OSError:
+                data = b''  # sparito o non più un file: cambiato dopo la risposta
+            now = _present_hash(self.project_dir / rel) if data is None else _hash_bytes(data)
+            if now != want or (data is not None and ex.shortcut(rel, data)):
+                _rmtree(self.work)
+                return self._ask_again(st, self.changes(st), 'changed_again')
+            if want is None:
                 files.pop(rel, None)
                 if os.path.lexists(_fs(target)):
                     os.unlink(_fs(target))
             else:
-                data = _read(self.project_dir / rel)
                 link = links.get(_link_key(rel))
                 if link is not None:
                     # Il file dell'utente prende il posto del collegamento, mai della sua destinazione.
                     gi.run(repo, 'update-index', '--force-remove', '--', link)
                     os.unlink(_fs(repo / link))
                 _write(target, data)
-                files[rel] = hashlib.sha256(data).hexdigest()
+                files[rel] = want
         gi.run(repo, *GIT_OPTS, 'add', '-A', '-f')
         if gi.rc(repo, 'diff', '--cached', '--quiet') != 0:
             gi.run(repo, *GIT_OPTS, 'commit', '-q', '--no-verify', '-m', 'Changes made in the project folder',
@@ -1176,9 +1562,14 @@ class Storage:
         st['decision'] = None
         st['changes'] = None
         self.save(st)
+        if not changes:
+            return  # la cartella è tornata come la versione approvata: niente da chiedere
         self._ask(st, changes, reason, shown)
         if reason == 'link':
             self.ctx.log.warn('STORAGE', 'Import not possible: link', event='storage_link')
+        elif reason == 'changed_again':
+            self.ctx.log.warn('STORAGE', 'The project folder changed after the answer; asked again',
+                              event='storage_recheck')
         else:
             self.ctx.log.warn('STORAGE', f'Import not possible: {reason}', event='storage_conflict')
 
@@ -1210,10 +1601,33 @@ class Storage:
             _rmtree(self.work)
         self.ctx.log.info('STORAGE', f"Project folder changes saved as {j['merge'][:12]}", event='storage_import',
                           sha=j['merge'])
+        self._backup_if_due()  # anche un'importazione (o il suo recupero) entra nel backup
 
     def resumed(self):
         """Dopo un resume: nuovo controllo immediato della cartella."""
         self._last_scan = None
+
+
+def _token():
+    """Codice casuale del nome della cartella di lavoro (i test simulano qui una collisione)."""
+    return secrets.token_hex(6)
+
+
+def _present_hash(path):
+    """Impronta come la vede `scan`: None se assente o non è un file regolare."""
+    h = file_hash(path)
+    return None if h == OTHER else h
+
+
+def _read_gitignore(path):
+    """Righe di un `.gitignore` della cartella; None se non è un file normale o è troppo grande."""
+    p = _fs(path)
+    try:
+        if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > GITIGNORE_MAX_BYTES:
+            return None
+        return _read(p).decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return None
 
 
 def _mkdirs(path):
@@ -1225,10 +1639,10 @@ def _read(path):
         return f.read()
 
 
-def _write(path, data, executable=False):
+def _write(path, data, executable=False, exclusive=False):
     p = _fs(path)
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, 'wb') as f:
+    with open(p, 'xb' if exclusive else 'wb') as f:
         f.write(data)
     if executable and os.name != 'nt':
         os.chmod(p, 0o755)
