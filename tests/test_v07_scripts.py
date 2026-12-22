@@ -141,8 +141,10 @@ class InstallCmd(unittest.TestCase):
         run = next(i for i, line in enumerate(self.lines) if line.startswith('winget install Python.Python.3.12'))
         self.assertLess(ask, run)
         between = self.lines[ask + 1:run]
-        self.assertIn('if /i "%ANSWER%"=="n" goto page', between)
-        self.assertIn('if /i "%ANSWER%"=="no" goto page', between)
+        # V25 (V4RC12-X10): the whole answer is compared with delayed expansion, then the choice decides.
+        self.assertIn('if /i "!ANSWER!"=="n" set "CHOICE=no"', between)
+        self.assertIn('if /i "!ANSWER!"=="no" set "CHOICE=no"', between)
+        self.assertIn('if "%CHOICE%"=="no" goto page', between)
 
     def test_checks_version_opens_page_and_passes_arguments(self):
         self.assertIn('sys.version_info < (3, 10)', self.text)

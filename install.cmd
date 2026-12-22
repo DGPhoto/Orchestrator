@@ -31,15 +31,21 @@ where winget >nul 2>nul || goto page
 echo.
 echo Python can be installed now with: winget install Python.Python.3.12
 rem Only an explicit y or yes runs winget. No answer (end of input) means no; anything else asks again.
+rem The whole answer is compared as typed: with delayed expansion (!ANSWER!) quotes or other signs in it
+rem are never part of the command, and nothing is removed from it before the comparison.
 :ask
 set "ANSWER="
+set "CHOICE="
 set /p "ANSWER=Install Python 3.12 now? [y/n] "
 if not defined ANSWER goto page
-set "ANSWER=%ANSWER:"=%"
-if /i "%ANSWER%"=="n" goto page
-if /i "%ANSWER%"=="no" goto page
-if /i "%ANSWER%"=="y" goto winget
-if /i "%ANSWER%"=="yes" goto winget
+setlocal EnableDelayedExpansion
+if /i "!ANSWER!"=="n" set "CHOICE=no"
+if /i "!ANSWER!"=="no" set "CHOICE=no"
+if /i "!ANSWER!"=="y" set "CHOICE=yes"
+if /i "!ANSWER!"=="yes" set "CHOICE=yes"
+endlocal & set "CHOICE=%CHOICE%"
+if "%CHOICE%"=="no" goto page
+if "%CHOICE%"=="yes" goto winget
 echo Please type y (yes) or n (no).
 goto ask
 

@@ -325,7 +325,9 @@ def target_kind(c, target):
         return 'foreign'
     if (target / MANIFEST).is_file():
         return 'update'
-    return 'new' if not any(target.iterdir()) else 'foreign'
+    # The installation lock file alone (left by a start of an engine removed meanwhile, or ours while
+    # the installation holds it) does not make the folder someone else's.
+    return 'new' if not any(p.name != INSTALL_LOCK for p in target.iterdir()) else 'foreign'
 
 
 def project_folders(c, target):
@@ -384,19 +386,28 @@ def check_overlap(target, names, projects, action):
 class InstallLock:
     """Only one installation, update or removal at a time in an engine folder, and none while an engine
     runs from it: every engine start (``ork start``, ``start``, ``supervise``, any ``--instance``) holds a
-    use of the installation, registered under this same lock (``orchestrator.core.util``)."""
+    use of the installation, registered under this same lock (``orchestrator.core.util``).
 
-    def __init__(self, target, action='installation'):
+    V25: it is held for everything that reads or changes the installation (state, files, icons, command
+    list, settings, manifest), also on the first creation of the folder (``create``); its file is removed
+    only while still held (``release_removing``), so two holders can never exist at once."""
+
+    def __init__(self, target, action='installation', create=False):
         self.target = target
         self.path = target / INSTALL_LOCK
         self.action = action
+        self.create = create
+        self.created = False
         self.lock = None
 
     def __enter__(self):
         from orchestrator.core.util import acquire_stable, installation_users
+        if self.create and not self.target.exists():
+            self.target.mkdir(parents=True)
+            self.created = True
         if not self.path.parent.is_dir():
-            return self
-        lock = acquire_stable(self.path)
+            return self                                 # removal of a folder that is not there: no manifest
+        lock = acquire_stable(self.path, make_parent=False)
         if lock is None:
             raise Refused('Another installation, update or removal of Orchestrator is running in {}, or an '
                           'engine is starting from it. Wait until it ends, then try again.'
@@ -416,12 +427,9 @@ class InstallLock:
 
     def __exit__(self, *exc):
         if self.lock is not None:
-            self.lock.release()
-            self.lock = None
-            try:
-                self.path.unlink()
-            except OSError:
-                pass
+            from orchestrator.core.util import release_removing
+            lock, self.lock = self.lock, None
+            release_removing(lock)
         return False
 
 
@@ -1228,20 +1236,39 @@ def install(s):
     version = _engine_version(c)
     s.say('Orchestrator {} installation'.format(version))
     target = choose_target(s)
-    kind = target_kind(c, target)
+    check_target(c, target_kind(c, target), target)     # a first look, before creating anything
+    # V25 (V4RC13-X02): the state is read, checked and changed under the installation lock, from the first
+    # creation of the folder to the last write of the manifest; only the later steps that start other
+    # programs (git, AI assistants, ork doctor, first project) run after it.
+    lock = InstallLock(target, create=True)
+    try:
+        with lock:
+            kind = target_kind(c, target)
+            check_target(c, kind, target)
+            previous = read_manifest(target) or {}
+            names = managed_names(kind, previous)
+            with ProjectsHeld(c, target, 'installation', check=kind != 'new'):
+                check_overlap(target, names, project_folders(c, target), 'installation')
+                if kind == 'update':
+                    confirm_replacing(s, target, names, previous)
+                manifest = install_files(s, target, kind, previous, version)
+                finish_install(s, target, manifest, previous)
+    except BaseException:
+        if lock.created:                                # nothing was installed: no empty folder left
+            try:
+                target.rmdir()
+            except OSError:
+                pass
+        raise
+    return after_install(s, target, manifest)
+
+
+def check_target(c, kind, target):
     if kind == 'foreign':
         raise Refused('The folder {} already has other files. Choose a new or empty folder with --target, '
                       'or the folder of an existing Orchestrator installation.'.format(target))
     if kind != 'same' and _inside(target, c.source.resolve()):
         raise Refused('Choose a folder outside the downloaded files ({}).'.format(c.source))
-    previous = read_manifest(target) or {}
-    names = managed_names(kind, previous)
-    with InstallLock(target), ProjectsHeld(c, target, 'installation', check=kind != 'new'):
-        check_overlap(target, names, project_folders(c, target), 'installation')
-        if kind == 'update':
-            confirm_replacing(s, target, names, previous)
-        manifest = install_files(s, target, kind, previous, version)
-    return finish_install(s, target, manifest, previous)
 
 
 def managed_names(kind, previous):
@@ -1308,6 +1335,7 @@ def wants_shortcuts(s, previous):
 
 
 def finish_install(s, target, manifest, previous):
+    """Icons, command list and manifest: under the installation lock (V25)."""
     c = s.c
     s.step('Icons')
     if s.opts.no_shortcuts:
@@ -1338,6 +1366,11 @@ def finish_install(s, target, manifest, previous):
         s.say('Not changed. You can always use: ' + str(target / launcher_name(c)))
     write_manifest(target, manifest)
 
+
+def after_install(s, target, manifest):
+    """The steps that start other programs, after the installation lock is given back: ``ork doctor`` and
+    the first project are engine starts of this installation."""
+    c = s.c
     ensure_git(s)
     guide_agents(s)
 
@@ -1374,42 +1407,19 @@ def uninstall(s):
     else:
         saved = _load_settings(c).get('engine_dir')
         target = _resolve(saved if isinstance(saved, str) and saved.strip() else default_target(c))
-    manifest = read_manifest(target)
-    if manifest is None:
+    if read_manifest(target) is None:                   # a first look, the real one is under the lock
         raise Refused('No Orchestrator installation was found in {}. Give its folder with --target FOLDER.'
                       .format(target))
-    projects = project_folders(c, target)
-    in_place = manifest.get('in_place') is True
-    # Installed in the downloaded folder itself: only what the installation added goes away.
-    names = set(ROOT_LAUNCHERS) | {PYTHON_FILE}
-    if not in_place:
-        names |= set(_names(manifest.get('items'))) | set(ENGINE_ITEMS)
-    inventory = read_inventory(manifest)
-    kept = None
-    with InstallLock(target, 'removal'), ProjectsHeld(c, target, 'removal'):
-        check_overlap(target, names, projects, 'removal')
-        s.say('This removes Orchestrator from {}, its icons and its entry in your command list (PATH).'
-              .format(target))
-        s.say('Your projects are kept.')
-        changed, added = foreign_files(target, names, inventory or {})
-        describe_foreign(s, changed, added, inventory is None, target / KEPT)
-        if not s.confirm('Remove Orchestrator now?'):
-            s.say('Nothing was removed.')
-            return 1
-        remove_shortcuts(s, target, manifest)
-        if manifest.get('path'):
-            remove_from_path(s, target, manifest)
-        try:
-            kept = retire(c, target, names, inventory or {})
-        except OSError as ex:
-            s.say('Could not remove every file of Orchestrator: {}'.format(ex), 'WARN')
-    try:
-        (target / MANIFEST).unlink()
-    except OSError:
-        pass
-    settings = _load_settings(c)
-    if settings.pop('engine_dir', None) is not None:
-        _save_settings(c, settings)
+    with InstallLock(target, 'removal'):
+        # V25 (V4RC13-X02): read, checked and changed under the lock, up to the manifest and the settings.
+        manifest = read_manifest(target)
+        if manifest is None:
+            raise Refused('No Orchestrator installation was found in {}. Give its folder with --target FOLDER.'
+                          .format(target))
+        result = remove_installation(s, target, manifest)
+    if result is None:
+        return 1
+    kept, projects, in_place = result
     try:
         target.rmdir()                           # only if nothing else is left
     except OSError:
@@ -1430,6 +1440,44 @@ def uninstall(s):
               'need it.'.format(target / 'instances'))
     s.say('Your project folders with your programs were not touched.')
     return 0
+
+
+def remove_installation(s, target, manifest):
+    """The removal itself, under the installation lock. None if the person said no."""
+    c = s.c
+    projects = project_folders(c, target)
+    in_place = manifest.get('in_place') is True
+    # Installed in the downloaded folder itself: only what the installation added goes away.
+    names = set(ROOT_LAUNCHERS) | {PYTHON_FILE}
+    if not in_place:
+        names |= set(_names(manifest.get('items'))) | set(ENGINE_ITEMS)
+    inventory = read_inventory(manifest)
+    kept = None
+    with ProjectsHeld(c, target, 'removal'):
+        check_overlap(target, names, projects, 'removal')
+        s.say('This removes Orchestrator from {}, its icons and its entry in your command list (PATH).'
+              .format(target))
+        s.say('Your projects are kept.')
+        changed, added = foreign_files(target, names, inventory or {})
+        describe_foreign(s, changed, added, inventory is None, target / KEPT)
+        if not s.confirm('Remove Orchestrator now?'):
+            s.say('Nothing was removed.')
+            return None
+        remove_shortcuts(s, target, manifest)
+        if manifest.get('path'):
+            remove_from_path(s, target, manifest)
+        try:
+            kept = retire(c, target, names, inventory or {})
+        except OSError as ex:
+            s.say('Could not remove every file of Orchestrator: {}'.format(ex), 'WARN')
+        try:
+            (target / MANIFEST).unlink()
+        except OSError:
+            pass
+        settings = _load_settings(c)
+        if settings.pop('engine_dir', None) is not None:
+            _save_settings(c, settings)
+    return kept, projects, in_place
 
 
 # --- entry point -----------------------------------------------------------------------------

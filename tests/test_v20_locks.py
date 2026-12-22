@@ -76,10 +76,12 @@ class Uses(unittest.TestCase):
         self.assertFalse((self.root / INSTALL_USERS).exists())
 
     def test_start_launched_by_supervise_uses_the_supervisor_one(self):
+        # V25 (V4RC12-X09): the start launched by supervise registers a use of its own as well, so that it
+        # stays protected if the supervisor ends first (it used to rely on the supervisor's use only).
         parent = self.use('/projects/a', what='supervise')
         child = self.use('/projects/a', what='start', env={INSTALL_USE_ENV: str(parent.path)})
-        self.assertIsNone(child.path)
-        self.assertEqual(len(installation_users(self.root)), 1)
+        self.assertIsNotNone(child.path)
+        self.assertEqual(sorted(u['what'] for u in installation_users(self.root)), ['start', 'supervise'])
         # A value that is not a live use of this installation is ignored.
         other = self.use('/projects/a', env={INSTALL_USE_ENV: str(self.root / 'elsewhere.lock')})
         self.assertIsNotNone(other.path)
