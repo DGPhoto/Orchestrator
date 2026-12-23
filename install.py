@@ -1166,6 +1166,58 @@ def agent_installers(c):
              'type codex in a new terminal window and choose to sign in with ChatGPT')]
 
 
+def agent_folders(c, program):
+    """Folders where the official installers put the program, before a new terminal window finds it
+    (V31, V4UX-01): ~/.local/bin for Claude Code, the npm folder for Codex CLI."""
+    folders = []
+    if program == 'claude':
+        base = c.env.get('USERPROFILE') if c.windows else None
+        folders.append(Path(base or str(c.home)) / '.local' / 'bin')
+    npm = c.which('npm')
+    if program == 'codex' and npm:
+        if c.windows and c.env.get('APPDATA'):
+            folders.append(Path(c.env['APPDATA']) / 'npm')
+        code, out = c.executor.capture([npm, 'prefix', '-g'])
+        prefix = (out or '').strip().splitlines()[-1:] if code == 0 else []
+        if prefix and prefix[0].strip():
+            root = Path(prefix[0].strip())
+            folders.append(root if c.windows else root / 'bin')
+    return folders
+
+
+def find_agent(s, program):
+    """Where the program really is after an installation, or None. A folder that this window does not
+    search yet is added to the final check (``ork doctor``)."""
+    c = s.c
+    if c.which(program):
+        return c.which(program)
+    names = [program + '.exe', program + '.cmd', program] if c.windows else [program]
+    for folder in agent_folders(c, program):
+        for name in names:
+            path = folder / name
+            if path.is_file():
+                if str(folder) not in s.extra_path:
+                    s.extra_path.append(str(folder))
+                return str(path)
+    return None
+
+
+def report_agent_install(s, program, name, docs, show, sign_in, code):
+    """Say "installed" only if the program can really be found afterwards (V31, V4UX-01): a download
+    that fails inside ``curl ... | bash`` still ends with exit code 0."""
+    if code == 0 and find_agent(s, program):
+        s.say('  {} is installed. To sign in: {}.'.format(name, sign_in), 'OK')
+        return True
+    if code != 0:
+        s.say('  {} was not installed: its installer stopped with an error.'.format(name), 'WARN')
+    else:
+        s.say('  {} was not installed: its installer finished, but the program "{}" cannot be found '
+              'on this computer.'.format(name, program), 'WARN')
+    s.say('  Check the internet connection, then try again later in a terminal window with: ' + show)
+    s.say('  Help: ' + docs)
+    return False
+
+
 def guide_agents(s):
     c = s.c
     s.step('AI assistants (they write and review the code)')
@@ -1189,10 +1241,7 @@ def guide_agents(s):
         if s.opts.no_third_party:
             continue
         if s.confirm('  Install {} now?'.format(name)):
-            if c.executor.run(command) == 0:
-                s.say('  {} is installed. To sign in: {}.'.format(name, sign_in), 'OK')
-            else:
-                s.say('  {} was not installed. See {}'.format(name, docs), 'WARN')
+            report_agent_install(s, program, name, docs, show, sign_in, c.executor.run(command))
     s.say('')
     s.say('Signing in is never automatic: after installing, {}.'.format(agents[0][5]))
 
@@ -1371,11 +1420,13 @@ def after_install(s, target, manifest):
     """The steps that start other programs, after the installation lock is given back: ``ork doctor`` and
     the first project are engine starts of this installation."""
     c = s.c
+    allow_double_click(s, target)
     ensure_git(s)
     guide_agents(s)
 
     s.step('Checking this computer (ork doctor)')
     c.executor.run(orch_command(c, 'doctor'), env=orch_env(s, target), cwd=str(target))
+    warn_long_paths(s, target)
 
     s.say('')
     s.say('Orchestrator is installed in {}.'.format(target), 'OK')
@@ -1385,6 +1436,69 @@ def after_install(s, target, manifest):
     else:
         s.say('When you are ready, create your first project with: {} new-project'.format(ork))
     return 0
+
+
+# --- macOS download mark and Windows long paths (V31) -----------------------------------------
+
+QUARANTINE = 'com.apple.quarantine'
+MAC_OPEN_STEPS = ('If macOS still says that a file "cannot be opened": right-click it (or Control-click), '
+                  'choose Open, then Open again. On macOS 15 or newer: open System Settings, '
+                  'Privacy & Security, and click "Open Anyway".')
+LONG_PATHS_KEY = 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem'
+WINDOWS_PATH_LIMIT = 260
+
+
+def quarantined(c, path):
+    """True only if macOS really reports the download mark on this file (``xattr -p`` prints it)."""
+    code, out = c.executor.capture([c.which('xattr') or '/usr/bin/xattr', '-p', QUARANTINE, str(path)])
+    return code == 0 and bool((out or '').strip())
+
+
+def allow_double_click(s, target):
+    """macOS (V4UX-03): files that came from a downloaded zip carry a mark that blocks a double-click
+    ("from an unidentified developer"). The mark is removed from the Orchestrator folder only after a yes,
+    then checked again; otherwise the person gets the steps to open the file anyway."""
+    c = s.c
+    if c.platform != 'darwin':
+        return None
+    files = [target / 'launchers' / 'Orchestrator.command', target / 'ork']
+    marked = [f for f in files if f.exists() and quarantined(c, f)]
+    if not marked:
+        return None
+    s.step('Opening Orchestrator with a double-click (macOS)')
+    s.say('macOS marked the Orchestrator files as "downloaded from the internet". Because of this mark, '
+          'a double-click on them can be blocked.', 'WARN')
+    if s.confirm('Remove this mark from the Orchestrator files in {}?'.format(target)):
+        items = [str(target / n) for n in ENGINE_ITEMS + ROOT_LAUNCHERS if (target / n).exists()]
+        c.executor.run([c.which('xattr') or '/usr/bin/xattr', '-dr', QUARANTINE] + items)
+        if not any(quarantined(c, f) for f in marked):
+            s.say('Done. Orchestrator opens with a double-click.', 'OK')
+            return True
+        s.say('The mark could not be removed.', 'WARN')
+    s.say(MAC_OPEN_STEPS)
+    return False
+
+
+def long_paths_enabled(c):
+    """True/False from the Windows registry, None if it cannot be read."""
+    code, out = c.executor.capture(['reg', 'query', LONG_PATHS_KEY, '/v', 'LongPathsEnabled'])
+    m = re.search(r'LongPathsEnabled\s+REG_DWORD\s+0x([0-9a-fA-F]+)', out or '') if code == 0 else None
+    if m:
+        return int(m.group(1), 16) != 0
+    return False if code == 1 and not (out or '').strip() else None
+
+
+def warn_long_paths(s, target):
+    """Windows (V4UX-24): without long path support, a file name longer than 260 characters fails."""
+    c = s.c
+    if not c.windows or long_paths_enabled(c) is not False:
+        return
+    s.say('Windows on this computer allows only file paths up to {} characters. Projects with many '
+          'folders inside folders may fail.'.format(WINDOWS_PATH_LIMIT), 'WARN')
+    if len(str(target)) > len('C:\\Orchestrator'):
+        s.say('A short folder for Orchestrator, such as C:\\Orchestrator, helps.')
+    s.say('To remove the limit, ask the administrator of this computer to turn on '
+          '"Enable Win32 long paths" (Windows setting LongPathsEnabled).')
 
 
 def launcher_name(c):
