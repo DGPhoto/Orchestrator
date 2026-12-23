@@ -196,6 +196,111 @@ class ModelTest(Base):
         self.assertEqual(json.loads(json.dumps(m)), m)
 
 
+class TimeWorkedTest(Base):
+    """Only the time in which the engine was really working on the task is counted."""
+
+    JOB = {'status': 'DEVELOPING', 'job': {'step': 'develop', 'started': 0}}
+
+    def worked(self, events, task_state=None, beat=None, status='RUNNING'):
+        """T02 after ``events``: (minutes before now, pid, event, task or None)."""
+        write(self.inst / 'logs' / 'events.jsonl', '\n'.join(json.dumps(
+            {'ts': iso(NOW - before * 60), 'pid': pid, 'event': ev, 'task': tid})
+            for before, pid, ev, tid in events) + '\n')
+        write(self.inst / 'state' / 'tasks' / 'T02.json', {
+            'id': 'T02', 'status': 'READY', 'step': 'develop', 'started': True, **(task_state or {})})
+        beat = NOW - 10 if beat is None else NOW - beat * 60
+        write(self.inst / 'state' / 'heartbeat.json', {'epoch': beat, 'utc': iso(beat)})
+        write(self.inst / 'state' / 'service.json', {'status': status, 'plan': {'rev': 3}})
+        t = self.tasks(self.model())['T02']
+        return t['time_worked'], t['time_partial']
+
+    def test_crash_with_the_engine_still_off(self):
+        events = [(840, 1, 'step_start', 'T02')]
+        # the last heartbeat (5 minutes after the start) is when the engine died
+        self.assertEqual(self.worked(events, self.JOB, beat=835), ('5 min', False))
+        self.clock.t = NOW + 7200                       # the time does not grow while the engine is off
+        self.assertEqual(self.worked(events, self.JOB, beat=835), ('5 min', False))
+
+    def test_crash_without_heartbeat_uses_the_last_event_of_that_process(self):
+        events = [(840, 1, 'step_start', 'T02'), (833, 1, 'notify', None), (400, 9, 'start_refused', None)]
+        self.assertEqual(self.worked(events, self.JOB, beat=5000), ('at least 7 min', True))
+
+    def test_crash_recovered_and_new_step(self):
+        events = [(846, 1, 'step_start', 'T02'), (841, 1, 'status', None),
+                  (6, 2, 'stale_lock', None), (6, 2, 'start', None), (6, 2, 'recovered', 'T02'),
+                  (5, 2, 'step_start', 'T02'), (0, 2, 'develop_done', 'T02')]
+        self.assertEqual(self.worked(events), ('at least 10 min', True))
+        same_pid = [(b, 1, ev, t) for b, _, ev, t in events]      # the system may give the same process number
+        self.assertEqual(self.worked(same_pid), ('at least 10 min', True))
+        no_start = [e for e in events if e[2] not in ('start', 'stale_lock')]
+        self.assertEqual(self.worked(no_start), ('at least 10 min', True))
+        only_steps = [e for e in no_start if e[2] != 'recovered']
+        self.assertEqual(self.worked(only_steps), ('at least 10 min', True))
+
+    def test_crash_at_the_first_event_gives_no_invented_time(self):
+        events = [(846, 1, 'step_start', 'T02'), (6, 2, 'start', None), (6, 2, 'recovered', 'T02')]
+        self.assertEqual(self.worked(events), (None, True))
+
+    def test_job_kept_after_a_restart_is_not_running(self):
+        # an old process is still being checked: the job stays in the state, nobody is working on it
+        events = [(846, 1, 'step_start', 'T02'), (841, 1, 'status', None), (6, 2, 'start', None)]
+        self.assertEqual(self.worked(events, self.JOB), ('at least 5 min', True))
+
+    def test_refresh_and_registry_error_then_stopped_overnight(self):
+        for end in ('refresh', 'process_registry_error'):
+            with self.subTest(end=end):
+                events = [(900, 1, 'step_start', 'T02'), (897, 1, end, 'T02'), (850, 1, 'stopped', None),
+                          (10, 2, 'start', None), (8, 2, 'step_start', 'T02'), (4, 2, 'validation_ok', 'T02')]
+                self.assertEqual(self.worked(events), ('7 min', False))
+
+    def test_engine_stop_closes_open_steps(self):
+        events = [(900, 1, 'step_start', 'T02'), (890, 1, 'stopped', None)]
+        self.assertEqual(self.worked(events, beat=890, status='STOPPED'), ('10 min', False))
+        events += [(10, 2, 'start', None), (8, 2, 'step_start', 'T02'), (4, 2, 'develop_done', 'T02')]
+        self.assertEqual(self.worked(events), ('14 min', False))
+
+    def test_service_needing_a_person_ends_the_step(self):
+        events = [(900, 1, 'step_start', 'T02'), (895, 1, 'service_requires_human', None)]
+        self.assertEqual(self.worked(events, {'status': 'WAITING_SERVICE'}), ('5 min', False))
+        events += [(8, 1, 'step_start', 'T02'), (4, 1, 'develop_done', 'T02')]
+        self.assertEqual(self.worked(events), ('9 min', False))
+        # the service of another task failed: this step went on and has its own end
+        events = [(60, 1, 'step_start', 'T02'), (50, 1, 'service_requires_human', None), (30, 1, 'develop_done', 'T02')]
+        self.assertEqual(self.worked(events), ('30 min', False))
+
+    def test_paused_engine_still_finishes_the_running_step(self):
+        self.assertEqual(self.worked([(10, 1, 'step_start', 'T02')], self.JOB, status='PAUSED'), ('10 min', False))
+
+    def test_partial_time_is_said_in_every_rendering(self):
+        self.worked([(840, 1, 'step_start', 'T02'), (833, 1, 'notify', None)], self.JOB, beat=5000)
+        m = self.model()
+        for text in (pr.render_terminal(m, color=False), pr.render_markdown(m), pr.render_html(m)):
+            self.assertIn('at least 7 min', text)
+
+
+class NextUpTest(Base):
+    def next_up(self, priorities, *tasks):
+        write(self.inst / 'state' / 'plan' / 'current.json', {'priorities': priorities, 'tasks': [
+            task(tid, tid, priority=p, approval_required=[]) for tid, p in tasks]})
+        for tid, _ in tasks:
+            self.assertFalse((self.inst / 'state' / 'tasks' / f'{tid}.json').exists())
+        return [t['id'] for t in self.model()['next_up']]
+
+    def test_declared_priorities_decide(self):
+        self.assertEqual(self.next_up(['high', 'low'], ('A1', 'low'), ('A2', 'high')), ['A2', 'A1'])
+        self.assertEqual(self.next_up(['P3', 'P1'], ('A1', 'P1'), ('A2', 'P3')), ['A2', 'A1'])   # not by number
+        self.assertEqual(self.next_up(['high'], ('A1', 'other'), ('A2', 'high')), ['A2', 'A1'])
+
+    def test_same_priority_by_id_like_the_engine(self):
+        self.assertEqual(self.next_up(['high'], ('B2', 'high'), ('B1', 'high')), ['B1', 'B2'])
+
+    def test_missing_or_damaged_list_uses_the_number(self):
+        for value in (None, [], 'P2', 5, True, {'a': 1}, [5], [[1]]):
+            with self.subTest(value=value):
+                self.assertEqual(self.next_up(value, ('A1', 'P2'), ('A2', 'P1')), ['A2', 'A1'])
+        self.assertEqual(self.next_up(['P1', 5, [1]], ('A1', ['x']), ('A2', 'P1')), ['A2', 'A1'])
+
+
 class PrivacyTest(Base):
     def test_home_and_secrets_hidden_in_every_rendering(self):
         secret = 'sk-ant-' + 'A' * 30

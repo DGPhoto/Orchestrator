@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 from .eventlog import redact
-from .plan import autonomy_role, task_approvals
+from .plan import autonomy_role, priority_rank, task_approvals
 
 SCHEMA = 1
 HEARTBEAT_FRESH_SECONDS = 180     # a heartbeat older than this means the engine is not running
@@ -58,7 +58,10 @@ SERVICE_TEXT = {'WAITING_QUOTA': 'subscription limit reached', 'WAITING_RATE_LIM
 # Events that close a step of a task (for the time worked)
 STEP_END_EVENTS = {'develop_done', 'develop_timeout', 'no_change', 'validation_ok', 'validation_failed', 'gate',
                    'integrated', 'step_error', 'agent_error', 'protocol_error', 'interrupted', 'blocked',
-                   'quarantine', 'service_wait', 'published', 'stopped'}
+                   'quarantine', 'service_wait', 'published', 'refresh', 'process_registry_error', 'regate',
+                   'validation_diagnosed'}
+# Written when a new engine process takes over: steps still open belong to a process that died
+ENGINE_START_EVENTS = {'stale_lock', 'start'}
 
 
 # --- small tolerant readers ---------------------------------------------------------------------
@@ -226,6 +229,12 @@ def _safe(tid):
     return ''.join(c if c.isalnum() or c in '-_.' else '_' for c in str(tid))
 
 
+def _beat(heartbeat):
+    """Epoch of the last heartbeat of the engine, or None."""
+    beat = _epoch(heartbeat.get('epoch'))
+    return beat if beat is not None else _epoch(heartbeat.get('utc'))
+
+
 def _engine(reader, svc, heartbeat, now, engine_state):
     state = None
     if engine_state is not None:
@@ -234,8 +243,7 @@ def _engine(reader, svc, heartbeat, now, engine_state):
         except Exception:
             state = None
     if state not in ('running', 'starting', 'stopped'):
-        beat = heartbeat.get('epoch') if isinstance(heartbeat, dict) else None
-        beat = beat if isinstance(beat, (int, float)) and not isinstance(beat, bool) else _epoch(heartbeat.get('utc'))
+        beat = _beat(heartbeat)
         fresh = beat is not None and -60 <= now - beat <= HEARTBEAT_FRESH_SECONDS
         state = 'running' if fresh and svc.get('status') != 'STOPPED' else 'stopped'
     status = svc.get('status') if isinstance(svc.get('status'), str) else None
@@ -278,25 +286,86 @@ def _approvals(plan_tasks, states, recorded, project, rev):
     return pending
 
 
-def _work_times(events, now, running):
-    """(first start, seconds worked) per task from the step events of the log."""
-    first, worked, open_ = {}, {}, {}
+def _work_times(events, now, running, alive, heartbeat):
+    """(first start, seconds worked, tasks whose time is only a minimum) from the step events of the log.
+
+    Time in which the engine was not running is never counted. A step cut short by a crash or a power-off
+    has no closing event: it counts up to the last sign of life of the engine process that ran it (its last
+    event, or the heartbeat if no later process has replaced it). ``alive``: the engine is running now.
+    """
+    first, worked, open_, partial = {}, {}, {}, set()
+    beat = _beat(heartbeat)
+
+    def close(tid, end):
+        step = open_.pop(tid)
+        worked[tid] = worked.get(tid, 0.0) + max(0.0, end - step['start'])
+
+    def close_ended(tid, end):
+        """The step ended without an event of its own: at the service failure seen meanwhile, if any."""
+        failure = open_[tid]['failure']
+        close(tid, end if failure is None else failure)
+
+    def close_dead(tid, limit):
+        """The engine process died during the step, some time before ``limit``."""
+        step = open_[tid]
+        if step['failure'] is not None:
+            close_ended(tid, limit)
+        elif beat is not None and step['start'] <= beat <= limit:
+            close(tid, max(step['last'], beat))
+        else:
+            partial.add(tid)
+            close(tid, min(step['last'], limit))
+
     for r in events:
-        tid, ev, ts = r.get('task'), _word(r.get('event')), _epoch(r.get('ts'))
-        if not isinstance(tid, str) or ts is None:
+        tid, ev, ts, pid = r.get('task'), _word(r.get('event')), _epoch(r.get('ts')), r.get('pid')
+        if ts is None:
+            continue
+        if ev in ENGINE_START_EVENTS:
+            for t in list(open_):
+                close_dead(t, ts)
+            continue
+        if ev == 'stopped':          # orderly stop: the engine waits for its steps before writing this
+            for t in list(open_):
+                close_ended(t, ts)
+            continue
+        if ev == 'recovered' and isinstance(tid, str) and tid in open_:   # written after the downtime
+            close_dead(tid, ts)
+        for step in open_.values():
+            if step['pid'] == pid:   # only the process that runs the step proves that it was alive
+                step['last'] = max(step['last'], ts)
+                if ev == 'service_requires_human' and step['failure'] is None:
+                    step['failure'] = ts
+        if not isinstance(tid, str):
             continue
         if ev in ('step_start', 'selected', 'develop_start') and tid not in first:
             first[tid] = ts
         if ev == 'step_start':
             if tid in open_:
-                worked[tid] = worked.get(tid, 0.0) + max(0.0, ts - open_[tid])
-            open_[tid] = ts
+                if open_[tid]['pid'] == pid:
+                    close_ended(tid, ts)
+                else:                # the start of the new process is missing from the log
+                    close_dead(tid, ts)
+            open_[tid] = {'start': ts, 'last': ts, 'pid': pid, 'failure': None}
         elif ev in STEP_END_EVENTS and tid in open_:
-            worked[tid] = worked.get(tid, 0.0) + max(0.0, ts - open_.pop(tid))
-    for tid, start in open_.items():
-        if tid in running:   # still working on this step: count until now
-            worked[tid] = worked.get(tid, 0.0) + max(0.0, now - start)
-    return first, worked
+            close(tid, ts)
+    for tid in list(open_):
+        if tid in running and alive:             # still working on this step: count until now
+            close(tid, now)
+        elif tid in running:                     # the engine died during this step
+            close_dead(tid, now)
+        elif open_[tid]['failure'] is not None:
+            close_ended(tid, now)
+        else:                                    # ended, but when is not known
+            partial.add(tid)
+            close(tid, open_[tid]['last'])
+    return first, worked, partial
+
+
+def _time_worked(seconds, partial):
+    """Words for the time worked; a time that is only a minimum says so (None if nothing is known)."""
+    if seconds is None or (partial and seconds < 60):
+        return None
+    return ('at least ' if partial else '') + duration_text(seconds)
 
 
 def _review_summary(text, clean):
@@ -391,10 +460,14 @@ def _phase(state, open_questions, pending_stages, deps_done):
     return STEP_PHASE.get(_word(state.get('step')), NOT_STARTED)
 
 
-def _priority_key(task, index):
-    p = str(task.get('priority') or '')
-    m = re.search(r'\d+', p)
-    return (int(m.group()) if m else 99, index)
+def _priority_key(plan, task):
+    """Order in which the engine picks tasks: the priorities declared by the plan, then the task ID.
+    Without a usable list, the number in the priority (P1 before P2)."""
+    declared = plan.get('priorities')
+    if isinstance(declared, list) and any(isinstance(p, str) for p in declared):
+        return priority_rank(plan, task), task['id']
+    m = re.search(r'\d+', str(task.get('priority') or ''))
+    return int(m.group()) if m else 99, task['id']
 
 
 def collect(instance, clock, tz=None, *, engine_state=None, changed_files=default_changed_files, home=None):
@@ -461,7 +534,8 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
     pending = _approvals(tasks, {k: v or {} for k, v in states.items()}, recorded, project, rev)
     open_q = [q for q in questions if q.get('status') == 'open']
     running = {tid for tid, s in states.items() if isinstance(s, dict) and isinstance(s.get('job'), dict)}
-    first, worked = _work_times(r.events(), now, running)
+    engine = _engine(r, svc, heartbeat, now, engine_state)
+    first, worked, partial = _work_times(r.events(), now, running, engine['state'] in ('running', 'paused'), heartbeat)
 
     done_ids = {tid for tid, s in states.items() if isinstance(s, dict) and s.get('status') == 'DONE'}
     out_tasks = []
@@ -507,7 +581,8 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
             'criteria': [clean(c, 300, one_line=True) for c in _list(t.get('acceptance_criteria')) if str(c).strip()],
             'started': local_time(started, tz),
             'finished': local_time(s.get('done_at'), tz) if phase == DONE else None,
-            'time_worked': duration_text(worked.get(tid)) if tid in worked else None,
+            'time_worked': _time_worked(worked.get(tid), tid in partial),
+            'time_partial': tid in partial,
             'fix_rounds': fix_rounds if isinstance(fix_rounds, int) and not isinstance(fix_rounds, bool) else 0,
             'checks': _checks(s, clean),
             'review': None if not verdict else {
@@ -560,14 +635,14 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
                        'renews': None if status in (None, 'AVAILABLE') else local_time(when, tz),
                        'level': 'OK' if status in (None, 'AVAILABLE') else 'ERROR' if status == 'REQUIRES_HUMAN' else 'WARN'})
 
-    order = sorted(range(len(tasks)), key=lambda i: _priority_key(tasks[i], i))
+    order = sorted(range(len(tasks)), key=lambda i: _priority_key(plan, tasks[i]))
     next_up = [{'id': out_tasks[i]['id'], 'title': out_tasks[i]['title']} for i in order
                if out_tasks[i]['phase'] == NOT_STARTED][:NEXT_UP]
 
     meta_project = project.get('project') if isinstance(project.get('project'), dict) else {}
     name = (meta_project.get('name') or meta_project.get('id') or svc.get('project_name') or root.name)
     return {'schema': SCHEMA, 'project': clean(name, 120, one_line=True), 'folder': clean(str(root), 400, one_line=True),
-            'generated': local_time(now, tz), 'engine': _engine(r, svc, heartbeat, now, engine_state),
+            'generated': local_time(now, tz), 'engine': engine,
             'progress': progress, 'tasks': out_tasks,
             'waiting': {'questions': waiting_q, 'approvals': waiting_a},
             'quotas': quotas, 'next_up': next_up, 'problems': [clean(p, one_line=True) for p in r.problems]}
