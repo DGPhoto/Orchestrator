@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 from .. import __version__
-from ..core.config import ConfigError, IdentityError, load_config
+from ..core.config import ROOT_FIELD, STRUCTURE_ERRORS, ConfigError, IdentityError, load_config
 from ..core.util import (InstallationBusy, InstallationUse, ProcessLock, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
 from . import home, platform_open
@@ -167,6 +167,22 @@ def settings_problem(ex):
     text = str(ex)
     if isinstance(ex, IdentityError):
         return identity_problem(ex.who, ex.roles)
+    if 'Configurazione non valida' in text:
+        # Valid JSON of the wrong shape or wrong values (V26): name the settings, never the internal text.
+        keys = []
+        for item in re.findall(r'^- (\S+)', text, re.M):
+            key = item.rstrip(':')
+            if key not in keys:
+                keys.append(key)
+        if keys == [ROOT_FIELD] and 'struttura non valida' not in text:
+            return (f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} must contain one group of settings '
+                    'written between { and }.')
+        keys = [k for k in keys if k != ROOT_FIELD]
+        if keys:
+            shown = ', '.join(keys[:8]) + (f' and {len(keys) - 8} more' if len(keys) > 8 else '')
+            return f'Some settings in {SETTINGS_FILE} are missing or wrong: {shown}.'
+        return (f'Some settings in {SETTINGS_FILE} have the wrong kind of value (for example null or a '
+                'list where a group of settings between { and } is expected).')
     if isinstance(ex, json.JSONDecodeError) or 'JSON' in text:
         where = re.search(r'line (\d+) column (\d+)', text)
         return (f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} is not a valid settings file'
@@ -252,14 +268,19 @@ def identity(instance, group, live=False):
     identity comes from them and the engine checks the roles again before applying anything."""
     try:
         cfg = load_config(instance)
-    except (ConfigError, OSError, ValueError, UnicodeError) as ex:
+    except (ConfigError, OSError, UnicodeError, *STRUCTURE_ERRORS) as ex:
+        # Any problem of the file, also valid JSON of the wrong shape (V26, V4RC11-X02).
         if live:
             return active_identity(instance)
         raise Stop(f'{settings_problem(ex)} Check your computer with: ork doctor') from ex
     try:
         return cfg.resolve_human(None, group)
-    except ConfigError as ex:
+    except IdentityError as ex:
         raise Stop(settings_problem(ex)) from ex
+    except (ConfigError, *STRUCTURE_ERRORS) as ex:
+        if live:
+            return active_identity(instance)
+        raise Stop(f'{settings_problem(ex)} Check your computer with: ork doctor') from ex
 
 
 def request(ctx, instance, cmd, args, group, done, queued):
@@ -316,6 +337,62 @@ def _tail(path, count=3):
     return [x.strip() for x in lines if x.strip()][-count:]
 
 
+PLAN_FILE = 'The project plan (plan.json)'
+
+
+def plan_problem(instance):
+    """One English sentence if plan.json exists but cannot be used as a plan, else None. A missing
+    plan is left to the engine, which explains it itself."""
+    path = instance / 'plan.json'
+    try:
+        data = json.loads(path.read_bytes().decode('utf-8-sig'))
+    except FileNotFoundError:
+        return None
+    except json.JSONDecodeError as ex:
+        return (f'{PLAN_FILE} is not a valid plan file (near line {ex.lineno}, column {ex.colno}). '
+                'Check for a missing quote, comma or bracket.')
+    except (OSError, UnicodeError, RecursionError) as ex:
+        return f'{PLAN_FILE} could not be read ({type(ex).__name__}).'
+    if not isinstance(data, dict) or not isinstance(data.get('tasks'), list):
+        return f'{PLAN_FILE} must contain a group of settings between {{ and }} with a list of "tasks".'
+    return None
+
+
+# Reasons the engine gives when it refuses to start (logged as "Avvio rifiutato: ..."), in plain English.
+START_REFUSALS = (
+    ('Piano non valido', f'{PLAN_FILE} has problems. Correct it, then start again.'),
+    ('Piano installato', 'The saved copy of the approved plan does not match. Do not delete the state '
+                         'folder; ask for help with the technical log.'),
+    ('Project folder:', 'The project folder cannot be used.'),
+)
+
+
+def start_refusal(lines):
+    """The engine's own reason from the console output, in English, or None. Only the engine's
+    refusal line is used: other console lines (tracebacks, internal error names, supervisor notes)
+    are never shown, they stay in the console and technical logs (V26, V4RC11-X05)."""
+    for line in reversed(lines):
+        if 'Avvio rifiutato: ' not in line:
+            continue
+        reason = one_line(line.split('Avvio rifiutato: ', 1)[1])
+        for start, english in START_REFUSALS:
+            if reason.startswith(start):
+                return english
+        english = refusal(reason)
+        return None if english.startswith('Orchestrator could not apply it now') else english
+    return None
+
+
+def start_problem(instance, approve, console):
+    """Operational diagnosis of a start that failed: settings, plan, then the engine's reason."""
+    try:
+        load_config(instance)
+    except (ConfigError, OSError, UnicodeError, *STRUCTURE_ERRORS) as ex:
+        return settings_problem(ex)
+    problem = plan_problem(instance) if approve else None
+    return problem or start_refusal(_tail(console, 20))
+
+
 def cmd_start(a, ctx):
     launched = []
     try:
@@ -353,7 +430,11 @@ def _start(a, ctx, launched):
         svc = _read(instance / 'state' / 'service.json', {})
         approve = a.approve_plan or not svc.get('plan')
         identity(instance, 'plan_approvers' if approve else 'operator_roles')
-        command = [ctx.python, '-m', 'orchestrator', '--instance', str(instance), 'supervise']
+        problem = plan_problem(instance) if approve else None
+        if problem:
+            # The engine would only fail and retry: say why now, in plain English (V26, V4RC11-X05).
+            raise Stop(f'Orchestrator was not started. {problem}', 1)
+        command =[ctx.python, '-m', 'orchestrator', '--instance', str(instance), 'supervise']
         if approve:
             command.append('--approve-plan')
             ctx.write('The project plan will be approved and installed at the first start.')
@@ -389,9 +470,11 @@ def _start(a, ctx, launched):
         guard.release()
     if outcome == 'failed':
         ctx.write('Orchestrator could not start.', 'ERROR')
-        for line in _tail(console):
-            ctx.write('  ' + line)
-        ctx.write(f'Details are in {console}. Check your computer with: ork doctor')
+        # The console output is never copied here: it holds internal messages and tracebacks (V26, X05).
+        problem = start_problem(instance, approve, console)
+        if problem:
+            ctx.write('  ' + problem)
+        ctx.write(f'{TECHNICAL_LOG} The engine output is in {console}. Check your computer with: ork doctor')
         return 1
     if outcome == 'running':
         ctx.write(f'Orchestrator is running in the background (process {proc.pid}).', 'OK')

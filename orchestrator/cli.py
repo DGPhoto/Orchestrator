@@ -34,7 +34,7 @@ import uuid
 from pathlib import Path
 
 from . import __version__
-from .core.config import ConfigError, IdentityError, load_config
+from .core.config import STRUCTURE_ERRORS, ConfigError, IdentityError, load_config
 from .core.eventlog import format_event, match, read_events
 from .core.plan import plan_hash, validate_plan
 from .core import controlauth
@@ -405,7 +405,8 @@ def main(argv=None):
             group = None  # The service checks the current question or approval.
         try:
             a.who = load_config(instance).resolve_human(a.who, group)
-        except (ConfigError, OSError, ValueError, UnicodeError) as ex:
+        except (ConfigError, OSError, UnicodeError, *STRUCTURE_ERRORS) as ex:
+            # Also valid JSON of the wrong shape (V26, V4RC11-X02): never a traceback, never a lost stop.
             # As in 3.x: a running service keeps its last valid settings, so pause/resume/stop
             # never depend on a project.json being edited. The service checks the roles again.
             if (isinstance(ex, IdentityError) or a.cmd not in ('pause', 'resume', 'stop')
