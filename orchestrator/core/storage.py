@@ -903,6 +903,7 @@ class Storage:
         self._pulsed = None  # ultimo `_pulse`; None fuori da `sync`
         self._slice_until = None  # fine del tempo di pulizia di questo giro
         self._previous_errors = {}  # percorso -> ultimo errore segnalato (un avviso, non uno per giro)
+        self._refreshed = set()  # copie preparate già rifatte dal commit in questo processo (una volta sola)
     # --- configurazione
     @property
     def cfg(self):
@@ -1434,8 +1435,13 @@ class Storage:
             self.save(st)
         self.require_folder()
         stage = self.project_dir / name
-        if recovered and not fresh:
+        if recovered and not fresh and name not in self._refreshed:
+            # Una volta per copia e per processo: la minaccia (copia preparata prima di un'interruzione e
+            # tenuta aperta) riguarda la ripresa. Nei ritentativi dello stesso processo (file occupato) si
+            # riusa `new/`: `_claim` verifica l'impronta e la pubblicazione si ricontrolla subito dopo;
+            # rifarla a ogni giro accumulerebbe copie complete `stale-*` nella cartella del progetto.
             self._refresh_stage(st, j, stage, ex)
+            self._refreshed.add(name)
         old, new = j['old'], j['new']
         skipped = []
         failed = {}  # errori di scrittura del motore: non sono modifiche dell'utente
