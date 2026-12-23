@@ -44,6 +44,7 @@ class ArrivedMeanwhile(V32Case):
         real = project_files.Destination.publish
 
         def publish(dest):
+            dest.path.mkdir()     # since V39 the destination does not exist before the last rename
             (dest.path / 'plan.json').write_text('keep', encoding='utf-8')
             real(dest)
         with patch.object(project_files.Destination, 'publish', publish):
@@ -86,7 +87,8 @@ class ArrivedMeanwhile(V32Case):
 
 
 class RunningService(V32Case):
-    """X03: from the last check to the end nobody can start the project, and its locks never move."""
+    """X03: from the last check to the end nobody can start the project. Its lock files
+    move with the whole old project (V39)."""
     GITHUB = ('--name', 'Demo', '--create-github-repo', '--yes')
 
     def setUp(self):
@@ -120,7 +122,8 @@ class RunningService(V32Case):
         self.assertEqual(outcome, ['refused'])
         self.assertFalse(is_locked(self.demo / 'instance.lock'))
         [backup] = self.demo.glob('backup-*')
-        self.assertEqual([*backup.rglob('instance.lock'), *backup.rglob('supervisor.lock')], [])
+        self.assertEqual(sorted(str(p.relative_to(backup)) for p in backup.rglob('*.lock')),
+                         sorted(['instance.lock', 'supervisor.lock', str(Path('state/launcher.lock'))]))
         self.assertIn('Old task', (backup / 'plan.json').read_text(encoding='utf-8'))
 
     def test_every_launcher_finds_the_project_taken(self):
@@ -144,13 +147,14 @@ class RunningService(V32Case):
         from orchestrator.ui import commands
         return commands.main(list(args), self.system())
 
-    def test_lock_file_is_the_same_before_and_after(self):
+    def test_lock_file_moves_with_the_old_project(self):
         lock = ProcessLock(self.demo / 'instance.lock')
         self.assertTrue(lock.try_acquire())
         before = os.stat(lock.path)
         lock.release()
         self.assertEqual(self.new(*self.GITHUB), 0, self.text)
-        after = os.stat(self.demo / 'instance.lock')
+        [backup] = self.demo.glob('backup-*')
+        after = os.stat(backup / 'instance.lock')     # the very same file, never deleted nor made again
         self.assertEqual((before.st_dev, before.st_ino), (after.st_dev, after.st_ino))
 
     def test_start_at_the_last_question_is_respected(self):
@@ -222,13 +226,16 @@ class NotAProject(V32Case):
                 self.refused(self.link(f'link{i}', place))
                 self.assertIn('cannot hold a project', self.text)
 
-    def test_link_to_a_real_project_is_the_project_itself(self):
+    def test_link_to_a_real_project_is_refused(self):      # V39: links are never followed
         self.assertEqual(self.new(*self.LOCAL), 0, self.text)
         link = self.link('alias', self.demo)
-        self.assertEqual(self.new(*self.LOCAL, '--instance-dir', str(link)), 0, self.text)
+        before = tree(self.demo)
+        self.assert_clean_stop(self.new(*self.LOCAL, '--instance-dir', str(link)), 1)
+        self.assertIn('through a link', self.text)
+        self.assertIn(str(self.demo), self.text)           # the real folder is named
         self.assertTrue(link.is_symlink())
         self.assertEqual(home.default_instance(self.system().settings), self.demo)
-        self.assertEqual(len(list(self.demo.glob('backup-*'))), 1)
+        self.assertEqual(tree(self.demo), before)
 
     @unittest.skipIf(os.name == 'nt', 'the disk already ignores the letter case there')
     def test_letter_case_does_not_hide_a_protected_folder(self):
@@ -257,7 +264,9 @@ class NotAProject(V32Case):
                 self.assertEqual(self.new(*self.LOCAL, '--replace-damaged'), 0, self.text)
                 self.assert_complete(self.demo)
                 self.clock.t += 1
-        self.assertEqual(len(list(self.demo.glob('backup-*'))), 4)
+        # Each old project moved as a whole: every backup holds the one before it (V39).
+        self.assertEqual(len(list(self.demo.glob('backup-*'))), 1)
+        self.assertEqual(len([p for p in self.demo.rglob('backup-*') if p.is_dir()]), 4)
 
 
 class DiskErrors(V32Case):
@@ -293,33 +302,29 @@ class DiskErrors(V32Case):
         self.assert_complete(self.demo)
 
     def test_every_failed_step_of_a_replacement_puts_the_old_project_back(self):
-        from orchestrator.ui import project_files
         self.assertEqual(self.new(*self.LOCAL), 0, self.text)
         for rel in ('state/service.json', 'state/tasks/T1.json', 'logs/activity.log', 'control/inbox/1.json'):
             path = self.demo / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('{}', encoding='utf-8')
         before = tree(self.demo)
-        real_move, real_replace = project_files.Destination.move, project_files._replace
+        real = os.rename
         for step in range(1, 30):
             calls = []
 
-            def counted(real):
-                def action(*args):
-                    calls.append(args)
-                    if len(calls) == step:
-                        raise PermissionError(errno.EACCES, 'in use', 'some file')
-                    return real(*args)
-                return action
-            with self.subTest(step=step), patch.object(project_files.Destination, 'move', counted(real_move)), \
-                    patch.object(project_files, '_replace', counted(real_replace)):
+            def rename(*args, **kw):
+                calls.append(args)
+                if len(calls) == step:
+                    raise PermissionError(errno.EACCES, 'in use', 'some file')
+                return real(*args, **kw)
+            with self.subTest(step=step), patch('os.rename', rename):
                 code = self.new(*self.LOCAL)
                 if len(calls) < step:
                     self.assertEqual(code, 0, self.text)
                     break
                 self.assert_clean_stop(code, 1)
                 self.assertEqual(tree(self.demo), before)
-        self.assertEqual(step, 12)     # 5 entries, 2 inside state/, 4 new files; then nothing left to fail
+        self.assertEqual(step, 3)      # the old project, then the new one; then nothing left to fail
         self.assert_complete(self.demo)
 
     def test_ctrl_c_while_replacing_puts_the_old_project_back(self):
