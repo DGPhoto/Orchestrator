@@ -360,7 +360,7 @@ class EmptyRepositoryWithRealGit(WizardCase):
         (seed / 'src').mkdir(parents=True)
         (seed / 'src' / 'app.py').write_text('print("hi")\n', encoding='utf-8')
         (seed / '.env').write_text('SECRET=1\n', encoding='utf-8')
-        args = ('--name', 'Clinic agenda', '--github-url', str(self.bare), '--project-dir', str(seed))
+        args = ('--name', 'Clinic agenda', '--github-url', str(self.bare), '--project-dir', str(seed), '--publish-files')
         self.assertEqual(self.new(*args), 0, self.text)
         self.assertEqual(self.files(), ['src/app.py'])  # never the secrets
         cfg = self.project()

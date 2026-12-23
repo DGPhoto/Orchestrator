@@ -25,8 +25,10 @@ python=
 old=
 for candidate in python3.13 python3.12 python3.11 python3.10 python3; do
     found=$(command -v "$candidate" 2>/dev/null) || continue
-    # Without Apple's developer tools, /usr/bin/python3 only opens an installation window.
-    if [ "$found" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then
+    # On macOS without Apple's developer tools, /usr/bin/python3 only opens an installation window.
+    # Only macOS has xcode-select (V31): on Linux /usr/bin/python3 is a normal Python.
+    if [ "$found" = /usr/bin/python3 ] && [ "$(uname -s 2>/dev/null)" = Darwin ] \
+            && ! xcode-select -p >/dev/null 2>&1; then
         continue
     fi
     if "$found" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
