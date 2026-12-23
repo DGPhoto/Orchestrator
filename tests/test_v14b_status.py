@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from orchestrator.core import multiproject as mp
 from orchestrator.core.util import ProcessLock
@@ -180,6 +181,119 @@ class Engine(StatusCase):
         lock.chmod(0o000)
         self.addCleanup(lock.chmod, 0o600)
         self.assertEqual(self.status().engine, 'unknown')
+
+
+class DoubtIsNeverStopped(StatusCase):
+    """Evidence that exists but cannot be read is 'unknown', never 'missing'."""
+
+    def assert_unknown(self, s):
+        self.assertEqual((s.engine, s.step_running, s.active, s.busy), ('unknown', None, True, True))
+        self.assertTrue(s.problems, 'the operator can see why')
+
+    def test_damaged_launcher_record_after_a_clean_stop(self):
+        self.p.service(status='STOPPED', pid=DEAD)
+        for content in ('{broken', '[]', ''):
+            put(self.p.path / 'state' / 'launcher.json', content)
+            self.assert_unknown(self.status())
+
+    def test_damaged_older_marker_after_a_clean_stop(self):
+        self.p.service(status='STOPPED', pid=DEAD)
+        for content in ('{broken', '[]', ''):
+            put(self.p.path / 'RUNNING.lock', content)
+            self.assert_unknown(self.status())
+
+    def test_evidence_file_that_cannot_be_opened(self):
+        # Simulated, so that it also holds on Windows (sharing violation) and as root.
+        real = Path.read_text
+        for name in ('launcher.json', 'RUNNING.lock', 'service.json', 'heartbeat.json'):
+            def denied(path, *args, **kw):
+                if path.name == name:
+                    raise PermissionError(13, 'denied')
+                return real(path, *args, **kw)
+            with self.subTest(name), mock.patch.object(Path, 'read_text', denied):
+                self.assert_unknown(self.status())
+
+    def test_lock_file_that_cannot_be_examined(self):
+        real = Path.stat
+
+        def denied(path, *args, **kw):
+            if path.name == 'instance.lock':
+                raise PermissionError(13, 'denied')
+            return real(path, *args, **kw)
+        with mock.patch.object(Path, 'stat', denied):
+            self.assert_unknown(self.status())
+
+    def test_process_registry_that_cannot_be_listed(self):
+        registry = self.p.path / 'state' / 'processes'
+        registry.mkdir()
+        self.assertIs(self.status().step_running, False, 'an empty registry is proof')
+
+        def deny(real):
+            def call(path='.', *args, **kw):
+                if Path(path) == registry:
+                    raise PermissionError(13, 'denied')
+                return real(path, *args, **kw)
+            return call
+        with mock.patch('os.listdir', deny(os.listdir)), mock.patch('os.scandir', deny(os.scandir)):
+            s = self.status()
+        self.assertEqual((s.engine, s.step_running, s.active), ('stopped', None, True))
+        self.assertIn('could not be checked', s.detail)
+        self.assertTrue(s.problems)
+
+    def test_process_registry_that_is_not_a_folder(self):
+        put(self.p.path / 'state' / 'processes', 'x')
+        self.assertIsNone(self.status().step_running)
+
+    def test_failing_process_probe_does_not_raise(self):
+        def overflow(pid):
+            raise OverflowError('PID too large')
+        self.p.service(status='RUNNING', pid=10 ** 30)
+        self.assert_unknown(mp.project_status(self.p.path, clock=lambda: NOW, pid_alive=overflow))
+
+    def test_heartbeat_of_an_earlier_stop_does_not_prove_the_new_session_stopped(self):
+        self.p.heartbeat([], pid=DEAD, status='STOPPED')
+        self.p.service(status='IDLE', pid=ALIVE)
+        self.assertEqual(self.status().engine, 'unknown')
+
+
+class HeartbeatOfAnotherSession(StatusCase):
+    """With the engine running, only its own heartbeat proves that no step is in progress."""
+
+    def setUp(self):
+        super().setUp()
+        self.p.hold()
+
+    def test_restart_soon_after_a_clean_stop(self):
+        self.p.service(status='IDLE', pid=ALIVE)
+        self.p.heartbeat([], age=5, pid=DEAD, status='STOPPED')
+        s = self.status()
+        self.assertEqual((s.engine, s.step_running), ('running', None))
+        self.p.heartbeat([], age=5, status='STOPPED')  # heartbeat without pid
+        self.assertIsNone(self.status().step_running)
+
+    def test_heartbeat_of_another_process(self):
+        self.p.service(status='IDLE', pid=ALIVE)
+        self.p.heartbeat([], pid=DEAD, status='RUNNING')
+        self.assertIsNone(self.status().step_running)
+        # Same check with a probe that calls every process alive: the two PIDs differ.
+        s = mp.project_status(self.p.path, clock=lambda: NOW, pid_alive=lambda pid: True)
+        self.assertIsNone(s.step_running)
+
+    def test_lock_taken_but_service_file_still_of_the_crashed_session(self):
+        self.p.service(status='RUNNING', pid=DEAD)
+        self.p.heartbeat([], pid=DEAD, status='RUNNING')
+        self.assertIsNone(self.status().step_running)
+
+    def test_own_heartbeat_is_proof(self):
+        self.p.service(status='RUNNING', pid=ALIVE)
+        self.p.heartbeat([], pid=ALIVE, status='RUNNING')
+        self.assertIs(self.status().step_running, False)
+
+    def test_engine_waiting_for_its_last_steps_before_a_stop(self):
+        self.p.service(status='STOPPED', pid=ALIVE)
+        self.p.heartbeat(['T05'], pid=ALIVE, status='STOPPED')
+        s = self.status()
+        self.assertEqual((s.engine, s.step_running, s.jobs), ('running', True, ('T05',)))
 
 
 class Counts(StatusCase):

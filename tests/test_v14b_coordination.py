@@ -105,6 +105,25 @@ class UpdateGate(TwoProjectsBase):
         put(self.a.path / 'state' / 'launcher.json', {'pid': ALIVE, 'epoch': NOW})
         self.assertEqual(self.gate().report().busy, ('alpha',))
 
+    def test_damaged_evidence_is_active_and_closes_the_gate(self):
+        for name in ('state/launcher.json', 'RUNNING.lock'):
+            with self.subTest(name):
+                path = self.b.path / name
+                put(path, '{broken')
+                self.assertTrue(mp.any_step_running(self.instances, **self.kw))
+                self.assertEqual(self.names(mp.active_projects(self.instances, **self.kw)), ['beta'])
+                self.assertEqual(self.gate().report().busy, ('beta',))
+                path.unlink()
+                self.assertTrue(self.gate().idle())
+
+    def test_restarted_engine_closes_the_gate_until_its_first_heartbeat(self):
+        self.a.hold()
+        self.a.service(status='IDLE', pid=ALIVE)
+        self.a.heartbeat([], age=5, status='STOPPED')
+        self.assertEqual(self.gate().report().busy, ('alpha',))
+        self.a.heartbeat([], pid=ALIVE, status='RUNNING')
+        self.assertTrue(self.gate().idle())
+
     def test_projects_listed_at_every_check(self):
         listed = [self.a.path]
         gate = self.gate(lambda: list(listed))

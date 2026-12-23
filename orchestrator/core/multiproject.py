@@ -57,7 +57,7 @@ def _json(path, default):
         data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
     except FileNotFoundError:
         return default
-    except (OSError, ValueError, UnicodeError) as ex:
+    except (OSError, ValueError, RecursionError) as ex:
         raise _Unreadable(f'{Path(path).name}: {type(ex).__name__}') from ex
     if not isinstance(data, type(default)):
         raise _Unreadable(f'{Path(path).name}: unexpected content')
@@ -65,6 +65,8 @@ def _json(path, default):
 
 
 def _soft(path, default):
+    """Like _json, but ``default`` also when unreadable. Only for names and display details, never for
+    the evidence that an engine is stopped or that no step runs."""
     try:
         return _json(path, default)
     except _Unreadable:
@@ -143,7 +145,7 @@ class ProjectStatus:
 
     @property
     def active(self):
-        """True unless the engine is proven stopped and no step is proven absent: the safe answer."""
+        """False only if the engine is proven stopped and steps are proven absent: the safe answer."""
         return self.engine != STOPPED or self.step_running is not False
 
     @property
@@ -153,47 +155,82 @@ class ProjectStatus:
 
 
 def _held(path):
-    """True if a process holds the lock of ``path``. A missing file is never created."""
-    return path.is_file() and is_locked(path)
+    """True if a process holds the lock of ``path``. A missing lock file is not held (and is not
+    created); one that cannot be examined raises OSError."""
+    try:
+        path.stat()        # not is_file(): it may hide access errors, depending on the Python version
+    except FileNotFoundError:
+        return False
+    return is_locked(path)
+
+
+def _alive(probe, pid):
+    """Answer of the process probe; _Unreadable if the probe itself fails (e.g. an absurd PID)."""
+    if pid is None:
+        return False
+    try:
+        return bool(probe(pid))
+    except Exception as ex:
+        raise _Unreadable(f'process check: {type(ex).__name__}') from ex
+
+
+def _registered_workers(instance):
+    """True if worker processes are registered. OSError if the registry exists but cannot be listed
+    (Path.glob would hide that error and look empty)."""
+    try:
+        names = os.listdir(instance / 'state' / 'processes')
+    except FileNotFoundError:
+        return False
+    return any(name.lower().endswith('.json') for name in names)
 
 
 def _engine_evidence(instance, now, probe):
-    """(state, detail) of the engine process, from the locks and the heartbeat."""
-    def pid_alive(pid):
-        return pid is not None and bool(probe(pid))
+    """(state, detail) of the engine process, from the locks and the heartbeat. Raises _Unreadable or
+    OSError when a piece of evidence exists but cannot be read: the caller answers 'unknown'."""
     if any(_held(instance / name) for name in ENGINE_LOCKS):
         return RUNNING, 'engine lock held'
-    launcher = _soft(instance / 'state' / LAUNCHER_RECORD, {})
+    launcher = _json(instance / 'state' / LAUNCHER_RECORD, {})
     epoch = _number(launcher.get('epoch'))
-    if epoch is not None and 0 <= now - epoch < STARTING_GRACE_SECONDS and pid_alive(launcher.get('pid')):
+    if epoch is not None and 0 <= now - epoch < STARTING_GRACE_SECONDS and _alive(probe, launcher.get('pid')):
         return STARTING, 'engine is starting'
-    legacy = _soft(instance / 'RUNNING.lock', {})
-    if legacy and pid_alive(legacy.get('pid')):
+    legacy = _json(instance / 'RUNNING.lock', {})
+    if _alive(probe, legacy.get('pid')):
         return UNKNOWN, 'an older engine marker names a live process'
     svc = _json(instance / 'state' / 'service.json', {})
     hb = _json(instance / 'state' / 'heartbeat.json', {})
-    stopped_cleanly = svc.get('status') == 'STOPPED' or hb.get('status') == 'STOPPED'
+    # The heartbeat may be of an earlier session: it proves a clean stop only if service.json,
+    # rewritten at every start, does not say otherwise.
+    stopped_cleanly = (svc.get('status') or hb.get('status')) == 'STOPPED'
     beat = _number(hb.get('epoch'))
     if not stopped_cleanly and beat is not None and -HEARTBEAT_SKEW_SECONDS <= now - beat < HEARTBEAT_FRESH_SECONDS:
         hb_pid = hb.get('pid')
-        if hb_pid is None or pid_alive(hb_pid):
+        if hb_pid is None or _alive(probe, hb_pid):
             return UNKNOWN, 'recent heartbeat without engine lock'
-    if not stopped_cleanly and pid_alive(svc.get('pid')):
+    if not stopped_cleanly and _alive(probe, svc.get('pid')):
         return UNKNOWN, 'the recorded engine process still exists'
     return STOPPED, 'not running'
 
 
-def _heartbeat_jobs(instance, now):
-    """List of jobs of a fresh heartbeat, or None if missing, stale or unreadable."""
+def _heartbeat_jobs(instance, now, probe):
+    """Jobs of a fresh heartbeat of the engine that is running now, or None if that is not known:
+    heartbeat missing, stale, unreadable or left by an earlier session."""
     try:
         hb = _json(instance / 'state' / 'heartbeat.json', {})
+        svc = _json(instance / 'state' / 'service.json', {})
+        beat = _number(hb.get('epoch'))
+        if beat is None or not -HEARTBEAT_SKEW_SECONDS <= now - beat < HEARTBEAT_FRESH_SECONDS:
+            return None
+        pid, engine_pid = hb.get('pid'), svc.get('pid')
+        if pid is not None and (engine_pid not in (None, pid) or not _alive(probe, pid)):
+            return None                # written by another process, or by one that has ended
     except _Unreadable:
         return None
-    beat = _number(hb.get('epoch'))
-    if beat is None or not -HEARTBEAT_SKEW_SECONDS <= now - beat < HEARTBEAT_FRESH_SECONDS:
-        return None
     jobs = hb.get('jobs') or []
-    return tuple(str(j) for j in jobs) if isinstance(jobs, list) else None
+    if not isinstance(jobs, list):
+        return None
+    if not jobs and hb.get('status') == 'STOPPED':
+        return None                    # last heartbeat of a clean stop: the engine has started again
+    return tuple(str(j) for j in jobs)  # (an engine that is stopping still lists the steps it waits for)
 
 
 def _tasks(instance):
@@ -227,7 +264,7 @@ def project_status(instance, *, name=None, clock=time.time, pid_alive=_pid_alive
     """
     path = Path(instance)
     name = name or _display_name(path)
-    if not path.is_dir():
+    if not os.path.isdir(path):
         return ProjectStatus(name, path, UNKNOWN, None, detail='project folder not found')
     now = _now(clock)
     problems = []
@@ -235,15 +272,15 @@ def project_status(instance, *, name=None, clock=time.time, pid_alive=_pid_alive
         engine, detail = _engine_evidence(path, now, pid_alive)
     except (_Unreadable, OSError, ValueError) as ex:
         engine, detail = UNKNOWN, f'could not be checked ({ex})'
+        problems.append(str(ex))
     jobs = ()
     try:
         manager = _json(path / 'manager' / 'state.json', {})
         switching = manager.get('phase') in SWITCH_PHASES
-        registry = path / 'state' / 'processes'
-        workers = registry.is_dir() and any(registry.glob('*.json'))
+        workers = _registered_workers(path)
     except (_Unreadable, OSError) as ex:
         switching, workers = None, None
-        problems.append(str(ex))
+        problems.append(f'steps could not be checked ({ex})')
     if switching:
         step, detail = True, 'engine is restarting'
         if engine == STOPPED:
@@ -251,15 +288,15 @@ def project_status(instance, *, name=None, clock=time.time, pid_alive=_pid_alive
     elif workers:
         step, detail = True, 'worker processes are running'
     elif switching is None:
-        step = None
+        step, detail = None, f'{detail}; steps could not be checked'
     elif engine in (RUNNING, STARTING):
-        jobs = _heartbeat_jobs(path, now)
+        jobs = _heartbeat_jobs(path, now, pid_alive)
         if jobs:
             step, detail = True, 'working on ' + ', '.join(jobs)
         elif engine == STARTING:
             step, jobs = None, ()      # a starting engine may take a step at any moment
         elif jobs is None:
-            step, jobs, detail = None, (), 'no recent heartbeat'
+            step, jobs, detail = None, (), 'no recent heartbeat from the running engine'
         else:
             step, detail = False, 'running, no step in progress'
     elif engine == STOPPED:
@@ -273,7 +310,7 @@ def project_status(instance, *, name=None, clock=time.time, pid_alive=_pid_alive
     done = total = questions = None
     try:
         done, total = _tasks(path)
-    except (_Unreadable, OSError) as ex:
+    except (_Unreadable, OSError, ValueError) as ex:
         problems.append(str(ex))
     try:
         questions = _open_questions(path)
