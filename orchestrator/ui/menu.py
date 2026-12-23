@@ -42,6 +42,15 @@ WHOLE_PROJECT = '*'
 PATH_EXAMPLE = 'for example: src/ or docs/guide.md'
 
 
+def pick(text, count):
+    """The number typed, from 1 to ``count``, or None. Never fails: digits such as a superscript two
+    or thousands of digits are not a choice (V32, V4RC14-X08)."""
+    if not (text.isascii() and text.isdigit() and len(text) <= 9):
+        return None
+    number = int(text)
+    return number if 1 <= number <= count else None
+
+
 # --- state read by the menu ---------------------------------------------------------------------
 
 PLAN_CHANGES = ('plan-apply', 'scope-add', 'priority-set', 'task-suspend', 'task-reactivate')
@@ -430,10 +439,11 @@ class Menu:
             choice = self.read(f'{numbers} to reply, or press Enter to go back: ')
             if not choice:
                 return 0
-            if not choice.isdigit() or not 1 <= int(choice) <= len(entries):
-                self.say(f'"{choice}" is not in the list. Type a number from 1 to {len(entries)}.', 'ERROR')
+            number = pick(choice, len(entries))
+            if number is None:
+                self.say(f'"{one_line(choice, 40)}" is not in the list. Type a number from 1 to {len(entries)}.', 'ERROR')
                 continue
-            kind, item = entries[int(choice) - 1]
+            kind, item = entries[number - 1]
             if kind == 'question':
                 self.answer(item)
             else:
@@ -471,11 +481,12 @@ class Menu:
             if not text:
                 return 0
             if options and text.isdigit():
-                if not 1 <= int(text) <= len(options):
-                    self.say(f'There is no option {text}. Choose from 1 to {len(options)}, '
+                number = pick(text, len(options))
+                if number is None:
+                    self.say(f'There is no option {one_line(text, 40)}. Choose from 1 to {len(options)}, '
                              'or write your answer in words.', 'ERROR')
                     continue
-                text = options[int(text) - 1]
+                text = options[number - 1]
             break
         self.say(f"Your answer to {q.get('id')}: {text}")
         if not self.confirm('Send this answer?'):
@@ -523,9 +534,10 @@ class Menu:
             text = self.read(f'Choose a number from 1 to {len(choices)}, or press Enter for the default: ')
             if not text:
                 return default
-            if text.isdigit() and 1 <= int(text) <= len(choices):
-                return choices[int(text) - 1][0]
-            self.say(f'"{text}" is not in the list. Type a number from 1 to {len(choices)}.', 'ERROR')
+            number = pick(text, len(choices))
+            if number is not None:
+                return choices[number - 1][0]
+            self.say(f'"{one_line(text, 40)}" is not in the list. Type a number from 1 to {len(choices)}.', 'ERROR')
 
     def do_new_task(self):
         instance = self.project()

@@ -91,7 +91,9 @@ class Git:
         self.log_dir = Path(log_dir)
         # Nessun hook del repository viene mai eseguito dall'orchestratore: un agente che scrive in
         # .git/hooks non deve poter eseguire codice con i privilegi del motore (review rc1, C1).
-        self.safe = ['-c', 'core.fsmonitor=false']
+        # core.longpaths (V31): without it Git for Windows refuses files whose path is over 260 characters.
+        # Other systems ignore it.
+        self.safe = ['-c', 'core.fsmonitor=false', '-c', 'core.longpaths=true']
         if hooks_dir is not None:
             Path(hooks_dir).mkdir(parents=True, exist_ok=True)
             self.safe = ['-c', f'core.hooksPath={Path(hooks_dir).resolve()}', *self.safe]
@@ -254,7 +256,8 @@ class Git:
     # --- scritture
     def clone(self, parent, url, dest):
         Path(parent).mkdir(parents=True, exist_ok=True)
-        self.run(parent, 'clone', url, str(dest))
+        # Written in the configuration of the new clone too (V31): agents and tests run their own git there.
+        self.run(parent, 'clone', '-c', 'core.longpaths=true', url, str(dest))
 
     def fetch(self, cwd):
         self.run(cwd, 'fetch', 'origin', '--prune')
