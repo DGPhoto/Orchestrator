@@ -57,8 +57,14 @@ apre per te la pagina di download. Su Windows propone anche `winget install Pyth
    (clic destro, "Estrai tutto" su Windows; doppio clic su macOS).
 2. Avvia l'installazione:
    - **Windows:** doppio clic su `install.cmd`.
-   - **macOS:** doppio clic su `install.command`. Se macOS dice che non può aprirlo, fai clic
-     destro sul file, scegli "Apri", poi di nuovo "Apri".
+   - **macOS:** doppio clic su `install.command`. La prima volta macOS può dire che non può
+     aprirlo, perché è stato scaricato da Internet. In questo caso:
+     1. Nel Finder fai clic destro (o Ctrl-clic) su `install.command` e scegli **Apri**.
+     2. Nel messaggio che compare scegli di nuovo **Apri**.
+     3. Su macOS 15 o successivi il pulsante **Apri** può mancare: fai clic su **Fine**, poi apri
+        **Impostazioni di Sistema → Privacy e sicurezza**, scorri fino al messaggio su
+        `install.command` e fai clic su **Apri comunque**. Poi fai di nuovo doppio clic su
+        `install.command`.
    - **Linux:** apri un terminale nella cartella estratta e scrivi `python3 install.py`.
 3. Rispondi alle domande. Premi Invio per accettare la cartella proposta (`C:\Orchestrator` su
    Windows, `~/Orchestrator` su macOS e Linux).
@@ -104,6 +110,25 @@ When you are ready, create your first project with: ork new-project
 Rispondi **y** (sì) alla domanda sull'elenco dei comandi (PATH): così puoi scrivere `ork` in
 qualsiasi nuova finestra del terminale. `ork` e `orchestrator` sono lo stesso comando, nome breve
 e nome per intero.
+
+**Solo su macOS** l'installazione può mostrare anche questo passo, perché i file scaricati hanno un
+contrassegno "scaricato da Internet". Rispondi **y**: il contrassegno viene tolto solo dai file di
+Orchestrator, e da quel momento `ork` e l'icona di Orchestrator si aprono con un doppio clic.
+
+```text
+== Opening Orchestrator with a double-click (macOS)
+macOS marked the Orchestrator files as "downloaded from the internet". Because of this mark, a double-click on them can be blocked.
+Remove this mark from the Orchestrator files in ~/Orchestrator? [y/n] y
+Done. Orchestrator opens with a double-click.
+```
+
+Se rispondi **n**, o se il contrassegno non si può togliere, l'installazione mostra i passi per aprire
+comunque un file (gli stessi descritti sopra per `install.command`; in italiano le voci sono **Apri**,
+**Impostazioni di Sistema**, **Privacy e sicurezza** e **Apri comunque**):
+
+```text
+If macOS still says that a file "cannot be opened": right-click it (or Control-click), choose Open, then Open again. On macOS 15 or newer: open System Settings, Privacy & Security, and click "Open Anyway".
+```
 
 Se qualcosa va storto:
 
@@ -268,11 +293,66 @@ Create the repository on the GitHub page. Fill it in like this:
 The page https://github.com/new was opened in your browser.
 Paste the repository address here (for example https://github.com/your-name/your-project): https://github.com/your-name/my-second-project
 Checking the repository...
-The repository can be used.
+The repository can be used. It is empty: Orchestrator will put a first version in it.
+The repository is empty. Orchestrator puts a first version in it so it can start working.
+If you already have files for this project, type their folder; press Enter to start with a short description file (README):
 ```
 
 Sulla pagina: nome del repository come indicato, scegli "Private", **non** aggiungere README,
 .gitignore o licenza, premi "Create repository" e copia l'indirizzo che compare.
+
+Se `gh` è installato e collegato, la procedura chiede invece chi può vedere il nuovo repository e se
+crearlo. Non viene ancora creato nulla: il repository viene creato solo alla fine, quando confermi
+l'intero progetto.
+
+```text
+Who can see the new repository?
+  1) Only you (private) (default)
+  2) Everybody (public)
+Choose a number from 1 to 2, or press Enter for the default:
+Create the private repository "my-second-project" on your GitHub account? (It is created at the end, when you confirm the whole project.) Type y for yes, n for no [y/N]: y
+The repository is empty. Orchestrator puts a first version in it so it can start working.
+If you already have files for this project, type their folder; press Enter to start with a short description file (README): ~/MyApp
+```
+
+Tieni **Only you (private)** (solo tu) a meno che tu voglia davvero che tutti vedano il progetto. Se
+rispondi `n` a "Create the private repository", la procedura apre invece la pagina di GitHub, come
+sopra.
+
+Un repository nuovo è vuoto, quindi Orchestrator vi mette una prima versione del progetto. Alla
+domanda sui tuoi file:
+
+- **premi Invio** per partire solo con un breve file di descrizione (README.md) con il nome del
+  progetto;
+- **oppure scrivi la cartella** che contiene già i tuoi file (per esempio `~/MyApp`, o
+  `C:\Projects\MyApp` su Windows). I file temporanei e di lock vengono esclusi (sezione 9).
+
+Se hai indicato una cartella, dopo il riepilogo finale (passo 6) arriva un'altra domanda, **prima che
+qualcosa vada online**. Elenca esattamente quali tuoi file verranno messi nel repository:
+
+```text
+These files of yours will be put online:
+  From the folder: ~/MyApp
+  To: a new private repository "my-second-project" on your GitHub account
+  Files: 2 (1 KB)
+    app.py
+    notes.txt
+  Everybody who can open that repository will be able to read them.
+Put these 2 files online? Type y for yes, n for no [y/N]: y
+Create the project? Type y for yes, n for no [Y/n]: y
+Creating the repository on GitHub...
+The repository was created: https://github.com/your-name/my-second-project.git
+Putting a first version in the repository...
+First version saved (2 files).
+
+The project "My second project" was created and is now your default project.
+```
+
+Leggi l'elenco. Rispondi **y** solo se ogni file può essere visto da chi può aprire il repository; non
+metterci mai password o dati personali (sezione 11). Con un repository pubblico l'avviso dice
+`Everybody on the Internet will be able to read them.` (tutti su Internet potranno leggerli). Rispondi
+**n** e non viene creato né messo online nulla: la procedura termina con `Nothing was created.` Togli
+dalla cartella i file che non devono andare online, poi scrivi di nuovo `ork new-project`.
 
 Se qualcosa va storto con GitHub, la procedura spiega e chiede di nuovo:
 

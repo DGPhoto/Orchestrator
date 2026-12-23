@@ -54,8 +54,13 @@ the download page for you. On Windows it also offers `winget install Python.Pyth
    (right-click, "Extract all" on Windows; double-click on macOS).
 2. Start the installer:
    - **Windows:** double-click `install.cmd`.
-   - **macOS:** double-click `install.command`. If macOS says it cannot open it, right-click it,
-     choose "Open", then "Open" again.
+   - **macOS:** double-click `install.command`. The first time, macOS may say that it cannot open
+     it, because it was downloaded from the Internet. Then:
+     1. In Finder, right-click (or Control-click) `install.command` and choose **Open**.
+     2. In the message that appears, choose **Open** again.
+     3. On macOS 15 or newer there may be no **Open** button: click **Done**, then open
+        **System Settings → Privacy & Security**, scroll down to the message about `install.command`
+        and click **Open Anyway**. Then double-click `install.command` again.
    - **Linux:** open a terminal in the extracted folder and type `python3 install.py`.
 3. Answer the questions. Press Enter to accept the suggested folder (`C:\Orchestrator` on
    Windows, `~/Orchestrator` on macOS and Linux).
@@ -100,6 +105,24 @@ When you are ready, create your first project with: ork new-project
 
 Answer **y** to the command list (PATH) question: then you can type `ork` in any new terminal
 window. `ork` and `orchestrator` are the same command, short and full name.
+
+**On macOS only**, the installer may also show this step, because the downloaded files carry a
+"downloaded from the internet" mark. Answer **y**: the mark is removed only from the Orchestrator
+files, and then `ork` and the Orchestrator icon open with a double-click.
+
+```text
+== Opening Orchestrator with a double-click (macOS)
+macOS marked the Orchestrator files as "downloaded from the internet". Because of this mark, a double-click on them can be blocked.
+Remove this mark from the Orchestrator files in ~/Orchestrator? [y/n] y
+Done. Orchestrator opens with a double-click.
+```
+
+If you answer **n**, or the mark cannot be removed, the installer shows the steps to open a file anyway
+(the same steps as for `install.command` above):
+
+```text
+If macOS still says that a file "cannot be opened": right-click it (or Control-click), choose Open, then Open again. On macOS 15 or newer: open System Settings, Privacy & Security, and click "Open Anyway".
+```
 
 If it goes wrong:
 
@@ -260,8 +283,61 @@ Create the repository on the GitHub page. Fill it in like this:
 The page https://github.com/new was opened in your browser.
 Paste the repository address here (for example https://github.com/your-name/your-project): https://github.com/your-name/my-second-project
 Checking the repository...
-The repository can be used.
+The repository can be used. It is empty: Orchestrator will put a first version in it.
+The repository is empty. Orchestrator puts a first version in it so it can start working.
+If you already have files for this project, type their folder; press Enter to start with a short description file (README):
 ```
+
+With `gh` installed and signed in, the wizard asks instead who can see the new repository and
+whether to create it. Nothing is created yet: the repository is created only at the end, when you
+confirm the whole project.
+
+```text
+Who can see the new repository?
+  1) Only you (private) (default)
+  2) Everybody (public)
+Choose a number from 1 to 2, or press Enter for the default:
+Create the private repository "my-second-project" on your GitHub account? (It is created at the end, when you confirm the whole project.) Type y for yes, n for no [y/N]: y
+The repository is empty. Orchestrator puts a first version in it so it can start working.
+If you already have files for this project, type their folder; press Enter to start with a short description file (README): ~/MyApp
+```
+
+Keep **Only you (private)** unless you really want everybody to see your project. If you answer `n`
+to "Create the private repository", the wizard opens the GitHub page instead, as shown above.
+
+A new repository is empty, so Orchestrator puts a first version of your project in it. At the
+question about your files:
+
+- **press Enter** to start with only a short description file (README.md) with the project name;
+- **or type the folder** that already holds your files (for example `~/MyApp`, or
+  `C:\Projects\MyApp` on Windows). Temporary and lock files are left out (section 9).
+
+If you typed a folder, the summary at the end (step 6) is followed by one more question, **before
+anything goes online**. It lists exactly which of your files will be put in the repository:
+
+```text
+These files of yours will be put online:
+  From the folder: ~/MyApp
+  To: a new private repository "my-second-project" on your GitHub account
+  Files: 2 (1 KB)
+    app.py
+    notes.txt
+  Everybody who can open that repository will be able to read them.
+Put these 2 files online? Type y for yes, n for no [y/N]: y
+Create the project? Type y for yes, n for no [Y/n]: y
+Creating the repository on GitHub...
+The repository was created: https://github.com/your-name/my-second-project.git
+Putting a first version in the repository...
+First version saved (2 files).
+
+The project "My second project" was created and is now your default project.
+```
+
+Read the list. Answer **y** only if every file may be seen by whoever can open the repository; never
+put passwords or personal data in it (section 11). With a public repository the warning says
+`Everybody on the Internet will be able to read them.` Answer **n** and nothing is created or put
+online: the wizard ends with `Nothing was created.` Move the files that must not go online out of
+the folder, then run `ork new-project` again.
 
 If it goes wrong with GitHub, the wizard explains and asks again:
 
