@@ -800,14 +800,14 @@ Every command uses your default project; add --instance FOLDER to use another pr
 <!-- section: privacy -->
 ## 11. Privacy
 
-**Non mettere mai dati di pazienti o altri dati personali nella cartella del progetto né nei task.**
+**Non mettere mai dati personali, password o dati di clienti nella cartella del progetto né nei task.**
 
 I file del progetto e il testo di task, domande e risposte vengono inviati ai servizi AI (per
 esempio OpenAI o Anthropic) perché possano scrivere e controllare il codice. Con GitHub vengono
 anche conservati online.
 
 - Usa esempi inventati al posto di nomi reali, date di nascita, indirizzi, numeri di telefono,
-  email, cartelle cliniche o codici identificativi.
+  email o numeri di documento.
 - Tieni i dati reali in un'altra cartella, fuori dalla cartella del progetto.
 - Se dei dati reali sono finiti nella cartella del progetto, ferma Orchestrator (`ork stop`) e
   toglili prima di riavviarlo.

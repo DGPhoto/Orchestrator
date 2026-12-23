@@ -774,14 +774,14 @@ Every command uses your default project; add --instance FOLDER to use another pr
 <!-- section: privacy -->
 ## 11. Privacy
 
-**Never put patient data or other personal data in the project folder or in the tasks.**
+**Never put personal data, passwords or customer data in the project folder or in the tasks.**
 
 The files of your project and the text of your tasks, questions and answers are sent to the AI
 services (for example OpenAI or Anthropic) so that they can write and check the code. With
 GitHub they are also stored online.
 
-- Use invented examples instead of real names, dates of birth, addresses, phone numbers, emails,
-  medical records or identifiers.
+- Use invented examples instead of real names, dates of birth, addresses, phone numbers, emails
+  or ID numbers.
 - Keep real data in another folder, outside the project folder.
 - If real data ended up in the project folder, stop Orchestrator (`ork stop`) and remove it before
   starting again.

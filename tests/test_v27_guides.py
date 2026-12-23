@@ -30,6 +30,11 @@ EMAIL = re.compile(r'[\w.+-]+@[\w-]+(\.[\w-]+)+')
 HOME_PATH = re.compile('(?i)(' + '|'.join(('/' + 'home/\\w', '/' + 'Users/\\w', '[a-z]:\\\\' + 'Users\\\\',
                                            '/' + 'tmp/', '/' + 'var/folders/', '/' + 'private/')) + ')')
 COMMAND_NAMES = ('ork', 'orchestrator')
+# Orchestrator is generic software: no words of the health sector (in pieces: this file holds none either).
+SECTOR = re.compile('(?i)' + '|'.join(('pat' + 'ient', 'paz' + 'ient', 'med' + 'ic', 'cli' + 'nic', 'sani' + 'tar',
+                                       'health' + ' data', 'gd' + 'pr')))
+# The wizard screen is real output: its example project name is the only text not checked.
+WIZARD_EXAMPLE = re.compile(r'A short name you will recognise, for example "[^"\n]*"\.')
 
 
 def read(path):
@@ -187,13 +192,32 @@ class NothingPersonal(GuideCase):
                     self.assertNotRegex(text, r'(?i)(?<![\w-])' + re.escape(login) + r'(?![\w-])',
                                         'no user name of the computer that wrote or checks the guide')
 
-    def test_privacy_section_warns_about_patient_and_personal_data(self):
-        words = {'en': ('patient data', 'personal data', 'AI services'),
-                 'it': ('dati di pazienti', 'dati personali', 'servizi AI')}
+    def test_privacy_section_warns_about_personal_and_customer_data(self):
+        words = {'en': ('personal data', 'passwords', 'customer data', 'AI services'),
+                 'it': ('dati personali', 'password', 'dati di clienti', 'servizi AI')}
         for lang, found in self.sections.items():
             body = ' '.join(dict((s[0], s[2]) for s in found)['privacy'].split())  # lines are wrapped
             for word in words[lang]:
                 self.assertIn(word, body, lang)
+
+
+class GenericSoftware(GuideCase):
+    def test_no_reference_to_the_health_sector(self):
+        texts = {lang: WIZARD_EXAMPLE.sub('', text) for lang, text in self.text.items()}
+        texts['readme'] = read(README)
+        texts['task document'] = read(ROOT / 'docs' / 'V4-V27.md')
+        texts['this test'] = read(ROOT / 'tests' / 'test_v27_guides.py')
+        for name, text in texts.items():
+            with self.subTest(file=name):
+                found = [f'{n}: {line}' for n, line in enumerate(text.splitlines(), 1) if SECTOR.search(line)]
+                self.assertEqual(found, [])
+
+    def test_the_wizard_example_is_the_real_one(self):
+        source = read(ROOT / 'orchestrator' / 'ui' / 'wizard.py')
+        for lang, text in self.text.items():
+            shown = WIZARD_EXAMPLE.findall(text)
+            self.assertEqual(len(shown), 1, lang)
+            self.assertIn(shown[0], source, f'{lang}: update the wizard screen in the guide')
 
 
 class StartHere(unittest.TestCase):

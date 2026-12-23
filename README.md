@@ -8,7 +8,7 @@ from installing Python to your first finished task:
 - English: [docs/guide/QUICKSTART-EN.md](docs/guide/QUICKSTART-EN.md)
 - Italiano: [docs/guide/GUIDA-RAPIDA-IT.md](docs/guide/GUIDA-RAPIDA-IT.md)
 
-Never put patient data or other personal data in a project or in a task: they are sent to the AI services.
+Never put personal data, passwords or customer data in a project or in a task: they are sent to the AI services.
 
 The rest of this page is technical documentation.
 
