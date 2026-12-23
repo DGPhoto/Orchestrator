@@ -238,7 +238,7 @@ def read_refs(text):
     """(heads {branch: id}, other references, HEAD branch) from ``git ls-remote --symref``, or None
     when a line cannot be understood. Lines end with LF; the first TAB separates the id (or
     ``ref: <target>``) from the name, which may hold any other character (V39, X14)."""
-    heads, others, symref = {}, [], None
+    heads, others, symref, detached = {}, [], None, False
     for line in (text or '').split('\n'):
         line = line.rstrip('\r')
         if not line:
@@ -254,8 +254,13 @@ def read_refs(text):
             return None
         if name.startswith('refs/heads/'):
             heads[name[len('refs/heads/'):]] = left
-        elif name != 'HEAD':
+        elif name == 'HEAD':
+            detached = True
+        else:
             others.append(re.sub(r'^refs/(tags/)?', '', name))
+    if detached and not heads:
+        # HEAD names a saved version that no branch holds: the repository is not empty (V39 gate).
+        others.append('HEAD')
     return heads, others, symref
 
 

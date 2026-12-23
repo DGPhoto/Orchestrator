@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from test_v32_support import Keys, RealGitCase, Result
+from orchestrator.core.storage import GIT_EMAIL
 from orchestrator.ui import wizard
 
 REMAINING = ('', '', '', '', '')     # coder, reviewer, coders, autonomy, check
@@ -165,8 +166,26 @@ class UnusualReferenceNames(RealGitCase):
         self.assertEqual(self.refs(), before)
         self.assertFalse(self.engine_instances.exists())
 
+    def test_detached_head_without_any_branch_or_tag(self):  # gate on 484a8ee
+        bare = ('--git-dir', str(self.bare))
+        blob = self.git(*bare, 'hash-object', '-w', '--stdin', input='precious').strip()
+        tree = self.git(*bare, 'mktree', input=f'100644 blob {blob}\tprecious.txt\n').strip()
+        commit = self.git('-c', 'user.name=human', '-c', f'user.email={GIT_EMAIL}', *bare, 'commit-tree', tree,
+                          '-m', 'saved', input='').strip()
+        self.git(*bare, 'update-ref', '--no-deref', 'HEAD', commit)
+        self.assertEqual(self.refs(), [])                           # no branch, no tag: only HEAD holds it
+        source = self.folder('wanted', {'wanted.txt': 'x'})
+        code = self.new('--name', 'Demo', '--github-url', str(self.bare), '--project-dir', str(source), '--yes',
+                        '--publish-files')
+        self.assert_clean_stop(code, 1)
+        self.assertIn('not empty', self.text)
+        self.assertEqual(self.refs(), [])
+        self.assertEqual(self.git(*bare, 'rev-parse', 'HEAD').strip(), commit)
+        self.assertFalse(self.engine_instances.exists())
+
     def test_lines_that_cannot_be_understood_stop(self):
         oid = '1' * 40
+        self.assertEqual(wizard.read_refs(f'{oid}\tHEAD\n'), ({}, ['HEAD'], None))
         self.assertEqual(wizard.read_refs(f'{oid}\trefs/tags/A\u00a0B\n'), ({}, ['A\u00a0B'], None))
         self.assertEqual(wizard.read_refs(f'ref: refs/heads/main\tHEAD\n{oid}\tHEAD\n{oid}\trefs/heads/main\n'),
                          ({'main': oid}, [], 'main'))
