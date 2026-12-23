@@ -388,7 +388,71 @@ class ProjectConfig:
             raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors))
 
 
+ROOT_FIELD = 'project.json'
+# Errors that malformed but syntactically valid JSON can raise while settings are merged and checked.
+STRUCTURE_ERRORS = (TypeError, AttributeError, KeyError, IndexError, ValueError, OverflowError, RecursionError)
+
+
+def structure_errors(data):
+    """Places where valid JSON has the wrong shape (V26, V4RC11-X02/X05): an object where an object
+    is read by key, a list where a list is read. Null counts as wrong: the engine reads these
+    sections by key. Each item is ``"<setting>: <reason>"``, like the other validation errors."""
+    if not isinstance(data, dict):
+        return [f'{ROOT_FIELD}: oggetto JSON richiesto ({{...}})']
+    errors = []
+
+    def need(value, kind, field):
+        if not isinstance(value, kind):
+            errors.append(f"{field}: {'oggetto' if kind is dict else 'lista'} richiesto")
+            return False
+        return True
+
+    for key, default in DEFAULTS.items():
+        if isinstance(default, dict) and key in data:
+            need(data[key], dict, key)
+    # null is accepted where it always was (it reads as "not set"): project, repositories, roles.
+    for key in ('project', 'repositories', 'roles'):
+        if data.get(key) is not None:
+            need(data[key], dict, key)
+    if 'agents' in data:
+        need(data['agents'], dict, 'agents')
+    for group in ('repositories', 'agents'):
+        items = data.get(group)
+        if not isinstance(items, dict):
+            continue
+        for item_id, item in items.items():
+            if group == 'agents' and item is None:
+                continue  # merged with the agent defaults, then reported as a missing command
+            if need(item, dict, f'{group}.{item_id}') and group == 'agents':
+                for field, kind in (('error_patterns', dict), ('capabilities', list)):
+                    if item.get(field) is not None:
+                        need(item[field], kind, f'agents.{item_id}.{field}')
+    governance = data.get('governance')
+    if isinstance(governance, dict):
+        for field, kind in (('humans', dict), ('question_routing', dict),
+                            ('plan_approvers', list), ('operator_roles', list)):
+            if field in governance:
+                need(governance[field], kind, f'governance.{field}')
+        humans = governance.get('humans')
+        if isinstance(humans, dict):
+            for hid, human in humans.items():
+                if need(human, dict, f'governance.humans.{hid}') and 'roles' in human:
+                    need(human['roles'], list, f'governance.humans.{hid}.roles')
+    validation = data.get('validation')
+    if isinstance(validation, dict):
+        for field in ('steps', 'pre_steps'):
+            if field in validation:
+                need(validation[field], list, f'validation.{field}')
+    review = data.get('review')
+    if isinstance(review, dict) and 'verdict_labels' in review:
+        need(review['verdict_labels'], dict, 'review.verdict_labels')
+    return errors
+
+
 def load_config(instance_dir, source=None):
+    """The project settings, or ConfigError. Any problem of the file (missing, not JSON, JSON of the
+    wrong shape) is a ConfigError, never another exception: callers such as stop and pause rely on
+    it to fall back to the settings in use by the engine (V26, V4RC11-X02)."""
     root = Path(instance_dir)
     path = root / 'project.json'
     try:
@@ -399,6 +463,18 @@ def load_config(instance_dir, source=None):
         raise ConfigError(f'project.json assente in {root}')
     except json.JSONDecodeError as ex:
         raise ConfigError(f'project.json non è JSON valido: {ex}')
-    config = ProjectConfig(data, root)
+    except RecursionError as ex:
+        raise ConfigError('project.json non è JSON valido: annidamento eccessivo') from ex
+    errors = structure_errors(data)
+    if errors:
+        raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors))
+    try:
+        config = ProjectConfig(data, root)
+    except ConfigError:
+        raise
+    except STRUCTURE_ERRORS as ex:
+        # Safety net for shapes not listed in structure_errors: still a settings problem.
+        raise ConfigError(f'Configurazione non valida:\n- {ROOT_FIELD}: struttura non valida '
+                          f'({type(ex).__name__}: {ex})') from ex
     config.source = source
     return config
