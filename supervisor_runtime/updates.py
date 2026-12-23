@@ -91,6 +91,14 @@ def message_retry_later(reason, next_check, now=None, tz=None):
         causes.get(reason, causes['network']), format_when(next_check, now, tz))
 
 
+def message_install_later(version, reason, next_check, now=None, tz=None):
+    """The new version was found but could not be selected yet (e.g. a file in use)."""
+    causes = {'permission': 'no permission to change the Orchestrator folder, or a file is in use',
+              'disk': 'the Orchestrator folder could not be written'}
+    return 'Version %s could not be installed yet (%s). Will try again at %s.' % (
+        version_name(version), causes.get(reason, causes['disk']), format_when(next_check, now, tz))
+
+
 LEVELS = {'available': 'INFO', 'waiting': 'INFO', 'installing': 'INFO', 'updated': 'OK',
           'rolled_back': 'ERROR', 'retry_later': 'WARN'}
 
@@ -149,14 +157,18 @@ def pointer_record(root):
     return data
 
 
+def usable_pointer(root):
+    """pointer_record(root) only if its folder still holds an engine, else None."""
+    record = pointer_record(root)
+    if record and (Path(record['path']) / 'orchestrator' / '__init__.py').is_file():
+        return record
+    return None
+
+
 def engine_directory(root, base):
     """Folder to start the engine from: the selected version if usable, else `base`."""
-    record = pointer_record(root)
-    if record:
-        path = Path(record['path'])
-        if (path / 'orchestrator' / '__init__.py').is_file():
-            return path
-    return Path(base)
+    record = usable_pointer(root)
+    return Path(record['path']) if record else Path(base)
 
 
 def _pointer_data(record):
@@ -226,6 +238,7 @@ class Updater:
         self.path = self.root / STATE_FILE
         self._retry_at = 0        # also kept in memory: the journal may not be writable
         self._retry_reason = None
+        self._install_retry_at = 0  # pointer could not be written: do not try again before this
         try:
             self.s = self.load()
         except OSError:
@@ -263,8 +276,9 @@ class Updater:
         write(self.path, self.s)
 
     def current(self):
-        """Engine record now selected: the pointer, else the base installation."""
-        return pointer_record(self.root) or self.base
+        """Engine actually started: the pointer if its folder is usable, else the base
+        installation (same choice as engine_directory())."""
+        return usable_pointer(self.root) or self.base
 
     def status(self):
         return {'channel': self.channel, 'phase': self.s['phase'], 'current': version_name(self.current()),
@@ -308,7 +322,7 @@ class Updater:
             return
         if self.clock() >= max(self.s.get('next_check') or 0, self._retry_at):
             results.append(self.check())
-        if self.s['phase'] == 'PENDING':
+        if self.s['phase'] == 'PENDING' and self.clock() >= self._install_retry_at:
             results.append(self.activate())
 
     def recover(self):
@@ -351,19 +365,24 @@ class Updater:
         except Exception as ex:  # no network, no permission, bad release: never block
             return self._retry(classify_error(ex))
 
-    def _retry(self, reason, save=True):
+    def _retry(self, reason, save=True, version=None):
         now = self.clock()
-        if reason == self._retry_reason and now < self._retry_at:
+        key = (reason, version_name(version) if version else None)
+        if key == self._retry_reason and now < self._retry_at:
             return Result('retry_later', next_check=self._retry_at)  # already announced
         nxt = now + self.retry_seconds
-        self._retry_reason, self._retry_at = reason, nxt
+        self._retry_reason, self._retry_at = key, nxt
         if save:
             self.s.update(last_check=now, next_check=nxt, last_error=reason)
             try:
                 self.save()
             except OSError:
                 pass  # cannot even write the journal: still report, retry later
-        return Result('retry_later', message_retry_later(reason, nxt, now, self.tz), next_check=nxt)
+        if version:
+            text = message_install_later(version, reason, nxt, now, self.tz)
+        else:
+            text = message_retry_later(reason, nxt, now, self.tz)
+        return Result('retry_later', text, version_name(version) if version else None, nxt)
 
     # -- activation
     def activate(self):
@@ -393,7 +412,9 @@ class Updater:
             self.s.update(phase='PENDING', pending=pending, current=previous, previous=None,
                           trial_started=None, trial_deadline=None, notify=False)
             self.save()
-            return self._retry(classify_local_error(ex))
+            result = self._retry(classify_local_error(ex), version=pending)
+            self._install_retry_at = result.next_check  # paced like any other retry
+            return result
         self._switched(pending)
         return Result('installing', message_installing(pending), version_name(pending))
 
