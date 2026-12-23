@@ -98,19 +98,39 @@ def linux_identity(pid):
 
 
 def linux_group_live(pid):
-    # Detect descendants even if the group leader has exited; zombies own no files.
-    if not (_PROC / 'self' / 'stat').exists():
+    """True if a non-zombie process is in group ``pid`` (the leader may have exited), False only when
+    every process of the scan was read and none is a member, None (unknown) otherwise.
+
+    Detects descendants even if the group leader has exited; zombies own no files. A process that
+    disappears during the scan (no stat file any more) is certainly not a member. A stat file that
+    cannot be read (permission, I/O error) or is malformed could be the only live member: then
+    there is no proof of absence and the answer is None, never False (V26, V4RC13-X03).
+    """
+    if not _valid_pid(pid) or not (_PROC / 'self' / 'stat').exists():
         return None
-    for p in _PROC.iterdir():
+    unknown = False
+    try:
+        entries = list(_PROC.iterdir())
+    except OSError:
+        return None
+    for p in entries:
         if not p.name.isdigit():
             continue
         try:
-            stat = _proc_read(p / 'stat').rsplit(')', 1)[1].split()
-            if int(stat[2]) == pid and stat[0] != 'Z':
-                return True
-        except (OSError, ValueError, IndexError):
+            text = _proc_read(p / 'stat')
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # exited during the scan: certainly not a live member
+        except (OSError, UnicodeDecodeError):
+            unknown = True
             continue
-    return False
+        parts = text.rsplit(')', 1)
+        stat = parts[1].split() if len(parts) == 2 else []
+        if len(stat) < 3 or len(stat[0]) != 1 or not _START_TICKS.fullmatch(stat[2]):
+            unknown = True
+            continue
+        if int(stat[2]) == pid and stat[0] != 'Z':
+            return True
+    return None if unknown else False
 
 
 # --- macOS (Darwin) -------------------------------------------------------
@@ -365,7 +385,9 @@ def _ended(rec, recover=False):
         if same is False:
             return True   # well-formed different boot: the recorded group cannot exist any more
         if group_live(pid) is False:
-            return True
+            # The empty group is proof only if the leader read agrees: an unreadable leader is
+            # never taken for a vanished one (V26, V4RC13-X03).
+            return process_lookup(pid)[0] != UNKNOWN
         if recover:
             state, current = process_lookup(pid)
             if state == PRESENT and current == identity:
