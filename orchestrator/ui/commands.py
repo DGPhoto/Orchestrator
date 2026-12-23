@@ -26,7 +26,8 @@ import time
 from pathlib import Path
 
 from .. import __version__
-from ..core.config import ROOT_FIELD, STRUCTURE_ERRORS, ConfigError, IdentityError, load_config
+from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, STRUCTURE_ERRORS, ConfigError, IdentityError,
+                           load_config)
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
 from . import home, platform_open
@@ -957,6 +958,24 @@ def _available(ctx, program):
     return bool(ctx.which(program))
 
 
+# V33 (C59): "env.set" reaches every program Orchestrator starts, also the tests and scripts run to
+# check the work, which the AI assistants write. A secret there could be read and sent elsewhere.
+SECRET_ENV_PROBLEM = ('These variables in "env.set" look like secrets: {names}. Every program Orchestrator '
+                      'starts gets them, also the tests and scripts that check the work.')
+SECRET_ENV_FIX = ('Remove them from "env.set". Set the secret in the environment where Orchestrator starts, '
+                  'and list its name under "env.agent_private" with the AI assistants allowed to use it, '
+                  'for example "MY_TOKEN": ["assistant-1"].')
+
+
+def secret_env_names(ex):
+    """Names refused in env.set because they look like secrets (V33), in the order of the error."""
+    names = []
+    for name, reason in re.findall(r'^- env\.set\.(.+?): (.*)$', str(ex), re.M):
+        if SECRET_IN_ENV_SET in reason and name not in names:
+            names.append(name)
+    return names
+
+
 def doctor_checks(ctx, instance=None, project_error=None):
     """Yield (level, message, fix). Never sends requests to the AI assistants."""
     v = ctx.version_info
@@ -1006,6 +1025,9 @@ def doctor_checks(ctx, instance=None, project_error=None):
     except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
         yield 'ERROR', f'The project settings have a problem. {settings_problem(ex)}', \
             f'Correct {instance / "project.json"} or create the project again with: ork new-project'
+        secrets = secret_env_names(ex)
+        if secrets:
+            yield 'ERROR', SECRET_ENV_PROBLEM.format(names=', '.join(secrets)), SECRET_ENV_FIX
         return
     yield 'OK', 'Project settings are valid', None
     problem = None if _read(instance / 'state' / 'service.json', {}).get('plan') else plan_problem(instance)

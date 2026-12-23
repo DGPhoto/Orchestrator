@@ -15,6 +15,20 @@ No credentials in the config. Run in the operator's existing login session;
 confirm git fetch and the installed agent CLI authentication work there.
 Install tzdata manually if ZoneInfo fails, not via the updater.
 
+## Secrets (V33)
+
+Never put a secret in "env.set" of project.json: it reaches every program
+the engine starts, including the tests and scripts that check the work,
+which are written by the agents. Names that look like secrets (*_KEY,
+*_TOKEN, *_SECRET, *_PASSWORD, *_API_KEY, any case) are refused there,
+and "ork doctor" explains why. Instead, set the secret in the environment
+of the operator session that starts the engine and list it under
+"env.agent_private" with the agents allowed to use it, for example
+"env": {"agent_private": {"MY_TOKEN": ["assistant-1"]}}.
+Validation, git and hooks never receive those variables. If a secret-like
+name still reaches "env.set", it is removed from those processes and the
+engine log shows a WARN with the name only, never the value.
+
 Create a GitHub ruleset for refs/tags/engine/* allowing only the release owner to
 create/update/delete tags. Verify it works before enabling unattended
 activation. RC7 trusts these tags, without signatures.
