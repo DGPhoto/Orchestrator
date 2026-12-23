@@ -27,7 +27,7 @@ from pathlib import Path
 
 from ..ui.activity import local_time
 from ..ui.term import colorize
-from .eventlog import redact
+from .eventlog import _secret_values, redact
 from .util import ProcessLock, is_locked, iso, stamp
 
 FORMAT_VERSION = 1
@@ -50,10 +50,25 @@ OUTCOMES = {
 }
 BOOT_TOLERANCE_SECONDS = 120        # boot time estimates move a little between readings
 
-SENSITIVE_KEY = re.compile(r'(?i)(api[_-]?key|^key$|_key$|token|secret|passw|credential|cookie|'
-                           r'private[_-]?key|^auth$|authorization)')
+# Names whose value is a secret: options, settings, variables (``api_key``, ``AWS_SECRET_ACCESS_KEY``, ...).
+SENSITIVE_KEY = re.compile(
+    r'(?i)(token|secret|passw|passphrase|credential|cookie|authorization|^auth$|[_.-](?:auth|pass|pwd)$|^pwd$|'
+    r'(?:api|access|private|ssh|signing|encryption|master)[_.-]?key|(?:^|[_.-])keys?$|(?-i:[a-z0-9]Keys?$))')
+# Options also count when "key" is a word in the middle (``--key-file``).
+SENSITIVE_FLAG = re.compile(r'(?i)^-+(?:pass|(?:[\w.-]*[_.-])?keys?(?:[_.-][\w.-]*)?)$')
+# Amounts of tokens (``max_tokens: 4000``) are not secrets.
+TOKEN_AMOUNT = re.compile(r'(?i)^(?=.*tokens?)(?=.*(?:^|[_.-])(?:max|min|limit|count|budget|total|used|input|'
+                          r'output|num|per)(?:[_.-]|$))')
+AMOUNT = re.compile(r'^\d[\d_.,]*$')
 ENVIRONMENT_KEYS = {'env', 'environ', 'environment', 'variables', 'env_vars'}
-SENSITIVE_FLAG = re.compile(r'(?i)^-{1,2}[\w-]*(key|token|secret|passw|credential|cookie)[\w-]*$')
+# "name=value", "name: value", '"name": "value"' and "--name value" inside a text.
+_NAMED = re.compile(r'(?<![\w.\-])([\w.\-]+)(?:(\\?["\']?)[ \t]*([=:])[ \t]*|[ \t]+)')
+_QUOTED = r'"(?:\\.|[^"\\])*(?:"|$)|' r"'(?:\\.|[^'\\])*(?:'|$)"
+_NAMED_VALUE = re.compile(_QUOTED + r'|\S+', re.DOTALL)
+_HEADER_VALUE = re.compile(_QUOTED + r'|[^\r\n]+', re.DOTALL)       # "Authorization: Basic abc", "Cookie: a=b; c=d"
+_OPTION = re.compile(r'-[\w.\-]+')
+_WHOLE_ARG =re.compile(r'^([\w.\-]+)=(.+)$', re.DOTALL)
+_URL_LOGIN = re.compile(r'(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]*://)([^\s/?#]*)@')
 _ANSI = re.compile(r'(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]')
 _warned = set()
 
@@ -82,6 +97,11 @@ def _warn(message):
         print(message, file=sys.stderr, flush=True)
     except Exception:
         pass
+
+
+def _warn_not_written(error):
+    _warn(f'Could not write the history ({error}). Check the free disk space and the folder permissions. '
+          'Work continues normally.')
 
 
 def _clean_text(text):
@@ -114,7 +134,55 @@ def _home_pattern(home):
     else:
         body, flags = re.escape(text), 0
     # Whole path components only: not inside a longer path (/data/srv/x) or a longer name (/srv/x2).
-    return re.compile(r'(?<![\w.\\/-])' + body + r'(?=[\\/]|$|[\s"\'),;:\]])', flags)
+    # Also after "file://" and glued to a one-letter option (-C/srv/x).
+    before = (r'(?:(?<![\w.\\/-])|(?<=[Ff][Ii][Ll][Ee]://)|(?<=[Ff][Ii][Ll][Ee]:///)|'
+              r'(?<=^-[A-Za-z])|(?<=[\s"\']-[A-Za-z]))')
+    after = r'(?=[\\/]|$|[\s"\'),;:\]!?>|&]|\.+(?:$|[\s"\'),;:\]]))'
+    return re.compile(before + body + after, flags)
+
+
+def _is_secret(name, value, option=False):
+    """Whether ``value``, given to something called ``name``, must not be recorded."""
+    if value is None or value == '' or isinstance(value, bool):
+        return False
+    if not (SENSITIVE_KEY.search(name.lstrip('-')) or (option and SENSITIVE_FLAG.match(name))):
+        return False
+    return not (TOKEN_AMOUNT.search(name.lstrip('-')) and AMOUNT.match(str(value)))
+
+
+def _mask_login(match):
+    scheme, login = match.groups()
+    if ':' not in login and scheme.lower() not in ('http://', 'https://'):
+        return match.group(0)                   # ssh login with a user name only, no password
+    return f'{scheme}***@'                      # all of it: a token can be in the user name
+
+
+def _mask_named(text):
+    out, done, pos = [], 0, 0
+    while True:
+        m = _NAMED.search(text, pos)
+        if m is None:
+            break
+        pos = m.end()
+        name, quote, sign = m.groups()
+        option = name.startswith('-')
+        if sign is None and not option:
+            continue                            # plain words
+        if sign == ':' and not quote and name.lower() in ('key', 'keys'):
+            continue                            # "The key: ..." in a sentence
+        header = sign and name.lower().endswith(('authorization', 'cookie'))
+        value = (_HEADER_VALUE if header else _NAMED_VALUE).match(text, pos)
+        if value and _is_secret(name, value.group(0), option):
+            out.append(text[done:pos] + '***')
+            done = pos = value.end()
+    return ''.join(out) + text[done:]
+
+
+def _safe_text(text, pattern):
+    for secret in _secret_values():             # first: they may contain spaces or quotes
+        text = text.replace(secret, '***')
+    text = redact(_mask_named(_URL_LOGIN.sub(_mask_login, text)))
+    return pattern.sub('~', text) if pattern else text
 
 
 def sanitize(value, home=None, _pattern=None):
@@ -126,26 +194,29 @@ def sanitize(value, home=None, _pattern=None):
             k = str(k)
             if k.lower() in ENVIRONMENT_KEYS:
                 continue                        # environment variables are never recorded
-            out[k] = '***' if SENSITIVE_KEY.search(k) and v not in (None, '', False) \
-                else sanitize(v, _pattern=pattern or False)
+            out[_safe_text(k, pattern)] = '***' if _is_secret(k, v) else sanitize(v, _pattern=pattern or False)
         return out
     if isinstance(value, (list, tuple, set, frozenset)):
         items = list(value) if not isinstance(value, (set, frozenset)) else sorted(value, key=str)
-        out, mask_next = [], False
+        out, mask_next = [], None
         for item in items:
-            if mask_next and isinstance(item, str) and not item.startswith('-'):
-                out.append('***')
-                mask_next = False
+            name = item if isinstance(item, str) and _OPTION.fullmatch(item) else None
+            name = name if name and _is_secret(name, 'x', option=True) else None
+            if mask_next and _is_secret(mask_next, item, option=True):
+                out.append('***')               # also when it starts with "-": it can be the secret
+                mask_next = name
                 continue
-            mask_next = isinstance(item, str) and bool(SENSITIVE_FLAG.match(item))
+            mask_next = name
+            whole = _WHOLE_ARG.match(item) if isinstance(item, str) else None
+            if whole and _is_secret(whole.group(1), whole.group(2), option=True):
+                out.append(f'{whole.group(1)}=***')     # one argument: the value can contain spaces
+                continue
             out.append(sanitize(item, _pattern=pattern or False))
         return out
     if isinstance(value, Path):
         value = str(value)
     if isinstance(value, str):
-        text = redact(value)
-        if pattern:
-            text = pattern.sub('~', text)
+        text = _safe_text(value, pattern)
         if len(text) > MAX_TEXT:
             text = text[:MAX_TEXT - 1] + '…'
         return text
@@ -213,32 +284,47 @@ def _limits(instance, max_bytes, keep_archives):
     return max_bytes, keep_archives
 
 
+def _size(path):
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
 def _rotate_if_needed(instance, now, max_bytes, keep_archives):
+    """Move full files to the archive folder; a file that cannot be moved now is left for a later write.
+
+    ``history.jsonl`` is moved only when it is full itself, and ``history.log`` goes with it. If another
+    program keeps one of them open (Windows refuses to move it), only that file waits."""
     jsonl, log, _, archive = _paths(instance)
     if not max_bytes:
         return
-    sizes = []
-    for path in (jsonl, log):
-        try:
-            sizes.append(path.stat().st_size)
-        except FileNotFoundError:
-            pass
-    # Either file: if a reader kept one of them open (Windows), it is moved on a later write.
-    if not sizes or max(sizes) < max_bytes:
+    jsonl_full, log_full = _size(jsonl) >= max_bytes, _size(log) >= max_bytes
+    if not (jsonl_full or log_full):
         return
     archive.mkdir(parents=True, exist_ok=True)
     tag = stamp(now)
     n = 0
-    while (archive / f'{ARCHIVE_PREFIX}{tag}.jsonl').exists():
+    while any((archive / f'{ARCHIVE_PREFIX}{tag}{suffix}').exists() for suffix in ('.jsonl', '.log')):
         n += 1
         tag = f'{stamp(now)}-{n}'
-    for path, suffix in ((jsonl, '.jsonl'), (log, '.log')):
-        if path.exists():
+
+    def move(path, suffix):
+        try:
             os.replace(path, archive / f'{ARCHIVE_PREFIX}{tag}{suffix}')
+            return True
+        except OSError:
+            return False
+    jsonl_moved = jsonl_full and move(jsonl, '.jsonl')
+    if log_full or (jsonl_moved and _size(log)):
+        move(log, '.log')
     if keep_archives:
-        for old in _archives(instance)[:-keep_archives]:
-            old.unlink(missing_ok=True)
-            old.with_suffix('.log').unlink(missing_ok=True)
+        for suffix in ('.jsonl', '.log'):
+            for old in _archives(instance, suffix)[:-keep_archives]:
+                try:
+                    old.unlink(missing_ok=True)
+                except OSError:
+                    pass                        # open in another program: removed at a later rotation
 
 
 def _append(path, data):
@@ -274,12 +360,13 @@ def _write_entries(instance, entries, now, tz, max_bytes=None, keep_archives=Non
     try:
         _rotate_if_needed(instance, now, max_bytes, keep_archives)
     except OSError:
-        pass        # a reader holds the file open (Windows): rotate on a later write, write anyway
-    _append(jsonl, b''.join((json.dumps(e, ensure_ascii=False, separators=(', ', ': ')) + '\n').encode('utf-8')
-                            for e in entries))
+        pass        # rotate on a later write, write anyway
+    # ``backslashreplace``: a name that is not valid UTF-8 (Linux) becomes a JSON escape, read back unchanged.
+    _append(jsonl, b''.join((json.dumps(e, ensure_ascii=False, separators=(', ', ': ')) + '\n')
+                            .encode('utf-8', 'backslashreplace') for e in entries))
     try:
         text = ''.join(format_entry(e, tz)[1] + '\n' for e in entries)
-        _append(log, text.encode('utf-8'))
+        _append(log, text.encode('utf-8', 'backslashreplace'))
     except Exception:
         _warn('Could not write history.log. The history is still saved in history.jsonl.')
 
@@ -343,7 +430,7 @@ def open_session(instance, options=None, clock=None, *, tz=None, home=None, comm
     try:
         _locked_write(instance, write)
     except Exception as ex:
-        _warn(f'Could not write the history ({ex}). Work continues normally.')
+        _warn_not_written(ex)
     return holder.get('id') or _new_session_id(now, set())
 
 
@@ -364,7 +451,7 @@ def record(instance, session, kind, *, clock=None, tz=None, home=None, max_bytes
     try:
         _locked_write(instance, lambda: _write_entries(instance, [entry], now, tz, max_bytes, keep_archives))
     except Exception as ex:
-        _warn(f'Could not write the history ({ex}). Work continues normally.')
+        _warn_not_written(ex)
         return None
     return entry
 
@@ -391,7 +478,7 @@ def close_session(instance, session, outcome='stopped', summary=None, *, clock=N
     try:
         return bool(_locked_write(instance, write))
     except Exception as ex:
-        _warn(f'Could not write the history ({ex}). Work continues normally.')
+        _warn_not_written(ex)
         return False
 
 
@@ -412,12 +499,15 @@ def detect_unclean(instance, clock=None, *, engine_running=None, boot=None, mark
     (``engine_running(instance)``, by default: the engine lock is held). Each other open session gets
     the outcome ``power_off`` if the computer started again since the session began, ``crash`` if it
     did not, ``unexpected`` if this cannot be known. With ``mark`` (default) the session is closed in
-    the history with that outcome, so it is reported only once, even by two processes at once."""
+    the history with that outcome, so it is reported only once, even by two processes at once. If the
+    history cannot be written (a warning is shown) the sessions are returned anyway, and reported again
+    next time."""
     running = _engine_running if engine_running is None else engine_running
     now = _now(clock)
     found = []
 
-    def work():
+    def work(mark):
+        found.clear()
         sessions = list(_sessions(_read_all(instance)[0]).values())
         open_ones = [s for s in sessions if s['open']]
         if open_ones and running(instance):
@@ -439,19 +529,33 @@ def detect_unclean(instance, clock=None, *, engine_running=None, boot=None, mark
                                    'started': s['started'], 'summary': {}}))
         if mark and entries:
             _write_entries(instance, entries, now, tz, max_bytes, keep_archives)
-    if mark:
-        _locked_write(instance, work)
-    else:
-        work()
+    try:
+        if mark:
+            _locked_write(instance, lambda: work(True))
+        else:
+            work(False)
+    except Exception as ex:
+        _warn_not_written(ex) if mark else _warn(f'Could not read the history ({ex}). Work continues normally.')
+        if mark and not found:                  # it stopped before looking (for example the lock is busy)
+            try:
+                work(False)
+            except Exception:
+                pass
     return found
 
 
 # --- reading -----------------------------------------------------------------------------------
 
-def _archives(instance):
+def _archive_order(path):
+    """By time, then by number: ``X``, ``X-1``, ``X-2``, ..., ``X-10``."""
+    tag, _, number = path.stem[len(ARCHIVE_PREFIX):].partition('-')
+    return tag, int(number) if number.isdecimal() else 0, path.name
+
+
+def _archives(instance, suffix='.jsonl'):
     _, _, _, archive = _paths(instance)
     try:
-        return sorted(archive.glob(f'{ARCHIVE_PREFIX}*.jsonl'))
+        return sorted(archive.glob(f'{ARCHIVE_PREFIX}*{suffix}'), key=_archive_order)
     except OSError:
         return []
 
@@ -493,15 +597,23 @@ def _read_file(path, warnings):
 
 def _read_all(instance):
     jsonl, _, _, _ = _paths(instance)
-    warnings, entries = [], []
-    for path in (*_archives(instance), jsonl):
-        entries.extend(_read_file(path, warnings))
+    for _ in range(5):
+        warnings, entries = [], []
+        archives = _archives(instance)
+        for path in (*archives, jsonl):
+            entries.extend(_read_file(path, warnings))
+        if _archives(instance) == archives:
+            break                               # else: a rotation moved a file meanwhile, read again
     return entries, warnings
 
 
 def read_entries(instance):
     """All readable entries, oldest first, and the problems found: ``(entries, warnings)``."""
     return _read_all(instance)
+
+
+def _outcome(value):
+    return value if isinstance(value, str) and value in OUTCOMES else 'unexpected'
 
 
 def _sessions(entries):
@@ -529,7 +641,7 @@ def _sessions(entries):
         if kind == 'session_close':
             if s['open']:                       # the first close wins (a duplicate changes nothing)
                 s['open'] = False
-                s['outcome'] = data.get('outcome') if data.get('outcome') in OUTCOMES else 'unexpected'
+                s['outcome'] = _outcome(data.get('outcome'))
                 s['detected'] = bool(data.get('detected'))
                 s['ended'] = data.get('last_seen') if s['detected'] and data.get('last_seen') else e.get('ts')
                 s['summary'] = data.get('summary') if isinstance(data.get('summary'), dict) else {}
@@ -691,8 +803,25 @@ def _quote_arg(arg):
     return f'"{arg}"' if not arg or any(c.isspace() for c in arg) else arg
 
 
+def _when(ts, tz):
+    try:
+        return local_time(ts, tz)
+    except (ValueError, TypeError, OverflowError, OSError, AttributeError):
+        return 'unknown time'
+
+
 def describe_entry(entry, tz=None):
-    """``(level, phrase)`` for one history entry, in plain English (times inside in ``tz``)."""
+    """``(level, phrase)`` for one history entry, in plain English (times inside in ``tz``).
+
+    An entry with unexpected values (another version, a manual edit) is described in a generic way."""
+    try:
+        return _describe(entry, tz)
+    except Exception:
+        kind = _clean_text(str(entry.get('kind') or 'unknown')).replace('_', ' ').capitalize()
+        return 'INFO', f'{kind} (some details are not readable).'
+
+
+def _describe(entry, tz):
     kind = entry.get('kind') or 'unknown'
     data = entry.get('data') or {}
     sid = entry.get('session')
@@ -701,12 +830,12 @@ def describe_entry(entry, tz=None):
         if data.get('argv'):
             phrase += ' Command: ork ' + ' '.join(_quote_arg(a) for a in data['argv']) + '.'
     elif kind == 'session_close':
-        level, how = OUTCOMES.get(data.get('outcome'), OUTCOMES['unexpected'])
+        level, how = OUTCOMES[_outcome(data.get('outcome'))]
         phrase = f'Session {sid} {how}.'
         if data.get('detected'):
             phrase += ' Found when Orchestrator started again.'
             if data.get('last_seen'):
-                phrase += f' Last activity at {local_time(data["last_seen"], tz)}.'
+                phrase += f' Last activity at {_when(data["last_seen"], tz)}.'
         summary = _summary_text(data.get('summary'))
         if summary:
             phrase += f' Summary: {summary}.'
@@ -756,11 +885,7 @@ def describe_entry(entry, tz=None):
 def format_entry(entry, tz=None):
     """``(level, line)``: the ``history.log`` line of an entry (activity.log format, local time)."""
     level, phrase = describe_entry(entry, tz)
-    try:
-        when = local_time(entry.get('ts'), tz)
-    except (ValueError, TypeError, OverflowError, OSError, AttributeError):
-        when = 'unknown time'.ljust(25)
-    return level, f'{when}  {level:<10}{phrase}'
+    return level, f'{_when(entry.get("ts"), tz):<26}  {level:<10}{phrase}'
 
 
 def format_warning(warning):
@@ -774,16 +899,11 @@ def format_session_header(group, tz=None):
     """``(level, line)`` heading a session in ``ork history``."""
     if group['id'] is None:
         return 'INFO', 'Actions outside a session'
-    def when(ts):
-        try:
-            return local_time(ts, tz)
-        except (ValueError, TypeError, OverflowError, OSError, AttributeError):
-            return 'unknown time'
-    text = f'Session {group["id"]} — started {when(group["started"])}'
+    text = f'Session {group["id"]} — started {_when(group["started"], tz)}'
     if group['open']:
         return 'INFO', text + ', still open'
-    level, how = OUTCOMES.get(group['outcome'], OUTCOMES['unexpected'])
-    return level, text + f', {how}' + (f' at {when(group["ended"])}' if group.get('ended') else '')
+    level, how = OUTCOMES[_outcome(group['outcome'])]
+    return level, text + f', {how}' + (f' at {_when(group["ended"], tz)}' if group.get('ended') else '')
 
 
 def format_query(result, tz=None):
