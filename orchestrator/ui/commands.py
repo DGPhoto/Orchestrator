@@ -4,6 +4,7 @@
   ork pause | resume | status | questions | doctor | version | help
   ork log [--lines N] [--no-follow]               ork answer Q-007 "text" | --file FILE
   ork menu                                        numbered menu (also: ork alone, in a terminal)
+  ork task add                                    describe a new task, step by step (same as menu choice 6)
   ork new-project [--name N --storage S --project-dir D --github-url U --yes ...]
                                                   create a project step by step (V06, see wizard.py)
 
@@ -13,6 +14,7 @@ Processes, windows, PATH lookups, clock and streams (input too) come from ``Syst
 never start a real engine, terminal or AI assistant.
 """
 import argparse
+import errno
 import json
 import os
 import re
@@ -28,7 +30,7 @@ from ..core.config import ROOT_FIELD, STRUCTURE_ERRORS, ConfigError, IdentityErr
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
 from . import home, platform_open
-from .activity import local_time
+from .activity import STARTED, local_time
 from .term import colorize
 
 LAUNCHER_RECORD = 'launcher.json'      # state/launcher.json: PID of the last background start
@@ -42,6 +44,8 @@ CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 EXIT_BUSY = 3
 NO_PROJECT = ('No project is selected. Create one with: ork new-project '
               '(or choose an existing project folder with --instance FOLDER).')
+NO_TASKS = 'Your project has no tasks yet.'
+ADD_TASK = 'Add one with: ork task add (or menu: New task)'
 LEVEL_NAMES = ('OK', 'INFO', 'WARN', 'ERROR', 'QUESTION')
 
 
@@ -69,9 +73,10 @@ class System:
         self.pid_alive = pid_alive or _pid_alive
         self.tz = tz
         self.engine = Path(engine) if engine else home.ENGINE_DIR
-        self.open_url = open_url or _open_url
+        self.open_url = open_url or (lambda url: _open_url(url, self.platform, self.env))
         self._detect_drive = detect_drive
         self._cwd = cwd
+        self.output_closed = False      # nobody reads the output any more (for example: ork status | head -2)
 
     def detect_drive(self):
         """Google Drive for desktop folders ("My Drive"), for the project wizard."""
@@ -96,21 +101,56 @@ class System:
 
     def write(self, text, level=None, err=False, end='\n'):
         stream = self.stderr if err else self.stdout
+        if self.output_closed and not err:
+            return
         if level and 'NO_COLOR' not in self.env:
             text = colorize(text, level, stream)
         try:
-            stream.write(text + end)
-        except UnicodeEncodeError:
-            encoding = getattr(stream, 'encoding', None) or 'ascii'
-            stream.write((text + end).encode(encoding, 'replace').decode(encoding))
-        stream.flush()
+            try:
+                stream.write(text + end)
+            except UnicodeEncodeError:
+                encoding = getattr(stream, 'encoding', None) or 'ascii'
+                stream.write((text + end).encode(encoding, 'replace').decode(encoding))
+            stream.flush()
+        except OSError as ex:
+            if not _reader_gone(ex, self.platform):
+                raise
+            # The command goes on quietly: what the person asked for is never left half done (V28, V4UX-15).
+            self.output_closed = self.output_closed or not err
+            _discard(stream)
 
 
-def _open_url(url):
-    import webbrowser
+def _reader_gone(ex, platform):
+    """The program that was reading our output has ended. Windows reports it as an invalid argument."""
+    return isinstance(ex, BrokenPipeError) or (platform == 'win32' and ex.errno == errno.EINVAL)
+
+
+def _discard(stream):
+    """Send what is still to be written nowhere, so that Python does not complain again when it exits."""
+    if stream not in (sys.__stdout__, sys.__stderr__):
+        return
     try:
-        return bool(webbrowser.open(url))
-    except Exception:  # no browser on this computer: the wizard shows the address instead
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, stream.fileno())
+        os.close(nowhere)
+    except (OSError, ValueError):
+        pass
+
+
+def _open_url(url, platform=None, env=None):
+    """Open the address in a window of the browser. False when there is none: the caller shows the address.
+    A text browser is never started: it would take over the terminal of the wizard (V28, V4UX-21)."""
+    import webbrowser
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    if platform not in ('win32', 'darwin') and not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')):
+        return False
+    try:
+        browser = webbrowser.get()
+        if type(browser) is webbrowser.GenericBrowser:  # the class used for browsers that need a terminal
+            return False
+        return bool(browser.open(url))
+    except Exception:  # no browser on this computer
         return False
 
 
@@ -166,6 +206,37 @@ def start_in_progress(instance, ctx):
     epoch = record.get('epoch')
     return bool(type(epoch) in (int, float) and 0 <= ctx.now() - epoch < STARTING_GRACE_SECONDS
                 and ctx.pid_alive(record.get('pid')))
+
+
+def project_name(instance):
+    return _read(instance / 'state' / 'service.json', {}).get('project_name') or instance.name
+
+
+def others_running(instance, ctx):
+    """Other projects of this person that are working now: the folders where the wizard puts projects,
+    and the default project. A look only: no file is created in them."""
+    folders = [home.default_instance(ctx.settings)]
+    try:
+        folders += sorted((ctx.engine / 'instances').iterdir())
+    except OSError:
+        pass
+    out = []
+    for folder in folders:
+        try:
+            path = folder.expanduser().resolve() if folder else None
+            if (path and path != instance and path not in out and (path / 'project.json').is_file()
+                    and any((path / name).is_file() and is_locked(path / name)
+                            for name in ('instance.lock', 'supervisor.lock'))):
+                out.append(path)
+        except (OSError, RuntimeError):
+            continue
+    return out
+
+
+def others_note(others):
+    names = ', '.join(f'"{project_name(p)}"' for p in others)
+    return (f'Still running: {names} (another project). ' if len(others) == 1 else f'Still running: {names} (other '
+            'projects). ') + f'Stop {"it" if len(others) == 1 else "the first"} with: ork stop --instance "{others[0]}"'
 
 
 SETTINGS_FILE = 'the project settings (project.json)'
@@ -224,7 +295,8 @@ def identity_problem(who, roles=None):
             f'one of these roles: {", ".join(roles)}.')
 
 
-TECHNICAL_LOG = 'The details are in the technical log (logs/orchestrator.log in the project folder).'
+TECHNICAL_LOG = ("The details are in the technical log (logs/orchestrator.log in Orchestrator's own folder for this "
+                 'project; ork status shows where it is).')
 # Engine refusals that reach the simple commands (pause, resume, stop, answer), in plain English.
 REFUSALS = (
     ('modalità protetta', 'Work is paused for safety: only stop, pause, resume and answers are accepted now. '
@@ -236,7 +308,16 @@ REFUSALS = (
     ('Risposta precedente da riconciliare', 'An earlier answer is still being saved. Restart Orchestrator '
                                             '(ork stop, then ork start) and try again.'),
     ('richiesta senza firma valida', 'The request could not be verified and was ignored.'),
+    ('hash del piano diverso', 'The plan changed in the meantime, so nothing was changed. Try again.'),
+    ('Attendere la fine dei passi in corso', 'Some work is still running. Wait until it ends, then try again.'),
+    ('Approvazione inesistente', 'This approval is not needed any more. See what is waiting with: ork questions'),
 )
+# Words of the engine's internal messages (Italian). A text with any of them never reaches the person.
+INTERNAL_WORDS = re.compile(
+    r'(?i)\b(non|di|il|lo|gli|del|dello|della|dei|delle|dal|dalla|nel|nella|un|una|con|da|deve|devono|serve|'
+    r'nessun[oa]?|mancant[ei]|sconosciut[oai]|inesistent[ei]|assent[ei]|valid[oai]|invalid[oai]|obbligatori[oa]?|'
+    r'riconciliare|process[oi]|piano|comando|richiesta|domanda|revisione|azione|attesa|avviato|completato|'
+    r'richiede|ruolo|campo|errori|integrazione|occupato|incoerent[ei]|diverso|duplicat[oi]|lista|oggetto|stringa|vuot[oa]|ciclo|dipendenza)\b')
 
 
 def refusal(error):
@@ -261,7 +342,8 @@ def refusal(error):
     for start, english in REFUSALS:
         if start in text:
             return english
-    if '--as' in text or not text.isascii() or re.match(r'[A-Z][A-Za-z]*Error: ', text):
+    if ('--as' in text or not text.isascii() or re.match(r'[A-Z][A-Za-z]*Error: ', text)
+            or INTERNAL_WORDS.search(text)):
         return 'Orchestrator could not apply it now. ' + TECHNICAL_LOG
     return text
 
@@ -368,12 +450,36 @@ def plan_problem(instance):
     return None
 
 
+def tasks_to_approve(instance):
+    """How many tasks plan.json holds while no plan is installed yet (0 for a new project), else None:
+    a plan is installed, or plan.json is missing or cannot be used (``plan_problem`` explains that)."""
+    if _read(instance / 'state' / 'service.json', {}).get('plan') or plan_problem(instance):
+        return None
+    tasks = _read(instance / 'plan.json', {}).get('tasks')
+    return len(tasks) if isinstance(tasks, list) else None
+
+
+def plan_errors(errors):
+    """The plan problems found by the engine rules, in plain English: only the tasks they are about are
+    named (the rules write their reasons for the technical log)."""
+    names = []
+    for error in errors:
+        match = re.match(r'([A-Za-z0-9][\w.-]*): ', str(error))
+        if match and match.group(1) not in ('tasks', *names):
+            names.append(match.group(1))
+    where = f' Look at: {", ".join(names[:8])}.' if names else ''
+    return f'{PLAN_FILE} has problems.{where}'
+
+
 # Reasons the engine gives when it refuses to start (logged as "Avvio rifiutato: ..."), in plain English.
 START_REFUSALS = (
     ('Piano non valido', f'{PLAN_FILE} has problems. Correct it, then start again.'),
-    ('Piano installato', 'The saved copy of the approved plan does not match. Do not delete the state '
-                         'folder; ask for help with the technical log.'),
+    *((start, 'The saved copy of the approved plan does not match. Do not delete the state '
+              'folder; ask for help with the technical log.')
+      for start in ('Piano installato', 'Metadati del piano installato', 'Hash o revisione del piano installato')),
     ('Project folder:', 'The project folder cannot be used.'),
+    ('Automatic restart refused', 'It stopped too many times in a row, so it was not started again by itself.'),
+    ('Managed ', 'Another program is already looking after this project.'),
 )
 
 
@@ -400,7 +506,10 @@ def start_problem(instance, approve, console):
     except (ConfigError, OSError, UnicodeError, *STRUCTURE_ERRORS) as ex:
         return settings_problem(ex)
     problem = plan_problem(instance) if approve else None
-    return problem or start_refusal(_tail(console, 20))
+    problem = problem or start_refusal(_tail(console, 20))
+    if not problem and approve and not (instance / 'plan.json').exists():
+        return f'{PLAN_FILE} is missing. {ADD_TASK}'
+    return problem
 
 
 def cmd_start(a, ctx):
@@ -440,12 +549,16 @@ def _start(a, ctx, launched):
             return EXIT_BUSY
         svc = _read(instance / 'state' / 'service.json', {})
         approve = a.approve_plan or not svc.get('plan')
+        if tasks_to_approve(instance) == 0:
+            # A new project: nothing is wrong, one step is missing (V28, V4UX-06).
+            ctx.write(f'{NO_TASKS} {ADD_TASK}', 'WARN')
+            return 0
         identity(instance, 'plan_approvers' if approve else 'operator_roles')
         problem = plan_problem(instance) if approve else None
         if problem:
             # The engine would only fail and retry: say why now, in plain English (V26, V4RC11-X05).
             raise Stop(f'Orchestrator was not started. {problem}', 1)
-        command =[ctx.python, '-m', 'orchestrator', '--instance', str(instance), 'supervise']
+        command = [ctx.python, '-m', 'orchestrator', '--instance', str(instance), 'supervise']
         if approve:
             command.append('--approve-plan')
             ctx.write('The project plan will be approved and installed at the first start.')
@@ -495,7 +608,7 @@ def _start(a, ctx, launched):
         ctx.write('Follow the activity with: ork log')
     else:
         opened, message = ctx.open_window(instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen,
-                                          env=ctx.env, python=ctx.python, engine=ctx.engine)
+                                          env=ctx.env, python=ctx.python, engine=ctx.engine, sleep=ctx.sleep)
         ctx.write(message, None if opened else 'WARN')
         if opened:
             ctx.write('If no window appears, follow the activity with: ork log')
@@ -507,9 +620,14 @@ def cmd_stop(a, ctx):
     from .. import cli
     instance = find_instance(a, ctx)
     if engine_state(instance, ctx) == 'stopped':
-        ctx.write('Orchestrator is not running.')
+        others = others_running(instance, ctx)
+        if others:
+            ctx.write(f'The project "{project_name(instance)}" is not running.')
+            ctx.write(others_note(others), 'WARN')
+        else:
+            ctx.write('Orchestrator is not running.')
         return 0
-    rid = cli.post(instance, 'stop', identity(instance, 'operator_roles', live=True), {'now': a.now})
+    rid =cli.post(instance, 'stop', identity(instance, 'operator_roles', live=True), {'now': a.now})
     ctx.write('Stopping now. Unfinished work is kept for later.' if a.now
               else 'Stopping. Work in progress finishes first; this can take a while.')
     ctx.write('Waiting', end='')
@@ -519,6 +637,9 @@ def cmd_stop(a, ctx):
             if engine_state(instance, ctx) == 'stopped':
                 ctx.write('')
                 ctx.write('Orchestrator stopped.', 'OK')
+                others = others_running(instance, ctx)
+                if others:
+                    ctx.write(others_note(others), 'WARN')
                 return 0
             result = cli.processed_result(instance, rid)
             if result is not None and not result.get('ok'):
@@ -662,7 +783,7 @@ def cmd_log(a, ctx):
         if a.no_follow:
             return 0
         ctx.write('Following the activity. Press Ctrl+C to close.')
-        while True:
+        while not ctx.output_closed:
             ctx.sleep(1)
             try:
                 with open(path, 'rb') as f:
@@ -680,6 +801,7 @@ def cmd_log(a, ctx):
             *complete, pending = pending.split(b'\n')
             for raw in complete:
                 _show(ctx, raw.decode('utf-8', 'replace').rstrip('\r'))
+        return 0
     except KeyboardInterrupt:
         ctx.write('')
         return 0
@@ -712,13 +834,16 @@ def lines_backwards(f, end, block=65536):
 
 
 def last_error(instance):
-    """Most recent ERROR line of the whole activity log (searched from the end), or None."""
+    """Most recent ERROR line of the activity log since the last start (searched from the end), or None:
+    an error from before the last start is over (V28, V4UX-12)."""
     path = instance / 'logs' / 'activity.log'
     try:
         with open(path, 'rb') as f:
             for line in lines_backwards(f, os.fstat(f.fileno()).st_size):
                 if _level(line) == 'ERROR':
                     return line
+                if _level(line) == 'INFO' and line.split(None, 4)[4:] == [STARTED]:
+                    return None
     except OSError:
         return None
     return None
@@ -753,7 +878,9 @@ def cmd_status(a, ctx):
         ctx.write('Tasks: ' + ', '.join(f'{n} {k}' for k, n in counts.items()),
                   'ERROR' if counts['blocked'] else None)
     else:
-        ctx.write('Tasks: none yet')
+        ready = tasks_to_approve(instance)
+        ctx.write('Tasks: none yet' if ready is None else f'Tasks: none yet. {ADD_TASK}' if not ready
+                  else f'Tasks: {ready} ready for the first start')
 
     waiting = [q for q in _questions(instance) if q.get('status') == 'open']
     if waiting:
@@ -762,7 +889,8 @@ def cmd_status(a, ctx):
         ctx.write('Questions: none')
 
     # At most STATUS_LINES lines in all: beyond the room left, the AI services are grouped in one line.
-    room = STATUS_LINES - 5 - bool(svc.get('safe_mode'))
+    others = others_running(instance, ctx)
+    room = STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others)
     problems = []
     for sid, s in sorted(_read(instance / 'state' / 'services.json', {}).items()):
         if not isinstance(s, dict) or s.get('status') in (None, 'AVAILABLE'):
@@ -787,6 +915,8 @@ def cmd_status(a, ctx):
 
     error = last_error(instance)
     ctx.write(f'Last error: {error}' if error else 'Last error: none', 'ERROR' if error else None)
+    if others:
+        ctx.write(others_note(others), 'WARN')
     return 0
 
 
@@ -866,7 +996,7 @@ def doctor_checks(ctx, instance=None, project_error=None):
     if instance is None:
         yield 'WARN', project_error or 'No project is selected.', 'Create a project with: ork new-project'
         return
-    yield 'OK', f'Project folder: {instance}', None
+    yield 'OK', f"Project: {project_name(instance)} (Orchestrator's files for it: {instance})", None
     for folder in (instance, instance / 'logs', instance / 'state'):
         if not _writable(folder):
             yield 'ERROR', f'The folder {folder} cannot be written.', \
@@ -878,6 +1008,11 @@ def doctor_checks(ctx, instance=None, project_error=None):
             f'Correct {instance / "project.json"} or create the project again with: ork new-project'
         return
     yield 'OK', 'Project settings are valid', None
+    problem = None if _read(instance / 'state' / 'service.json', {}).get('plan') else plan_problem(instance)
+    if problem:
+        yield 'ERROR', problem, f'Correct {instance / "plan.json"}, or ask for help.'
+    elif tasks_to_approve(instance) == 0:
+        yield 'WARN', NO_TASKS, ADD_TASK
     for aid, agent in sorted(cfg.agents.items()):
         command = agent.get('command') or []
         program = str(command[0]) if command else ''
@@ -919,7 +1054,10 @@ def cmd_doctor(a, ctx):
     if errors:
         ctx.write(f'{errors} problem(s) found. Follow the "Fix" lines above, then run: ork doctor', 'ERROR')
         return 1
-    ctx.write('Everything needed is in place.' + (' See the notes above.' if warnings else ''), 'OK')
+    if warnings:
+        ctx.write('This computer is ready, but something is still to do: follow the "Fix" lines above.', 'WARN')
+    else:
+        ctx.write('Everything needed is in place.', 'OK')
     return 0
 
 
@@ -935,6 +1073,7 @@ HELP = """Orchestrator commands:
   ork log             Follow the activity (--lines N: lines shown first; Ctrl+C closes)
   ork questions       Show the questions waiting for your answer
   ork answer Q-007 "your answer"
+  ork task add        Describe a new task, step by step, and add it to the plan
   ork doctor          Check this computer and tell how to fix problems
   ork menu            Menu with numbered choices (also: ork with nothing after it)
   ork new-project     Create a new project, step by step
@@ -966,6 +1105,16 @@ def cmd_menu(a, ctx):
     return run_menu(a, ctx)
 
 
+def cmd_task(a, ctx):
+    """``ork task add``: the same steps as menu choice 6."""
+    from .menu import Menu
+    try:
+        return Menu(a, ctx).do_new_task()
+    except EOFError:  # closed window or end of a script, before the confirmation
+        ctx.write('No more answers were given. Nothing was saved.', 'WARN')
+        return 1
+
+
 def cmd_new_project(a, ctx):
     from .wizard import cmd_new_project as run_wizard
     return run_wizard(a, ctx)
@@ -975,7 +1124,7 @@ COMMANDS = {
     'start': cmd_start, 'stop': cmd_stop, 'pause': cmd_pause, 'resume': cmd_resume, 'status': cmd_status,
     'log': cmd_log, 'questions': cmd_questions, 'answer': cmd_answer, 'doctor': cmd_doctor,
     'version': cmd_version, 'help': cmd_help,
-    'menu': cmd_menu, 'new-project': cmd_new_project,
+    'menu': cmd_menu, 'new-project': cmd_new_project, 'task': cmd_task,
 }
 DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
@@ -1002,6 +1151,7 @@ def parser():
         add(name)
     from .wizard import add_options
     add_options(add('new-project'))
+    add('task').add_argument('action', nargs='?', choices=('add',), default='add')
     sp = add('log')
     sp.add_argument('--lines', type=int, default=20, metavar='N')
     sp.add_argument('--no-follow', action='store_true')

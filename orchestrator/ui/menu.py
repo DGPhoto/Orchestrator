@@ -21,7 +21,7 @@ from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
 from . import commands
 from .commands import (Stop, _questions, _read, _when, engine_state, find_instance, identity, one_line,
-                       settings_problem)
+                       others_running, plan_errors, project_name, settings_problem)
 
 ITEMS = (  # (key, title, one-line explanation, method)
     ('1', 'Start', 'Start working in the background and open the activity window.', 'do_start'),
@@ -38,6 +38,7 @@ ITEMS = (  # (key, title, one-line explanation, method)
 STAGES = {'start': 'permission to start the work on this task',
           'integrate': 'permission to put the finished work into the project'}
 NEW_TASK_REASON = 'New task added from the menu'
+KEPT = {'github': 'GitHub (online)', 'gdrive': 'Google Drive', 'local': 'this computer'}
 WHOLE_PROJECT = '*'
 PATH_EXAMPLE = 'for example: src/ or docs/guide.md'
 
@@ -243,7 +244,7 @@ class Menu:
         """One line of input. EOFError at the end of the input."""
         ctx = self.ctx
         stdin = ctx.stdin
-        if stdin is None:
+        if stdin is None or ctx.output_closed:  # nobody can answer a question that cannot be seen
             raise EOFError
         if stdin is sys.stdin and ctx.stdout is sys.stdout:
             return input(prompt).strip()
@@ -261,12 +262,17 @@ class Menu:
             ctx.write(text)  # nobody typed it: show it, so a scripted session reads well
         return text
 
-    def confirm(self, prompt):
-        answer = self.read(f'{prompt} Type y for yes, n for no [n]: ').lower()
-        if answer in ('y', 'yes'):
-            return True
-        self.say('Nothing was changed.')
-        return False
+    def confirm(self, prompt, default=False):
+        """With ``default`` True, Enter means yes and an unclear answer is asked again: what the person
+        typed so far is lost only by a clear no (V28, V4UX-10)."""
+        while True:
+            answer = self.read(f'{prompt} Type y for yes, n for no [{"Y/n" if default else "n"}]: ').lower()
+            if answer in ('y', 'yes') or (default and not answer):
+                return True
+            if not default or answer in ('n', 'no'):
+                self.say('Nothing was changed.')
+                return False
+            self.say('Type y for yes or n for no.', 'ERROR')
 
     def args(self, **values):
         return argparse.Namespace(instance=getattr(self.a, 'instance', None), **values)
@@ -293,17 +299,20 @@ class Menu:
                 return
             if choice == '0':
                 return
+            if not choice:
+                continue  # Enter alone, for example "to go on" after a choice: only the menu again (V28, V4UX-13)
             item = next((i for i in ITEMS if i[0] == choice), None)
             if item is None:
-                shown = f'"{choice}" is not a choice.' if choice else 'You did not type a number.'
-                self.say(f'{shown} Type one of the numbers from 0 to 9, then press Enter.', 'ERROR')
+                self.say(f'"{one_line(choice, 40)}" is not a choice. Type one of the numbers from 0 to 9, then press '
+                         'Enter.', 'ERROR')
                 continue
             self.say('')
             self.say(f'{item[1]}: {item[2]}')
             try:
                 getattr(self, item[3])()
             except Stop as ex:
-                self.say(str(ex), 'ERROR')
+                hint = ' In this menu: choose 8.' if 'Create one with: ork new-project' in str(ex) else ''
+                self.say(str(ex) + hint, 'ERROR')
             except KeyboardInterrupt:
                 self.say('')
                 self.say('Cancelled. Back to the menu.')
@@ -321,8 +330,7 @@ class Menu:
             self.say('Orchestrator menu (no project found: choose 8 to create one)')
             count = ''
         else:
-            name = _read(instance / 'state' / 'service.json', {}).get('project_name') or instance.name
-            self.say(f'Orchestrator menu - project: {name}')
+            self.say(f'Orchestrator menu - project: {project_name(instance)}')
             (questions, approvals), _ = waiting_for_you(instance)
             n = len(questions) + len(approvals)
             count = f' ({n})'
@@ -337,7 +345,15 @@ class Menu:
     def do_stop(self):
         instance = self.project()
         if engine_state(instance, self.ctx) == 'stopped':
-            self.say('Orchestrator is not running.')
+            others = others_running(instance, self.ctx)
+            if not others:
+                self.say('Orchestrator is not running.')
+                return 0
+            self.say(f'The project "{project_name(instance)}" is not running.')
+            for other in others:
+                if self.confirm(f'Another project, "{project_name(other)}", is still running. Stop it? Work in '
+                                'progress finishes first; nothing is lost.'):
+                    commands.cmd_stop(argparse.Namespace(instance=str(other), now=False, wait=600.0), self.ctx)
             return 0
         if not self.confirm('Stop Orchestrator? Work in progress finishes first; nothing is lost.'):
             return 0
@@ -351,7 +367,7 @@ class Menu:
 
     def do_project(self):
         instance = self.project()
-        self.say(f'Project folder: {instance}')
+        self.say(f"Orchestrator's files for this project: {instance}")
         try:
             cfg = load_config(instance)
         except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
@@ -366,8 +382,11 @@ class Menu:
             self.say(f"AI assistant that checks the code: {roles['reviewer']}")
         steps = [s.get('name') for s in cfg.data['validation']['steps'] if isinstance(s, dict)]
         self.say('Automatic checks: ' + (', '.join(map(str, steps)) or 'none'))
-        storage = (cfg.data.get('storage') or {}).get('mode', 'github')
-        self.say(f'Where the project is kept: {storage}')
+        storage = cfg.data.get('storage') or {}
+        mode = storage.get('mode', 'github')
+        self.say(f'Where the project is kept: {KEPT.get(mode, mode)}')
+        if storage.get('project_dir'):
+            self.say(f"Project folder (your program): {storage['project_dir']}")
         self.say(f"AI assistants writing code at the same time: {cfg.data['workers']['development']}")
         level = cfg.data.get('autonomy')
         self.say('How much Orchestrator asks you: '
@@ -612,8 +631,7 @@ class Menu:
 
         errors, _ = validate_plan(new, cfg, cfg.data['workers']['development'])
         if errors:
-            raise Stop('The task cannot be added because the plan would not be valid: '
-                       + one_line('; '.join(errors)), 1)
+            raise Stop(f'The task was not saved. {plan_errors(errors)} Correct it, then add the task again.', 1)
 
         self.say('')
         self.say(f'New task {task["id"]}: {title}')
@@ -630,7 +648,7 @@ class Menu:
             if given:
                 self.say('  Note: approvals count only for the plan they were given for. After this change you '
                          f'will be asked again for: {names}.', 'WARN')
-            if not self.confirm('Add this task to the plan?'):
+            if not self.confirm('Save this task?', default=True):
                 return 0
             # Again: time passed while the person was typing.
             check_ready_for_new_task(instance)
@@ -658,7 +676,7 @@ class Menu:
                                  f'Task {task["id"]} was added to the plan.')
             else:
                 self.say(f'Task {task["id"]} was added to the plan. It will be approved when you start '
-                         'Orchestrator (menu choice 1).', 'OK')
+                         'Orchestrator (ork start, or menu choice 1).', 'OK')
             return 0
         in_sync = not disk_path.exists() or (isinstance(disk, dict) and disk.get('tasks') is not None
                                               and (plan_hash(disk) == sha or written_by_menu(instance, disk)))

@@ -5,8 +5,11 @@ The wizard asks, in this order, with a default and a one-line explanation for ea
   2. where the project is kept: GitHub (recommended), Google Drive (offered when found), or a
      folder on this computer. GitHub: paste the address of an existing repository (checked with
      ``git ls-remote``), or create one: with the GitHub CLI ``gh`` when it is signed in (private by
-     default, explicit confirmation), otherwise step by step in the browser. An empty repository
-     gets a first version (the files of a folder, or a short README) so the engine can start;
+     default, explicit confirmation), otherwise step by step in the browser. The wizard proposes the
+     sign-in (``gh auth login --web``) or says how to install ``gh``; after three addresses that
+     cannot be used it goes on with a folder on this computer or stops with clear steps (V28). An
+     empty repository gets a first version (the files of a folder, or a short README) so the engine
+     can start;
   3. the AI assistants: which one writes the code and which one checks it. Coder and reviewer are
      always two separate assistants, even when they use the same program;
   4. how many coders work at the same time (1-3);
@@ -17,13 +20,15 @@ go online only after their own confirmation, given with the exact folder, addres
 in view. Every check is repeated just before the action it protects, because the computer can change
 while the person answers (V32; the rules on files are in ``project_files.py``). Then the wizard
 writes the instance folder (project.json, an empty plan.json, English instruction templates),
-checks the settings with the engine's own validation and makes the new project the default one.
+checks the settings with the engine's own validation and makes the new project the default one. At the
+end it offers to stop the previous project, if it is still working, and to describe the first task.
 
 With ``--name`` the wizard asks nothing (scripts and tests): every choice comes from the options
 and every confirmation needs ``--yes`` (``--publish-files`` to put files online,
 ``--replace-damaged`` to replace a project whose settings are damaged). Programs, browser, Google Drive detection, input and output
 come from ``commands.System``: tests never start a real AI assistant, GitHub tool or browser.
 """
+import argparse
 import json
 import os
 import re
@@ -36,11 +41,22 @@ from pathlib import Path
 from ..core.config import ConfigError, ProjectConfig
 from ..core.plan import AUTONOMY_LEVELS, DEFAULT_AUTONOMY
 from ..core.storage import ENGINE_IDENTITY, GIT_OPTS, file_hash, folder_name, scan
-from . import home, project_files
-from .commands import GIT_FIX, GIT_FIX_DEFAULT, Stop, engine_state, one_line
+from . import commands, home, project_files
+from .commands import GIT_FIX, GIT_FIX_DEFAULT, Stop, engine_state, one_line, others_running, project_name
 from .project_files import inside, plain_error, shown_names, typed_path
 
 GITHUB_NEW = 'https://github.com/new'
+GH_PAGE = 'https://cli.github.com'
+# How to install the GitHub tool; on Linux by the package manager found on this computer.
+GH_INSTALL = {'win32': 'winget install --id GitHub.cli -e', 'darwin': 'brew install gh'}
+GH_INSTALL_LINUX = (('apt', 'sudo apt install gh'), ('dnf', 'sudo dnf install gh'),
+                    ('pacman', 'sudo pacman -S github-cli'), ('zypper', 'sudo zypper install gh'))
+GH_LOGIN = ('auth', 'login', '--web', '--hostname', 'github.com', '--git-protocol', 'https')
+GH_LOGIN_SECONDS = 900          # a person signs in with the browser meanwhile
+MAX_ADDRESS_TRIES = 3
+PUBLIC_WARNING = 'Everyone on the internet will be able to see this project.'
+GITHUB_LATER = ('To move to GitHub later: run ork new-project again, choose GitHub, and give this project folder when '
+                'you are asked for the files you already have.')
 MAX_CODERS = 3
 DEFAULT_BRANCH = 'main'
 CHECK_NAME = 'checks'
@@ -207,27 +223,43 @@ def normalize_url(text):
     return None
 
 
+class Problem(str):
+    """Plain English reason why a repository cannot be used. ``kind``: ``denied`` (this computer has no
+    access), ``unsure`` (no access or no such repository: without a sign-in GitHub gives the same answer),
+    ``missing``, ``network``, ``other``."""
+
+    def __new__(cls, text, kind='other'):
+        problem = super().__new__(cls, text)
+        problem.kind = kind
+        return problem
+
+
 def remote_problem(text):
-    """Plain English reason why ``git ls-remote`` failed."""
+    """Plain English reason why ``git ls-remote`` failed (a Problem)."""
     t = text.lower()
-    if any(k in t for k in ('authentication failed', 'permission denied', 'access denied', 'could not read username',
-                            'returned error: 403', 'terminal prompts disabled', 'invalid username or password')):
-        return ('Access was denied. Sign in to GitHub on this computer with an account that can use this '
-                'repository, then try again.')
+    if any(k in t for k in ('authentication failed', 'permission denied', 'access denied',
+                            'returned error: 403', 'invalid username or password')):
+        return Problem('Access was denied. Sign in to GitHub on this computer with an account that can use this '
+                       'repository, then try again.', 'denied')
+    if any(k in t for k in ('could not read username', 'could not read password', 'terminal prompts disabled')):
+        return Problem('Access was denied, or there is no repository at this address: GitHub gives the same answer in '
+                       'both cases to a computer that is not signed in. Check the address first. If it is right, the '
+                       'repository is private: sign in to GitHub on this computer, then try again.', 'unsure')
     if any(k in t for k in ('not found', 'does not exist', 'does not appear to be a git repository')):
-        return ('This repository was not found. Check the address. If the repository is private, make sure '
-                'you are signed in to GitHub on this computer with an account that can see it.')
+        return Problem('This repository was not found. Check the address. If the repository is private, make sure '
+                       'you are signed in to GitHub on this computer with an account that can see it.', 'missing')
     if any(k in t for k in ('could not resolve host', 'unable to access', 'timed out', 'network is unreachable',
                             'connection refused')):
-        return 'GitHub could not be reached. Check the internet connection and try again.'
-    return 'The repository could not be checked' + (f': {one_line(text, 200)}' if text else '.')
+        return Problem('GitHub could not be reached. Check the internet connection and try again.', 'network')
+    return Problem('The repository could not be checked' + (f': {one_line(text, 200)}' if text else '.'))
 
 
 def check_repository(ctx, git, url):
     """(info, problem): info = {'url', 'empty', 'branch'} when the repository can be read."""
     result = _run(ctx, [git, 'ls-remote', '--symref', url], 120)
     if result is None:
-        return None, 'The repository could not be checked in time. Check the internet connection and try again.'
+        return None, Problem('The repository could not be checked in time. Check the internet connection and try '
+                             'again.', 'network')
     if result.returncode != 0:
         return None, remote_problem(_output(result))
     heads, others, symref = [], [], None
@@ -242,9 +274,9 @@ def check_repository(ctx, git, url):
             others.append(re.sub(r'^refs/(tags/)?', '', parts[1]))
     if not heads and others:
         # Not empty: it holds saved versions, only without a branch (V32, V4RC14-X07).
-        return None, ('This repository is not empty, but it has no branch to work on (it holds: '
-                      + ', '.join(shown_names(others, 5)) + '). Nothing was changed in it. Create the branch you '
-                      'want to use in that repository, or use an empty one.')
+        return None, Problem('This repository is not empty, but it has no branch to work on (it holds: '
+                             + ', '.join(shown_names(others, 5)) + '). Nothing was changed in it. Create the branch '
+                             'you want to use in that repository, or use an empty one.')
     if not heads:
         return {'url': url, 'empty': True, 'branch': DEFAULT_BRANCH}, None
     branch = symref if symref in heads else DEFAULT_BRANCH if DEFAULT_BRANCH in heads else heads[0]
@@ -258,6 +290,29 @@ def gh_ready(ctx):
         return None
     status = _run(ctx, [gh, 'auth', 'status'], 30)
     return gh if status is not None and status.returncode == 0 else None
+
+
+def gh_install(ctx):
+    """The command that installs the GitHub tool on this computer, or None."""
+    if ctx.platform in GH_INSTALL:
+        return GH_INSTALL[ctx.platform]
+    return next((command for program, command in GH_INSTALL_LINUX if ctx.which(program)), None)
+
+
+def gh_login(ctx, gh):
+    """Sign in with the browser: the GitHub tool talks to the person directly (it shows a one-time code).
+    True if the sign-in works at the end."""
+    try:
+        ctx.run([gh, *GH_LOGIN], timeout=GH_LOGIN_SECONDS, env=dict(ctx.env))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return gh_ready(ctx) is not None and gh_link(ctx, gh)
+
+
+def gh_link(ctx, gh):
+    """Let git use the sign-in of the GitHub tool: Orchestrator works in the background and cannot ask."""
+    result = _run(ctx, [gh, 'auth', 'setup-git', '--hostname', 'github.com'], 60)
+    return result is not None and result.returncode == 0
 
 
 REUSE = ('To go on, run this again and use that address: answer that you already have a repository, or '
@@ -358,20 +413,34 @@ def suggest_check(folder, python):
             return 'tests', [python, '-m', 'pytest', '-q'], 'run the tests of the project (pytest)'
         return 'tests', [python, '-m', 'unittest', 'discover', *(['-s', tests_dir] if tests_dir else [])], \
             'run the tests of the project (unittest)'
-    return CHECK_NAME, [python, '-c', SYNTAX_CHECK], 'check that the Python files have no syntax errors'
+    return CHECK_NAME, [python, '-c', SYNTAX_CHECK], 'only a very basic check, that Python files have no syntax errors'
+
+
+READ_STDIN = 'Read the instructions on standard input.'
+# {program: (command of the coder, command of the reviewer)}. The coder changes files only in the folder
+# it works in; the reviewer changes nothing (V28, V4UX-18).
+#   codex   the sandbox of the program: workspace-write / read-only (as in the examples of the engine);
+#   claude  acceptEdits: file changes are accepted in the working folder, anything else that needs a
+#           permission is refused, because nobody can answer. dontAsk: only reading (files, git diff),
+#           and the tools that change files are taken away whatever the settings of the person say.
+AGENT_COMMANDS = {
+    'codex': (['codex', 'exec', '--sandbox', 'workspace-write', '--output-last-message', '{output_file}', '-'],
+              ['codex', 'exec', '--sandbox', 'read-only', '--output-schema', '{schema_file}',
+               '--output-last-message', '{output_file}', '-']),
+    # --disallowedTools takes every word up to the next option: it never comes just before the prompt.
+    'claude': (['claude', '-p', '--output-format', 'json', '--permission-mode', 'acceptEdits', READ_STDIN],
+               ['claude', '--disallowedTools', 'Edit,Write,NotebookEdit', '-p', '--output-format', 'json',
+                '--permission-mode', 'dontAsk', READ_STDIN]),
+}
+ADAPTERS = {'codex': 'codex', 'claude': 'claude-code'}
 
 
 def agent_config(cli, role, sessions):
-    """Settings of one AI assistant (same commands as the examples of the engine)."""
-    if cli == 'codex':
-        agent = {'adapter': 'codex',
-                 'command': ['codex', 'exec', '--sandbox', 'workspace-write', '--output-last-message',
-                             '{output_file}', '-'],
-                 'commands': {'review': ['codex', 'exec', '--sandbox', 'read-only', '--output-schema',
-                                         '{schema_file}', '--output-last-message', '{output_file}', '-']}}
-    else:
-        agent = {'adapter': 'claude-code',
-                 'command': ['claude', '-p', '--output-format', 'json', 'Read the instructions on standard input.']}
+    """Settings of one AI assistant. A review is always read-only; the assistant that only reviews has no
+    command that can change files."""
+    write, read = AGENT_COMMANDS[cli]
+    agent = {'adapter': ADAPTERS[cli], 'command': list(write if role == 'coder' else read),
+             'commands': {'review': list(read)}}
     agent['capabilities'] = ['code', 'review']
     agent['max_sessions'] = sessions
     agent['instructions'] = {'code': TEMPLATES['coder']} if role == 'coder' else {'review': TEMPLATES['reviewer']}
@@ -467,6 +536,7 @@ class Wizard:
         self.drives = []
         self.new_repository = None
         self.manifest = None
+        self.sign_in_offered = False
         self.online = ''  # what already exists online if the creation stops halfway
 
     def opt(self, name):
@@ -541,7 +611,7 @@ class Wizard:
             if self.scripted:
                 name = self.opt('name').strip()
             else:
-                self.explain(1, 'Project name', 'A short name you will recognise, for example "Clinic agenda".')
+                self.explain(1, 'Project name', 'A short name you will recognise, for example "My app".')
                 name = self.ask('Project name', 'My project').strip()
             if not name or len(name) > 100 or not name.isprintable():
                 if self.scripted:
@@ -727,15 +797,61 @@ class Wizard:
                               [('paste', 'Yes: I will paste its address'),
                                ('new', 'No: create a new one now')], 'new')
             if has == 'new':
+                self.offer_sign_in()
                 info = self.create_with_gh(git)
                 if info is None:
                     self.guide_browser()
-            while info is None:
-                info = self.paste_address(git)
+            if info is None:
+                info = self.ask_address(git)
+            if info is None:
+                return self.leave_github()
         self.answers.update(url=info['url'], branch=info['branch'], empty=info['empty'])
         self.answers['files'] = None
         if info['empty']:
             self.first_version_source()
+
+    def offer_sign_in(self):
+        """Take the person through the sign-in to GitHub, once. True if this computer is signed in now."""
+        if gh_ready(self.ctx):
+            return True
+        if self.sign_in_offered:
+            return False
+        self.sign_in_offered = True
+        gh = self.ctx.which('gh')
+        if not gh:
+            install = gh_install(self.ctx)
+            self.say('Orchestrator needs to be signed in to GitHub on this computer. The easiest way is the free '
+                     'GitHub tool (gh), which was not found here:', 'WARN')
+            self.say(f'  1. Install it: {install + "  (or from " + GH_PAGE + ")" if install else GH_PAGE}')
+            self.say('  2. Open a new terminal window and sign in: gh auth login --web')
+            self.say('  3. Run this again: ork new-project')
+            self.say('You can also go on now, or keep the project on this computer and move to GitHub later.')
+            return False
+        self.say('The GitHub tool (gh) is on this computer, but it is not signed in.', 'WARN')
+        if not self.yes_no('Sign in to GitHub now? Your browser opens and shows you what to do; Orchestrator then '
+                           'uses this sign-in to save your project.', default=True):
+            return False
+        if gh_login(self.ctx, gh):
+            self.say('You are signed in to GitHub.', 'OK')
+            return True
+        self.say('The sign-in did not finish. You can try again later in a terminal window with: gh auth login --web',
+                 'WARN')
+        return False
+
+    def leave_github(self):
+        """The way out when GitHub cannot be used now: the project never ends in a dead end."""
+        choices = [('local', 'Keep the project in a folder on this computer for now')]
+        if self.drives:
+            choices.append(('gdrive', 'Keep the project in Google Drive for now'))
+        choices.append(('stop', 'Stop here and set up GitHub first'))
+        mode = self.choose('How do you want to go on without GitHub?', choices, 'local')
+        if mode == 'stop':
+            raise Stop('Nothing was created. Before you try again: 1) open https://github.com in your browser, sign in '
+                       'and look for your repository; 2) sign in on this computer (gh auth login --web; the tool is at '
+                       f'{GH_PAGE}); 3) run: ork new-project', 1)
+        self.say(GITHUB_LATER)
+        self.answers['storage'] = mode
+        return self.step_folder(mode, self.drives)
 
     def create_with_gh(self, git):
         """Agree on a new repository made with gh; it is created only after the final confirmation.
@@ -746,10 +862,17 @@ class Wizard:
         name = self.answers['id']
         if self.scripted:
             private = not self.opt('public')
+            if not private:
+                self.say(PUBLIC_WARNING, 'WARN')
         else:
             private = self.choose('Who can see the new repository?',
                                   [('private', 'Only you (private)'), ('public', 'Everybody (public)')],
                                   'private') == 'private'
+            if not private:
+                self.say(PUBLIC_WARNING, 'WARN')
+                if not self.yes_no('Do you really want a public project?'):
+                    self.say('The repository will be private: only you can see it.')
+                    private = True
         kind = 'private' if private else 'public'
         if not self.confirmed(f'Create the {kind} repository "{name}" on your GitHub account? (It is created at the '
                               'end, when you confirm the whole project.)',
@@ -770,6 +893,11 @@ class Wizard:
         self.online = f'The repository {url} was created on GitHub and is still there. {REUSE}'
         self.answers['url'] = url
         self.say(f'The repository was created: {url}', 'OK')
+        _, problem = check_repository(self.ctx, self.git(), url)
+        if getattr(problem, 'kind', None) in ('denied', 'unsure', 'missing'):
+            # gh is signed in but git does not use that sign-in: the first version could not be saved.
+            self.say('Letting Orchestrator use your GitHub sign-in to save this project...')
+            gh_link(self.ctx, new['gh'])
 
     def repository_text(self):
         new = self.new_repository
@@ -787,22 +915,55 @@ class Wizard:
         else:
             self.say(f'Open this page in your browser: {GITHUB_NEW}', 'WARN')
 
-    def paste_address(self, git):
-        text = self.io.read('Paste the repository address here (for example https://github.com/your-name/'
-                            'your-project): ')
+    def ask_address(self, git):
+        """The repository to use, or None after MAX_ADDRESS_TRIES wrong addresses or on request."""
+        for left in range(MAX_ADDRESS_TRIES - 1, -1, -1):
+            text = self.io.read('Paste the repository address here (for example https://github.com/your-name/'
+                                'your-project), or type 1 to go on without GitHub for now: ')
+            if text == '1':
+                return None
+            info = self.paste_address(git, text)
+            if info is not None:
+                return info
+            if left:
+                self.say(f'You can try {left} more time{"s" if left > 1 else ""}.')
+        return None
+
+    def paste_address(self, git, text):
         url = normalize_url(text)
         if not url:
             self.say('This is not a repository address. Copy it from the GitHub page, for example '
                      'https://github.com/your-name/your-project', 'ERROR')
             return None
         self.say('Checking the repository...')
+        if self.ctx.platform == 'win32':
+            self.say('If a GitHub sign-in window appears, complete it.')
         info, problem = check_repository(self.ctx, git, url)
+        if problem and problem.kind in ('denied', 'unsure') and self.repair_access(url):
+            info, problem = check_repository(self.ctx, git, url)
+        if problem and problem.kind == 'unsure' and gh_ready(self.ctx):
+            problem = Problem('Your GitHub account cannot see a repository at this address. Check the address, or ask '
+                              'the owner of the repository to give you access.', 'missing')
         if problem:
             self.say(problem, 'ERROR')
             return None
         self.say('The repository can be used.' + (' It is empty: Orchestrator will put a first version in it.'
                                                   if info['empty'] else ''), 'OK')
         return info
+
+    def repair_access(self, url):
+        """No access to a repository on GitHub: sign in, or let git use the sign-in that is already there.
+        True if it is worth checking the address again."""
+        if not re.match(r'^https?://([^/@]*@)?(www\.)?github\.com/', url, re.I):
+            return False
+        gh = gh_ready(self.ctx)
+        if not gh:
+            return self.offer_sign_in()
+        if self.sign_in_offered:
+            return False
+        self.sign_in_offered = True
+        return self.yes_no('You are signed in to GitHub with the GitHub tool (gh), but git does not use that sign-in '
+                           'yet. Let it use it?', default=True) and gh_link(self.ctx, gh)
 
     def first_version_source(self):
         if self.scripted:
@@ -933,6 +1094,10 @@ class Wizard:
                     raise Stop('--validation: write the command to run, for example "python -m pytest".', 2)
         else:
             self.explain(6, 'Automatic check', 'Orchestrator runs it on every change before it is reviewed.')
+            if name == CHECK_NAME:
+                self.say('   No tests were found in this project. The suggested check only looks for typing mistakes in '
+                         'Python files: it does not tell you that the program works, and it always passes when there '
+                         'are no Python files. If you have a better command, type it now; you can also change it later.')
             choice = self.choose('Which check should run?',
                                  [('suggested', f'Suggested: {what}'), ('own', 'My own command')], 'suggested')
             while choice == 'own':
@@ -1060,8 +1225,41 @@ class Wizard:
         if problem:
             raise Stop(problem + ' Run this again.', 1)
 
+    def running_before(self, others):
+        """Projects that are working while the new one takes their place as default project: without a word
+        they would go on unseen, and ork stop would not find them (V28, V4UX-09)."""
+        for other in others:
+            name = project_name(other)
+            how = f'ork stop --instance "{other}"'
+            self.say(f'The project "{name}" is still running.', 'WARN')
+            if self.scripted or not self.yes_no('Stop it now? Work in progress finishes first; nothing is lost.'):
+                self.say(f'It goes on working. Stop it when you want with: {how}')
+                continue
+            try:
+                commands.cmd_stop(argparse.Namespace(instance=str(other), now=False, wait=600.0), self.ctx)
+            except (Stop, OSError) as ex:
+                self.say(f'It could not be stopped now: {plain_error(ex) if isinstance(ex, OSError) else ex} '
+                         f'Try again with: {how}', 'WARN')
+
+    def first_task(self):
+        """Offer to describe the first task. The project exists: nothing here can undo it. True if saved."""
+        from .menu import Menu
+        instance = self.answers['instance']
+        try:
+            self.say('')
+            if not self.yes_no('Your project has no tasks yet. Describe the first piece of work now?', default=True):
+                return False
+            Menu(argparse.Namespace(instance=str(instance)), self.ctx).do_new_task()
+        except (EOFError, KeyboardInterrupt):
+            self.say('')
+        except (Stop, OSError) as ex:
+            self.say(f'The task was not saved: {plain_error(ex) if isinstance(ex, OSError) else ex}', 'WARN')
+        return bool(commands.tasks_to_approve(instance))
+
     def finished(self, dest):
+        """Everything after the creation. Whatever happens here, the project was created."""
         ans = self.answers
+        others = others_running(ans['instance'], self.ctx)  # before the previous default project is forgotten
         if self.replace:
             self.say(f'The old project (settings, tasks and history) was moved to {dest.backup_dir}.')
         try:
@@ -1077,9 +1275,17 @@ class Wizard:
         if ans['storage'] != 'github' and not self.ctx.which('git'):
             self.say('git is missing: Orchestrator needs it to keep the versions. '
                      + GIT_FIX.get(self.ctx.platform, GIT_FIX_DEFAULT), 'WARN')
+        try:
+            self.running_before(others)
+        except (EOFError, KeyboardInterrupt):
+            self.say('')
+        start = 'Start working: ork start (or menu choice 1).'
+        if not self.scripted and self.first_task():
+            self.say(f'Next step: {start[0].lower()}{start[1:]}')
+            return 0
         self.say('Next steps:')
-        self.say('  1. Describe the first piece of work: ork menu, then choice 6 (New task).')
-        self.say('  2. Start working: ork start (or menu choice 1).')
+        self.say('  1. Describe the first piece of work: ork task add (or ork menu, then choice 6, New task).')
+        self.say(f'  2. {start}')
         return 0
 
 
