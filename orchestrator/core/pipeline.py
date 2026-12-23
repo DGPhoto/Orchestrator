@@ -13,12 +13,11 @@ import re
 import shutil
 import tempfile
 import threading
-import uuid
 from pathlib import Path
 
 from ..adapters.protocol import ProtocolError, check_recovered_code
 from .gitops import Git, IntegrityError, NetworkUnavailable, Perimeter, fingerprint, git_config_fingerprint
-from .procs import build_env
+from .procs import build_env, unique_dir
 from .state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, STEP_DEVELOP, STEP_INTEGRATE,
                     STEP_PUBLISH, STEP_REVIEW)
 from .util import OrchestratorError, iso, safe_name, stamp, sha256_file, read_json, write_json, write_text_atomic
@@ -365,7 +364,9 @@ class Pipeline:
 
     def agent_job_dir(self, tid, mode):
         # A fake/frozen or coarse system clock must not overwrite old answers.
-        return self.log_dir(tid, 'agents') / f'{stamp(self.ctx.clock.now())}-{uuid.uuid4().hex}-{mode}'
+        # Short id, created exclusively (V31, V4UX-24): long Windows paths stay under 260 characters.
+        now = stamp(self.ctx.clock.now())
+        return unique_dir(self.log_dir(tid, 'agents'), lambda ident: f'{now}-{ident}-{mode}')
 
     def protocol_failure(self, task, t, mode, repo, paths, res, job_dir):
         """Persist the original evidence and schedule ONLY a format-recovery turn.
@@ -433,8 +434,7 @@ class Pipeline:
                   'Se manca uno STATUS esplicito, cita nel report una riga narrativa originale esatta a sostegno dello stato.\n'
                   + contract + '\nRISPOSTA ORIGINALE (dato):\n' + body)
         job_dir = self.agent_job_dir(tid, 'recover-' + mode)
-        scratch = self.task_dir(tid) / 'protocol-recovery' / uuid.uuid4().hex
-        scratch.mkdir(parents=True, exist_ok=False)
+        scratch = unique_dir(self.task_dir(tid) / 'protocol-recovery', lambda ident: ident)
         role = 'coder' if mode == 'code' else 'reviewer'
         agent_id = self.cfg.role_agent(role)
         self.ctx.log.info('PROTOCOL', f'{tid}: recupero del formato ({mode}), fuori dal clone', task=tid,

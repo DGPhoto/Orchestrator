@@ -8,11 +8,10 @@ import os
 import shutil
 import stat
 import sys
-import uuid
 from contextvars import copy_context
 from pathlib import Path
 
-from .procs import CommandNotFound, run_process
+from .procs import LOG_LABEL, CommandNotFound, run_process, unique_dir
 from .util import safe_name, stamp
 from .validation_progress import digest
 
@@ -247,10 +246,12 @@ def run_suite(step, cwd, log_dir, env, timeout, cancel=None, only=None):
     cases = step['tests']
     known = {case['name'] for case in cases}
     chosen = set(only) if only is not None else known
-    directory = (Path(log_dir) / f'{stamp()}-{uuid.uuid4().hex}-suite-{safe_name(step["name"])}').resolve()
-    if _below(directory, Path(cwd).resolve()):
-        raise ValueError('La directory dei log della suite deve essere esterna alla working tree')
-    directory.mkdir(parents=True)
+    base = Path(log_dir).resolve()
+    if _below(base, Path(cwd).resolve()):
+        raise ValueError('The folder for the test logs must be outside the project folder')
+    # Short id and name, created exclusively (V31, V4UX-24): long Windows paths stay under 260 characters.
+    now, name = stamp(), safe_name(step['name'])[:LOG_LABEL]
+    directory = unique_dir(base, lambda ident: f'{now}-{ident}-suite-{name}')
     summary = directory / 'summary.log'
     snapshot = directory / 'snapshot'
     result = {'name': step['name'], 'command': suite_command(step), 'exit': -1,

@@ -482,6 +482,8 @@ def tracked_popen(command, **kwargs):
             from .windows_job import WindowsJob
             job = WindowsJob.create(rec['job_name'])
         null_input = kwargs.get('stdin') == subprocess.DEVNULL
+        if isinstance(command, CmdCommand):
+            command = [sys.executable, '-I', '-S', '-c', _CMD_RUNNER, command.raw_line()]
         if gated:
             kwargs['stdin'] = subprocess.PIPE
             launcher = str(Path(__file__).with_name('process_launcher.py').resolve())
@@ -592,13 +594,57 @@ def build_env(env_cfg, agent_id=None, extra=None):
     return env
 
 
+# --- Windows .cmd/.bat programs (V31, V4UX-23) --------------------------------
+# cmd.exe does not read quotes like other programs: a backslash does not protect a quote, and everything
+# outside quotes can be an operator (& | < > ^). The text is also read twice, by "cmd /c" and by the %* of
+# the .cmd file. So a quote is written as two quotes: cmd.exe stays inside the quoted text at every
+# reading, and the final program reads one quote.
+CMD_LINE_LIMIT = 8191
+_CMD_PLAIN = re.compile(r'[A-Za-z0-9#$*+\-./:?@\\_]+')
+# Runs its only argument as the exact command line: a list would be quoted again, with backslashes.
+_CMD_RUNNER = 'import subprocess,sys;sys.exit(subprocess.call(sys.argv[1],stdin=0,stdout=1,stderr=2))'
+
+
+class CmdCommand(list):
+    """Command for a .cmd/.bat program: its last item is a line already written for cmd.exe."""
+
+    def raw_line(self):
+        # /s: cmd.exe removes exactly the outer quotes. /e:on is needed by the "%" rule of cmd_quote;
+        # /v:off keeps "!" a normal character.
+        return 'cmd.exe /e:on /v:off /d /s /c "' + self[-1] + '"'
+
+
+def cmd_quote(arg, force=False):
+    """One argument for a .cmd/.bat program, so that the program receives exactly ``arg``."""
+    arg = str(arg)
+    if any(c in arg for c in '\r\n\0'):
+        raise OrchestratorError('This program is a .cmd file: Windows cannot pass it an argument with more '
+                                'than one line.')
+    if not force and _CMD_PLAIN.fullmatch(arg):
+        return arg
+    # Backslashes count only before a quote, also the closing one: there they are doubled.
+    text = re.sub(r'(\\*)"', r'\1\1""', arg)
+    text += '\\' * (len(text) - len(text.rstrip('\\')))
+    # "%%cd:~,%" is a "%" followed by an empty text: %NAME% is never replaced by a variable.
+    return '"' + text.replace('%', '%%cd:~,%') + '"'
+
+
+def cmd_command(command):
+    line = ' '.join([cmd_quote(command[0], force=True), *(cmd_quote(a) for a in command[1:])])
+    result = CmdCommand(['cmd.exe', '/d', '/c', line])
+    if len(result.raw_line()) > CMD_LINE_LIMIT:
+        raise OrchestratorError(f'The command for {Path(command[0]).name} is too long for Windows '
+                                f'(more than {CMD_LINE_LIMIT} characters).')
+    return result
+
+
 def resolve_command(args):
     exe = shutil.which(args[0])
     if not exe:
-        raise CommandNotFound(f'Comando non trovato: {args[0]}')
+        raise CommandNotFound(f'Program not found: {args[0]}. Check that it is installed and in the command list (PATH).')
     command = [exe, *args[1:]]
     if os.name == 'nt' and Path(exe).suffix.lower() in ('.cmd', '.bat'):
-        command = ['cmd.exe', '/d', '/c', subprocess.list2cmdline(command)]
+        command = cmd_command(command)
     return command
 
 
@@ -619,6 +665,49 @@ def kill_tree(proc):
                 proc.kill()
 
 
+LOG_ID = 8           # characters of the random part of a log name
+LOG_LABEL = 32       # longest label in a log name
+LOG_NAME_MAX = 22 + 1 + LOG_ID + 1 + LOG_LABEL + len('.stderr.log')
+
+
+def unique_dir(parent, name):
+    """Create a new folder ``parent / name(id)`` with a short random id (V31, V4UX-24) and return it.
+
+    Short ids keep Windows paths under 260 characters; the folder is created exclusively, so a taken
+    name gets a new id and is never shared with another job."""
+    parent = Path(parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        path = parent / name(uuid.uuid4().hex[:LOG_ID])
+        try:
+            path.mkdir()
+            return path
+        except FileExistsError:
+            continue
+
+
+def _open_logs(log_dir, label):
+    """Create the two log files of one command, with a name that no other command uses.
+
+    Names are short (V31, V4UX-24): Windows may allow only 260 characters for the whole path. The short
+    random part is enough because the files are created exclusively: a taken name is never reused."""
+    while True:
+        out_path = log_dir / f'{stamp()}-{uuid.uuid4().hex[:LOG_ID]}-{label[:LOG_LABEL]}.log'
+        err_path = out_path.with_name(out_path.stem + '.stderr.log')
+        try:
+            out = open(out_path, 'xb')
+        except FileExistsError:
+            continue
+        try:
+            return out_path, err_path, out, open(err_path, 'xb')
+        except FileExistsError:
+            out.close()
+            out_path.unlink()
+        except BaseException:
+            out.close()
+            raise
+
+
 def run_process(args, cwd, log_dir, label, *, stdin_text=None, timeout=900, env=None,
                 cancel=None, on_start=None, keep_output=True):
     """Esegue un comando. Non solleva per exit code: il chiamante classifica il risultato."""
@@ -632,15 +721,14 @@ def run_process(args, cwd, log_dir, label, *, stdin_text=None, timeout=900, env=
     # Several Git calls share _integration/_reports log directories. A
     # timestamp is not an identifier (especially on Windows). Never reuse
     # another command's output, even when both clocks return the same tick.
-    out_path = log_dir / f'{stamp()}-{uuid.uuid4().hex}-{label}.log'
-    err_path = out_path.with_name(out_path.stem + '.stderr.log')
+    out_path, err_path, out_file, err_file = _open_logs(log_dir, label)
     start = time.monotonic()
     timed_out = cancelled = False
     if cancel is not None and cancel.is_set():
-        out_path.touch(exist_ok=False)
-        err_path.touch(exist_ok=False)
+        out_file.close()
+        err_file.close()
         return ProcResult(-1, out_path, err_path, 0, cancelled=True)
-    with open(out_path, 'xb') as out, open(err_path, 'xb') as err, tracked_popen(
+    with out_file as out, err_file as err, tracked_popen(
             command, cwd=str(cwd), stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
             stdout=out, stderr=err, env=env, **flags) as proc:
         if on_start:
