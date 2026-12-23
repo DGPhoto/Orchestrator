@@ -52,6 +52,9 @@ CHOICE_SWITCH, CHOICE_WAIT, CHOICE_RAISE = 'switch', 'wait', 'raise'
 PERIOD_TOLERANCE = 30 * 60
 # Entries whose period ended this long ago are dropped from the state file.
 STATE_RETENTION = 8 * 86400
+MAX_TIME = 32503680000  # year 3000: the C library on Windows converts no later date
+# A state file that exists but cannot be read (Windows: antivirus, sharing) is tried again.
+READ_ATTEMPTS = 5
 
 _WINDOW_NAMES = {
     'session': 'session', 'sessione': 'session', 'primary': 'session',
@@ -76,8 +79,31 @@ class QuotaSettings:
         return getattr(self, FALLBACK_KEYS[role], None) if role in FALLBACK_KEYS else None
 
 
+def _num(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # an integer too large for a float (possible in a damaged JSON file)
+        return False
+
+
 def _percent(value):
-    return type(value) in (int, float) and math.isfinite(value) and 0 < value <= 100
+    return _num(value) and 1 <= value <= 100
+
+
+def _time(value):
+    """An epoch that every platform can convert to a local date."""
+    return _num(value) and 0 <= value <= MAX_TIME
+
+
+def _text(value):
+    """A string that can be written back as UTF-8 (JSON escapes can hide lone surrogates)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode('utf-8')
+    except UnicodeError:
+        return False
+    return True
 
 
 def parse_settings(raw):
@@ -207,9 +233,7 @@ def normalize_usage(usage, now):
             if key is None or not isinstance(w, dict):
                 continue
             used, reset = w.get('used_percent'), w.get('resets_at')
-            if not (type(used) in (int, float) and math.isfinite(used) and used >= 0):
-                continue
-            if not (type(reset) in (int, float) and math.isfinite(reset)) or reset <= now:
+            if not (_num(used) and used >= 0) or not _time(reset) or reset <= now:
                 continue
             clean[key] = (min(float(used), 100.0), float(reset))
         if clean:
@@ -225,11 +249,7 @@ def _same_period(stored_reset, reset, now):
 # State file (one per project)
 
 def empty_state():
-    return {'version': STATE_VERSION, 'warned': {}, 'raised': {}, 'asked': {}, 'choices': {}}
-
-
-def _num(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    return {'version': STATE_VERSION, 'warned': {}, 'raised': {}, 'asked': {}, 'choices': {}, 'readings': {}}
 
 
 def _clean_state(data):
@@ -237,20 +257,25 @@ def _clean_state(data):
     state = empty_state()
     if not isinstance(data, dict):
         return state
-    for section in ('warned', 'raised'):
+    for section in ('warned', 'raised', 'readings'):
         pools = data.get(section)
         if not isinstance(pools, dict):
             continue
         for provider, windows in pools.items():
-            if not isinstance(windows, dict):
+            if not _text(provider) or not isinstance(windows, dict):
                 continue
             for window, entry in windows.items():
-                if window not in _WINDOW_LABELS or not isinstance(entry, dict) or not _num(entry.get('resets_at')):
+                if window not in _WINDOW_LABELS or not isinstance(entry, dict) or not _time(entry.get('resets_at')):
                     continue
                 if section == 'warned':
                     marks = entry.get('thresholds')
                     marks = sorted({m for m in marks if _percent(m)}) if isinstance(marks, list) else []
                     clean = {'resets_at': entry['resets_at'], 'thresholds': marks}
+                elif section == 'readings':
+                    used = entry.get('used_percent')
+                    if not _num(used) or not 0 <= used <= 100:
+                        continue
+                    clean = {'resets_at': entry['resets_at'], 'used_percent': used}
                 else:
                     if not _percent(entry.get('limit')):
                         continue
@@ -258,36 +283,53 @@ def _clean_state(data):
                 state[section].setdefault(provider, {})[window] = clean
     asked = data.get('asked')
     for role, entry in (asked.items() if isinstance(asked, dict) else ()):
-        if (role in ROLES and isinstance(entry, dict) and isinstance(entry.get('provider'), str)
-                and _num(entry.get('until')) and isinstance(entry.get('windows'), dict)):
+        if (role in ROLES and isinstance(entry, dict) and _text(entry.get('provider'))
+                and _time(entry.get('until')) and isinstance(entry.get('windows'), dict)):
             fallback = entry.get('fallback')
             state['asked'][role] = {
                 'provider': entry['provider'], 'until': entry['until'],
-                'windows': {w: r for w, r in entry['windows'].items() if w in _WINDOW_LABELS and _num(r)},
-                'fallback': fallback if isinstance(fallback, str) else None,
+                'windows': {w: r for w, r in entry['windows'].items() if w in _WINDOW_LABELS and _time(r)},
+                'fallback': fallback if _text(fallback) else None,
                 'at': entry['at'] if _num(entry.get('at')) else 0}
     choices = data.get('choices')
     for role, entry in (choices.items() if isinstance(choices, dict) else ()):
         if (role in ROLES and isinstance(entry, dict) and entry.get('choice') in (CHOICE_SWITCH, CHOICE_WAIT)
-                and _num(entry.get('until'))):
-            agent = entry.get('agent')
-            if entry['choice'] == CHOICE_SWITCH and not isinstance(agent, str):
+                and _time(entry.get('until'))):
+            agent, provider = entry.get('agent'), entry.get('provider')
+            if entry['choice'] == CHOICE_SWITCH and not _text(agent):
                 continue
-            state['choices'][role] = {'choice': entry['choice'], 'agent': agent if isinstance(agent, str) else None,
+            state['choices'][role] = {'choice': entry['choice'], 'agent': agent if _text(agent) else None,
+                                      'provider': provider if _text(provider) else None,
                                       'until': entry['until'], 'at': entry['at'] if _num(entry.get('at')) else 0}
     return state
 
 
-def load_state(path):
-    """Read the state file. Missing, unreadable or corrupt file -> empty state (no exception).
+def _read_state(path, attempts=READ_ATTEMPTS):
+    """Missing or corrupt file -> empty state. Any other read error is retried, then raised:
+    the file may hold an answer from the user and must not be replaced by an empty state."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return _clean_state(json.loads(Path(path).read_text(encoding='utf-8-sig')))
+        except FileNotFoundError:
+            return empty_state()
+        except (ValueError, RecursionError):  # not JSON, not UTF-8, absurd nesting
+            return empty_state()
+        except OSError:
+            if attempt >= attempts:
+                raise
+            time.sleep(0.05 * attempt)
 
-    The only consequence of a lost state is that a warning or a question can appear again.
+
+def load_state(path):
+    """Read the state file for display. Missing, unreadable or corrupt -> empty state (no exception).
+
+    Do not write the result back: use `evaluate` / `record_choice`, which never overwrite a
+    file that exists but cannot be read.
     """
     try:
-        data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
-    except (OSError, ValueError, UnicodeError):
+        return _read_state(path, attempts=1)
+    except OSError:
         return empty_state()
-    return _clean_state(data)
 
 
 def _prune(state, now):
@@ -299,6 +341,12 @@ def _prune(state, now):
                     del windows[window]
             if not windows:
                 del state[section][provider]
+    for provider in list(state['readings']):
+        windows = {w: e for w, e in state['readings'][provider].items() if e['resets_at'] > now}
+        if windows:
+            state['readings'][provider] = windows
+        else:
+            del state['readings'][provider]
     for section in ('asked', 'choices'):
         for role in list(state[section]):
             if state[section][role]['until'] <= now:
@@ -357,7 +405,7 @@ class _StateLock:
 def _update(path, change):
     """Read, change and write the state file under the lock. Returns change()'s result."""
     with _StateLock(path):
-        state = load_state(path)
+        state = _read_state(path)
         result = change(state)
         write_json(path, state)
         return result
@@ -398,6 +446,7 @@ class Evaluation:
     notices: list
     decisions: dict
     saved: bool = True
+    state_read: bool = True   # False: decided without the saved answers and readings (file unreadable)
 
     @property
     def warnings(self):
@@ -410,7 +459,8 @@ def _limits(state, provider, stop_at, windows):
     limits = {}
     for window, (_used, reset) in windows.items():
         entry = raised.get(window)
-        limits[window] = entry['limit'] if entry and abs(entry['resets_at'] - reset) <= PERIOD_TOLERANCE else stop_at
+        same = entry and abs(entry['resets_at'] - reset) <= PERIOD_TOLERANCE
+        limits[window] = max(entry['limit'], stop_at) if same else stop_at
     return limits
 
 
@@ -421,6 +471,20 @@ def _blocking(state, usage, provider, stop_at):
         return []
     limits = _limits(state, provider, stop_at, windows)
     return [(w, used, limits[w], reset) for w, (used, reset) in sorted(windows.items()) if used >= limits[w]]
+
+
+def _with_last_readings(state, usage):
+    """Store the new readings and complete them with the last known ones.
+
+    A window missing from `usage` (the provider did not answer, or only in part) keeps its last
+    reading until its reset time, so a known limit does not vanish. `_prune` drops expired ones.
+    """
+    for provider, windows in usage.items():
+        pool = state['readings'].setdefault(provider, {})
+        for window, (used, reset) in windows.items():
+            pool[window] = {'used_percent': used, 'resets_at': reset}
+    return {provider: {w: (e['used_percent'], e['resets_at']) for w, e in windows.items()}
+            for provider, windows in state['readings'].items()}
 
 
 def _collect_notices(state, usage, warn_at, now, tz, labels):
@@ -490,7 +554,8 @@ def _decide(role, state, usage, agents, roles, settings, autonomy, now, tz, take
         return decision
 
     choice = state['choices'].get(role)
-    if choice and choice['until'] > now:
+    # An answer given for one provider does not apply when the role moved to another one.
+    if choice and choice['until'] > now and choice['provider'] in (None, provider):
         if choice['choice'] == CHOICE_SWITCH:
             target = choice['agent']
             if (target in agents and target != agent and target not in taken and target != roles.get(other)
@@ -511,11 +576,12 @@ def _decide(role, state, usage, agents, roles, settings, autonomy, now, tz, take
     decision.message = f'{text}. What should the {role} do?'
     asked = state['asked'].get(role)
     if asked and asked['until'] > now and asked['provider'] == provider and abs(asked['until'] - resume) <= PERIOD_TOLERANCE:
-        decision.action = HOLD
+        decision.action, asked_at = HOLD, asked['at']
     else:
-        decision.action = ASK
-        state['asked'][role] = {'provider': provider, 'until': resume, 'windows': {b[0]: b[3] for b in blocking},
-                                'fallback': fallback, 'at': now}
+        decision.action, asked_at = ASK, now
+    # Refreshed on HOLD too: the answer must match the options shown now.
+    state['asked'][role] = {'provider': provider, 'until': resume, 'windows': {b[0]: b[3] for b in blocking},
+                            'fallback': fallback, 'at': asked_at}
     return decision
 
 
@@ -529,6 +595,7 @@ def compute(state, *, usage, agents, roles, settings, autonomy=None, now, tz=Non
     _prune(state, now)
     clean = normalize_usage(usage, now)
     notices = _collect_notices(state, clean, settings.warn_at_percent, now, tz, labels)
+    clean = _with_last_readings(state, clean)
     decisions, taken = {}, set()
     for role in ROLES:
         if roles.get(role) is None:
@@ -549,7 +616,9 @@ def evaluate(state_path, *, usage, agents, roles, settings, autonomy=None, now, 
 
     Each returned notice and each ASK decision appears once per threshold and per reset
     period; repeated calls return HOLD for an open question. If the state cannot be written
-    the evaluation is still returned with `saved=False`.
+    the evaluation is still returned with `saved=False`; if it cannot even be read, the file is
+    left alone and `state_read` is False too: saved answers were not considered, so the caller
+    should keep its previous decisions and evaluate again later.
     """
     holder = {}
 
@@ -564,9 +633,13 @@ def evaluate(state_path, *, usage, agents, roles, settings, autonomy=None, now, 
         if 'result' in holder:
             holder['result'].saved = False
             return holder['result']
-        evaluation = compute(load_state(state_path), usage=usage, agents=agents, roles=roles,
+        try:
+            state, state_read = _read_state(state_path, attempts=1), True
+        except OSError:
+            state, state_read = empty_state(), False
+        evaluation = compute(state, usage=usage, agents=agents, roles=roles,
                              settings=settings, autonomy=autonomy, now=now, tz=tz, labels=labels)
-        evaluation.saved = False
+        evaluation.saved, evaluation.state_read = False, state_read
         return evaluation
 
 
@@ -574,7 +647,8 @@ def apply_choice(state, role, choice, *, now, raise_to=100):
     """Pure core of `record_choice`. Returns True if the open question for `role` was answered.
 
     False: no open question for this role or its period already ended (the quota reset: the
-    agent works again without any answer).
+    agent works again without any answer). ValueError: the answer cannot be applied (English
+    reason); the question stays open.
     """
     if choice not in (CHOICE_SWITCH, CHOICE_WAIT, CHOICE_RAISE):
         raise ValueError(f'unknown choice: {choice}')
@@ -584,13 +658,19 @@ def apply_choice(state, role, choice, *, now, raise_to=100):
         return False
     if choice == CHOICE_SWITCH:
         if not asked['fallback']:
-            raise ValueError('no fallback agent was offered for this question')
-        state['choices'][role] = {'choice': CHOICE_SWITCH, 'agent': asked['fallback'], 'until': asked['until'], 'at': now}
+            raise ValueError('no fallback agent is available now: choose another option')
+        state['choices'][role] = {'choice': CHOICE_SWITCH, 'agent': asked['fallback'],
+                                  'provider': asked['provider'], 'until': asked['until'], 'at': now}
     elif choice == CHOICE_WAIT:
-        state['choices'][role] = {'choice': CHOICE_WAIT, 'agent': None, 'until': asked['until'], 'at': now}
+        state['choices'][role] = {'choice': CHOICE_WAIT, 'agent': None,
+                                  'provider': asked['provider'], 'until': asked['until'], 'at': now}
     else:
         if not _percent(raise_to):
             raise ValueError('raise_to: a percentage between 1 and 100')
+        readings = state['readings'].get(asked['provider'], {})
+        used = max((readings[w]['used_percent'] for w in asked['windows'] if w in readings), default=0)
+        if raise_to <= used:
+            raise ValueError(f'the new limit must be higher than the quota already used ({_pct(used)})')
         pool = state['raised'].setdefault(asked['provider'], {})
         for window, reset in asked['windows'].items():
             pool[window] = {'resets_at': reset, 'limit': raise_to}
@@ -602,7 +682,7 @@ def apply_choice(state, role, choice, *, now, raise_to=100):
 def record_choice(state_path, role, choice, *, now, raise_to=100):
     """Record the user's answer (switch / wait / raise) to the open question for `role`.
 
-    Written atomically under the lock; an OSError is raised (not swallowed) so the caller can
-    tell the user that the answer was not saved.
+    Written atomically under the lock; an OSError (state file not readable or not writable) is
+    raised, not swallowed, so the caller can tell the user that the answer was not saved.
     """
     return _update(state_path, lambda state: apply_choice(state, role, choice, now=now, raise_to=raise_to))
