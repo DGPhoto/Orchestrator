@@ -1,5 +1,17 @@
 # Orchestrator
 
+## Start here
+
+New to Orchestrator, or never used a command line? Follow the step-by-step guide for beginners,
+from installing Python to your first finished task:
+
+- English: [docs/guide/QUICKSTART-EN.md](docs/guide/QUICKSTART-EN.md)
+- Italiano: [docs/guide/GUIDA-RAPIDA-IT.md](docs/guide/GUIDA-RAPIDA-IT.md)
+
+Never put patient data or other personal data in a project or in a task: they are sent to the AI services.
+
+The rest of this page is technical documentation.
+
 Generic, persistent and configurable AI-assisted software development orchestrator.
 
 Coordinates coding, validation, independent review, fixes and controlled Git integration. Python 3.10+ and Git; the engine uses only the Python standard library. Agent CLIs are configured separately.
