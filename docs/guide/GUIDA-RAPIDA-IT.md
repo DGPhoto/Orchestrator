@@ -243,7 +243,9 @@ I posti possibili sono tre:
   (Windows e macOS). La voce è
   `Google Drive: your project folder inside Google Drive, history kept on this computer.`
   La cartella del progetto sta dentro Drive e Orchestrator vi tiene una copia di sicurezza della storia.
-- **Una cartella su questo computer:** una cartella qualsiasi, scelta da te. Nulla va online.
+- **Una cartella su questo computer:** una cartella qualsiasi, scelta da te. Non viene conservata
+  nessuna copia online del progetto. Gli assistenti AI inviano comunque i file del progetto e il testo
+  dei task ai loro servizi online: vedi la sezione 11.
 
 Qualunque sia la scelta, la cartella del progetto contiene sempre l'ultima versione approvata del
 programma, come file normali.
@@ -400,6 +402,10 @@ rifiuta se quel progetto è in esecuzione.
 <!-- section: first-task -->
 ## 5. Il primo task
 
+Se git non è mai stato usato su questo computer (per esempio l'ha appena installato l'installazione),
+fai prima il breve controllo "git non conosce il tuo nome" della sezione 10. Altrimenti il primo task
+si ferma a metà.
+
 Un task è un lavoro, descritto con parole semplici. Apri il menu e scegli 6:
 
 ```sh
@@ -531,7 +537,8 @@ Se qualcosa va storto:
   funzione. Scrivi `ork status` per vedere cosa fa.
 - `Orchestrator is not running.` dopo `ork stop`: era già fermo.
 - `No project is selected. Create one with: ork new-project ...`: crea prima un progetto (sezione 4).
-- `Orchestrator could not start.`: le righe seguenti dicono il motivo. Scrivi `ork doctor`.
+- `Orchestrator could not start.`: le righe seguenti dicono il motivo, quando è noto, e dove sono i
+  dettagli. Scrivi `ork doctor`.
 
 <!-- section: log-window -->
 ## 7. La finestra dell'attività e i colori
@@ -734,6 +741,66 @@ ERROR  git is missing (Orchestrator uses it internally to keep versions).
 Su Windows la soluzione è `winget install --id Git.Git -e`, su macOS `xcode-select --install`.
 Oppure rilancia l'installazione: propone di installare git.
 
+**git non conosce il tuo nome ("Author identity unknown").** git scrive un nome accanto a ogni
+versione salvata. Su un computer dove git non è mai stato configurato, il primo task si ferma con una
+domanda lunga. Nel mezzo si legge:
+
+```text
+   Author identity unknown
+```
+
+*Prima del primo task (meglio):* apri una nuova finestra del terminale e controlla se c'è già un nome:
+
+```sh
+git config --global user.name
+```
+
+Se appare un nome, non devi fare nulla. Se non appare nulla, scrivi queste due righe, una sola volta
+per computer. Il nome può essere qualsiasi; il secondo valore non deve essere un indirizzo email
+vero. Entrambi vengono salvati con ogni versione e, con GitHub, vanno anche online:
+
+```sh
+git config --global user.name "My Name"
+git config --global user.email "my-computer"
+```
+
+Se funzionano non mostrano alcun messaggio.
+
+*Se il task si è già fermato:*
+
+1. Scrivi le due righe qui sopra.
+2. Libera i file che il passo interrotto ha lasciato salvati a metà. Non viene cancellato nulla. Su
+   macOS e Linux:
+
+```sh
+git -C ~/Orchestrator/instances/my-first-project/worktrees/T01/repo reset
+```
+
+   Su Windows:
+
+```sh
+git -C C:\Orchestrator\instances\my-first-project\worktrees\T01\repo reset
+```
+
+   Sostituisci `T01` con il task indicato nella domanda, e la parte prima di `worktrees` con la
+   cartella che `ork status` mostra dopo il nome del progetto (metti tutto il percorso tra
+   virgolette se contiene spazi).
+3. Rispondi alla domanda, usando il suo numero:
+
+```sh
+ork answer Q-001 "Try again"
+```
+
+Il task riprende da solo e, dopo la revisione, chiede la tua approvazione come nella sezione 8.
+
+Se hai risposto prima di fare il punto 2, appare una nuova domanda (il testo è in italiano: significa
+che ci sono ancora file salvati a metà). Fai il punto 2, poi rispondi alla nuova domanda allo stesso
+modo:
+
+```text
+   Ripresa non sicura dopo la risposta: Index non pulito
+```
+
 **L'assistente AI non è installato o non è autenticato.** `ork doctor` dice quale programma manca:
 
 ```text
@@ -810,7 +877,8 @@ anche conservati online.
   email o numeri di documento.
 - Tieni i dati reali in un'altra cartella, fuori dalla cartella del progetto.
 - Se dei dati reali sono finiti nella cartella del progetto, ferma Orchestrator (`ork stop`) e
-  toglili prima di riavviarlo.
+  toglili prima di riavviarlo. I dati già elaborati possono restare nella storia salvata, nel
+  repository online e presso il servizio AI.
 
 <!-- section: glossary -->
 ## 12. Glossario
@@ -827,7 +895,8 @@ anche conservati online.
 - **Approvazione:** il tuo permesso, chiesto secondo il livello di autonomia.
 - **Autonomia:** quanto spesso Orchestrator ti chiede (`autonomous`, `balanced`, `supervised`).
 - **GitHub / repository:** un servizio online / lo spazio online del tuo progetto su GitHub.
-- **git:** lo strumento che Orchestrator usa al suo interno per conservare ogni versione. Non lo usi mai direttamente.
+- **git:** lo strumento che Orchestrator usa al suo interno per conservare ogni versione. Non devi
+  impararlo; al massimo gli indichi un nome una volta (sezione 10).
 - **PATH (elenco dei comandi):** l'elenco delle cartelle in cui il computer cerca comandi come `ork`.
 
 <!-- section: coming -->

@@ -235,7 +235,9 @@ There are three possible places:
   (Windows and macOS). The choice reads
   `Google Drive: your project folder inside Google Drive, history kept on this computer.`
   Your project folder is inside Drive and Orchestrator keeps a backup of the history there.
-- **A folder on this computer:** any folder you choose. Nothing goes online.
+- **A folder on this computer:** any folder you choose. No online copy of the project
+  is kept. The AI assistants still send project files and task text to their online services: see
+  section 11.
 
 Whatever you choose, your project folder always holds the latest approved version of your
 program as normal files.
@@ -382,6 +384,9 @@ time to stop. If a project with the same name already exists, the wizard asks be
 <!-- section: first-task -->
 ## 5. Your first task
 
+If git was never used on this computer (for example, the installation has just installed it), first
+do the short check "git does not know your name" in section 10. Otherwise the first task stops halfway.
+
 A task is one piece of work, described in plain words. Open the menu and choose 6:
 
 ```sh
@@ -507,7 +512,8 @@ If it goes wrong:
   working. Type `ork status` to see what it does.
 - `Orchestrator is not running.` after `ork stop`: it was already stopped.
 - `No project is selected. Create one with: ork new-project ...`: create a project first (section 4).
-- `Orchestrator could not start.`: the next lines show the reason. Type `ork doctor`.
+- `Orchestrator could not start.`: the next lines show the reason, when it is known, and where the
+  details are. Type `ork doctor`.
 
 <!-- section: log-window -->
 ## 7. The activity window and its colours
@@ -707,6 +713,64 @@ ERROR  git is missing (Orchestrator uses it internally to keep versions).
 On Windows the fix is `winget install --id Git.Git -e`, on macOS `xcode-select --install`. Or run
 the installer again: it offers to install git.
 
+**git does not know your name ("Author identity unknown").** git writes a name next to every saved
+version. On a computer where git was never set up, the first task stops with a long question. In the
+middle of it you read:
+
+```text
+   Author identity unknown
+```
+
+*Before your first task (best):* open a new terminal window and check whether a name is already there:
+
+```sh
+git config --global user.name
+```
+
+If a name appears, there is nothing to do. If nothing appears, type these two lines, once per
+computer. You can write any name; the second value does not have to be a real email address. Both are
+saved with every version, and with GitHub they also go online:
+
+```sh
+git config --global user.name "My Name"
+git config --global user.email "my-computer"
+```
+
+They show no message when they work.
+
+*If the task has already stopped:*
+
+1. Type the two lines above.
+2. Release the files that the stopped step left half-saved. Nothing is deleted. On macOS and Linux:
+
+```sh
+git -C ~/Orchestrator/instances/my-first-project/worktrees/T01/repo reset
+```
+
+   On Windows:
+
+```sh
+git -C C:\Orchestrator\instances\my-first-project\worktrees\T01\repo reset
+```
+
+   Replace `T01` with the task named in the question, and the part before `worktrees` with the
+   folder that `ork status` shows after your project's name (put the whole path in quotes if it
+   contains spaces).
+3. Answer the question, with its own number:
+
+```sh
+ork answer Q-001 "Try again"
+```
+
+The task continues by itself, and after the review it asks for your approval as in section 8.
+
+If you answered before doing point 2, a new question appears (its text is in Italian; it means that
+there are still half-saved files). Do point 2, then answer the new question in the same way:
+
+```text
+   Ripresa non sicura dopo la risposta: Index non pulito
+```
+
 **The AI assistant is not installed, or not signed in.** `ork doctor` shows which program is
 missing:
 
@@ -784,7 +848,8 @@ GitHub they are also stored online.
   or ID numbers.
 - Keep real data in another folder, outside the project folder.
 - If real data ended up in the project folder, stop Orchestrator (`ork stop`) and remove it before
-  starting again.
+  starting again. Data that was already processed may remain in the saved history, in the online
+  repository and with the AI service.
 
 <!-- section: glossary -->
 ## 12. Glossary
@@ -801,7 +866,8 @@ GitHub they are also stored online.
 - **Approval:** your permission, asked according to the autonomy level.
 - **Autonomy:** how often Orchestrator asks you (`autonomous`, `balanced`, `supervised`).
 - **GitHub / repository:** an online service / your project's online space there.
-- **git:** the tool Orchestrator uses inside to keep every version. You never use it directly.
+- **git:** the tool Orchestrator uses inside to keep every version. You do not need to learn it; at most
+  you tell it a name once (section 10).
 - **PATH (command list):** the list of folders where the computer looks for commands such as `ork`.
 
 <!-- section: coming -->

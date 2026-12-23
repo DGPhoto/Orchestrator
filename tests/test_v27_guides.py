@@ -30,6 +30,14 @@ EMAIL = re.compile(r'[\w.+-]+@[\w-]+(\.[\w-]+)+')
 HOME_PATH = re.compile('(?i)(' + '|'.join(('/' + 'home/\\w', '/' + 'Users/\\w', '[a-z]:\\\\' + 'Users\\\\',
                                            '/' + 'tmp/', '/' + 'var/folders/', '/' + 'private/')) + ')')
 COMMAND_NAMES = ('ork', 'orchestrator')
+# The only git commands in the guides: the "Author identity unknown" entry of "Common problems" (docs/V4-V27.md,
+# finding 1). To be removed with that entry when the product gives the AI assistants an identity by itself.
+GIT_ENTRY = {'en': '**git does not know your name', 'it': '**git non conosce il tuo nome'}
+GIT_COMMANDS = ['git config --global user.name',
+                'git config --global user.name "My Name"',
+                'git config --global user.email "my-computer"',
+                'git -C ~/Orchestrator/instances/my-first-project/worktrees/T01/repo reset',
+                'git -C C:\\Orchestrator\\instances\\my-first-project\\worktrees\\T01\\repo reset']
 # Orchestrator is generic software: no words of the health sector (in pieces: this file holds none either).
 SECTOR = re.compile('(?i)' + '|'.join(('pat' + 'ient', 'paz' + 'ient', 'med' + 'ic', 'cli' + 'nic', 'sani' + 'tar',
                                        'health' + ' data', 'gd' + 'pr')))
@@ -69,6 +77,12 @@ def quoted_commands(text):
         if span.split(' ', 1)[0] in COMMAND_NAMES:
             found.append(span.strip())
     return found
+
+
+def git_entry(lang, text):
+    """The "Author identity unknown" entry: from its bold title to the next bold title of the section."""
+    start = text.index(GIT_ENTRY[lang])
+    return text[start:text.index('\n\n**', start)]
 
 
 class GuideCase(unittest.TestCase):
@@ -145,12 +159,48 @@ class CommandsExist(GuideCase):
                     self.assertNotRegex(body, r'\bork (progress|report)\b', f'{lang}/{marker}')
                     self.assertNotIn('--resume', body, f'{lang}/{marker}')
 
-    def test_the_guides_never_ask_to_use_git(self):
+    def test_the_guides_never_ask_to_use_git_outside_the_identity_entry(self):
         for lang, text in self.text.items():
+            text = text.replace(git_entry(lang, text), '')
             for line in quoted_commands(text):
                 self.assertFalse(line.startswith('git '), f'{lang}: {line}')
             for span in INLINE.findall(without_blocks(text)):
                 self.assertFalse(span.startswith('git '), f'{lang}: {span}')
+
+
+class MissingGitIdentity(GuideCase):
+    """On a computer where git has no name the first task stops: the guides say how to avoid it and how to go on."""
+
+    def test_common_problems_has_the_entry_with_the_exact_commands(self):
+        for lang, found in self.sections.items():
+            with self.subTest(lang=lang):
+                entry = git_entry(lang, dict((s[0], s[2]) for s in found)['problems'])
+                typed = [c for c in quoted_commands(entry) if c.startswith('git ')]
+                self.assertEqual(typed, GIT_COMMANDS)
+                shown = ''.join(body for kind, body in blocks(entry) if kind == 'text')
+                self.assertIn('Author identity unknown', shown, 'how to recognise the question')
+
+    def test_the_files_are_released_before_the_answer(self):
+        # Answering first opens another question ("Index non pulito"): the order matters.
+        for lang, text in self.text.items():
+            entry = git_entry(lang, text)
+            answer = entry.index('ork answer Q-001 "Try again"')
+            for command in GIT_COMMANDS[1:]:
+                self.assertLess(entry.index(command), answer, f'{lang}: {command}')
+            self.assertIn('Index non pulito', entry[answer:], lang)
+
+    def test_the_first_task_section_points_to_the_entry_before_the_first_command(self):
+        for lang, found in self.sections.items():
+            body = dict((s[0], s[2]) for s in found)['first-task']
+            before = ' '.join(body[:body.index('```')].split())
+            self.assertIn(GIT_ENTRY[lang].strip('*'), before, lang)
+            self.assertRegex(before, r'(section|sezione) 10\b', lang)
+
+    def test_the_working_copy_folder_is_the_real_one(self):
+        from orchestrator.core.pipeline import Pipeline
+        fake = type('P', (), {'root': ROOT, 'task_dir': Pipeline.task_dir, 'repo_dir': Pipeline.repo_dir})()
+        real = Pipeline.repo_dir(fake, 'T01').relative_to(ROOT).as_posix()
+        self.assertIn(f'/{real} reset', GIT_COMMANDS[3])
 
 
 class RealScreens(GuideCase):
@@ -199,6 +249,17 @@ class NothingPersonal(GuideCase):
             body = ' '.join(dict((s[0], s[2]) for s in found)['privacy'].split())  # lines are wrapped
             for word in words[lang]:
                 self.assertIn(word, body, lang)
+
+    def test_the_local_folder_is_not_described_as_fully_offline(self):
+        # Project files and task text always go to the AI services, whatever the storage.
+        absolute = {'en': r'(?i)nothing (goes|is sent|leaves)[^.]*(online|computer)|never leaves? (this|your) computer',
+                    'it': r'(?i)(nulla|niente) (va|viene inviato|esce)[^.]*(online|computer)'}
+        warning = {'en': 'still send project files and task text to their online services: see section 11',
+                   'it': 'inviano comunque i file del progetto e il testo dei task ai loro servizi online: vedi la sezione 11'}
+        for lang, found in self.sections.items():
+            text = ' '.join(self.text[lang].split())
+            self.assertNotRegex(text, absolute[lang], lang)
+            self.assertIn(warning[lang], ' '.join(dict((s[0], s[2]) for s in found)['first-project'].split()), lang)
 
 
 class GenericSoftware(GuideCase):
