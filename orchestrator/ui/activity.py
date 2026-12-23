@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 _ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 
+STARTED = 'Orchestrator started.'  # also marks in activity.log where the last start begins (ork status)
 SEE_QUESTIONS = 'See the questions with: ork questions, or the menu, option 4.'
 
 # None preserves the severity of events emitted at different levels.
@@ -37,7 +38,7 @@ CATALOG = {
     'no_change': ('WARN', 'No usable changes were made. Will try again.'),
     'notify': ('INFO', 'Notification recorded.'),
     'notify_failed': ('WARN', 'A notification could not be sent.'),
-    'operator_command': (None, 'An operator command was processed.'),
+    'operator_command': (None, 'Your request was carried out.'),
     'plan_complete': ('OK', 'All planned work is complete.'),
     'plan_drift': ('WARN', 'The plan differs from the installed version.'),
     'plan_installed': ('OK', 'The plan was installed.'),
@@ -73,9 +74,9 @@ CATALOG = {
     'service_wait': (None, 'The AI service is temporarily unavailable.'),
     'service_wait_repaired': (None, 'The next attempt was rescheduled.'),
     'stale_lock': ('WARN', 'A previous session ended unexpectedly.'),
-    'start': ('INFO', 'Orchestrator started.'),
+    'start': ('INFO', STARTED),
     'start_failed': ('ERROR', 'Orchestrator could not start.'),
-    'start_refused': ('ERROR', 'The start request was refused.'),
+    'start_refused': ('ERROR', 'Orchestrator could not start. Check with: ork doctor, or the menu, option 9.'),
     'status': (None, 'Orchestrator changed status.'),
     'step_error': ('ERROR', 'This step failed.'),
     'step_start': ('INFO', 'A new step started.'),
@@ -113,6 +114,22 @@ CATALOG = {
     'validation_ok': ('OK', 'All checks passed.'),
     'validation_stagnation': ('WARN', 'Repeated checks show no improvement.'),
     'validation_start': ('INFO', 'Checks started.'),
+}
+
+
+# What the engine did with a request of the person (field ``cmd`` of the record).
+REQUESTS = {
+    'pause': 'Work was paused, as you asked.', 'resume': 'Work continues, as you asked.',
+    'stop': 'Your request to stop was received.', 'answer': 'Your answer was received.',
+    'approve': 'Your approval was received.', 'plan-apply': 'Your change to the plan was received.',
+    'scope-add': 'Your change to the plan was received.', 'priority-set': 'The new priority was received.',
+}
+# Why an AI step failed: the engine writes the kind of failure between brackets in its message.
+AGENT_FAILURES = {
+    'timeout': 'it took too long', 'auth': 'it is not signed in', 'credit': 'its credit or subscription has ended',
+    'quota': 'its subscription limit was reached', 'rate_limit': 'it received too many requests',
+    'transient': 'its service had a temporary problem', 'invalid_output': 'its reply could not be understood',
+    'error': 'its program ended with an error', 'cancelled': 'it was interrupted',
 }
 
 
@@ -159,8 +176,22 @@ def describe(record, tz=None):
             'DEGRADED': 'Some services are unavailable.',
             'SAFE_MODE': 'Work is paused for safety.',
             'PAUSED': 'Work is paused.',
-            'STOPPED': 'Orchestrator has stopped.',
+            'STOPPED': 'All work has ended. Orchestrator is closing.',
         }.get(data['status'], phrase)
+    elif event == 'agent_error':
+        kind = re.search(r'non riuscito \((\w+)\)', str(record.get('message') or ''))
+        cause = AGENT_FAILURES.get(kind.group(1)) if kind else None
+        if cause:
+            phrase = f'The AI could not finish this step: {cause}. It will try again.'
+    elif event == 'operator_command':
+        phrase = REQUESTS.get(data.get('cmd'), phrase) if level == 'INFO' \
+            else 'Your request was refused. The reason is in the window where you gave it.'
+    elif event == 'storage_imported':
+        count = re.match(r'(\d+) files? of ', str(record.get('message') or ''))
+        if count:
+            n = int(count.group(1))
+            phrase = (f'The files in the project folder ({n}) were saved as the first version.' if n
+                      else 'The project folder is empty: the project starts from zero.')
     elif event == 'step_start':
         phrase = {
             'develop': 'Starting work on changes.',

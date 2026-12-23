@@ -75,7 +75,7 @@ class Status(V03Case):
         text = self.out.getvalue()
         self.assertIn('\033[33mOrchestrator: running, work is paused', text)
         self.assertIn('\033[31mWork is paused for safety', text)
-        self.assertIn('\033[34mQuestions: 1', text)
+        self.assertIn('\033[94mQuestions: 1', text)
         self.assertIn('\033[31mLast error', text)
 
     def test_corrupt_state_does_not_break_status(self):
@@ -149,7 +149,7 @@ class Log(V03Case):
         self.assertIn('\033[32m' + LINES[4], text)
         self.assertIn('\033[31m' + LINES[2], text)
         self.assertIn('\033[33m' + LINES[1], text)
-        self.assertIn('\033[34m' + LINES[3], text)
+        self.assertIn('\033[94m' + LINES[3], text)
         self.assertTrue(text.startswith(LINES[0] + '\n'))
         tty = TTY()
         with colors_allowed():
