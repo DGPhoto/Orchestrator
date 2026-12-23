@@ -11,7 +11,11 @@ set "SAVED="
 if exist "%ENGINE%launchers\python-path" set /p SAVED=<"%ENGINE%launchers\python-path"
 if defined SAVED if exist "%SAVED%" "%SAVED%" -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul && set PYEXE="%SAVED%"
 if not defined PYEXE where py >nul 2>nul && py -3 -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul && set "PYEXE=py -3"
-if not defined PYEXE where python >nul 2>nul && set "PYEXE=python"
+rem "python" can be a shortcut to the Microsoft Store that does not run Python (V31): test it.
+set "STOREALIAS="
+if not defined PYEXE where python >nul 2>nul && set "STOREALIAS=1"
+if not defined PYEXE where python >nul 2>nul && python -c "import sys" >nul 2>nul && set "PYEXE=python"
+if defined PYEXE set "STOREALIAS="
 if not defined PYEXE goto nopython
 %PYEXE% -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
 if errorlevel 1 goto oldpython
@@ -20,6 +24,7 @@ set "PYTHONPATH=%ENGINE%;%PYTHONPATH%"
 exit /b %ERRORLEVEL%
 
 :nopython
+if defined STOREALIAS echo The "python" command on this computer only opens the Microsoft Store: it is not Python itself. 1>&2
 echo Python is not installed. Download it from https://www.python.org/downloads/ and try again. 1>&2
 exit /b 1
 
