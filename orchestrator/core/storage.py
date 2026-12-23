@@ -16,6 +16,11 @@ di lavoro, si verificano i byte effettivamente spostati e la nuova versione si p
 rimpiazzare un file arrivato nel frattempo (`_replace`), solo se ha ancora l'impronta approvata (V24).
 Si cancellano solo contenuti creati dal motore e inventariati nello stato, dopo averne ricontrollato
 l'impronta; un file spostato dalla cartella dell'utente non si cancella mai (`previous/`, V24).
+V37 (docs/V4-V37.md), un solo invariante per ogni spostamento e rimozione: verso un nome che può
+esistere si usa una rinomina che il sistema rifiuta se il nome è occupato (`_rename_noreplace`), mai un
+controllo seguito da una rinomina che sostituisce; un nome del motore si toglie solo dopo averlo
+spostato in un nome privato e controllato lì (`_drop_name`), mai con una rimozione diretta; nel dubbio si
+conservano entrambe le versioni.
 Un file la cui impronta non è né quella dell'ultima esportazione né quella di destinazione è
 una modifica a mano: non si sovrascrive, si apre una domanda (importa / scarta / pausa). La
 risposta vale solo per i file e le impronte mostrati nella domanda.
@@ -54,6 +59,9 @@ RECOVERED_DIR = 'recovered'  # in BACKUP_DIR: file trovati dove il motore non se
 # file dell'utente (stesso inode): un programma con il file ancora aperto può scriverci, quindi non si
 # cancellano mai automaticamente.
 PREVIOUS_DIR = 'previous'
+# Per quanto tempo, dopo l'aggiornamento, una versione precedente si ricontrolla (a ogni `scan_seconds`):
+# un programma che la tiene aperta può salvarci anche molto dopo. Poi resta comunque in PREVIOUS_DIR.
+PREVIOUS_WATCH_SECONDS = 7 * 24 * 3600
 DEFAULT_KEEP = 5
 DEFAULT_SCAN_SECONDS = 300
 DEFAULT_BRANCH = 'main'
@@ -102,6 +110,79 @@ RACY_NS = 2 * 10 ** 9  # un file cambiato da meno di 2 s rispetto alla lettura s
 _ICASE = os.name == 'nt' or sys.platform == 'darwin'  # file system di solito insensibile alle maiuscole
 _NO_LINK = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS, getattr(errno, 'ENOTSUP', -1),
             getattr(errno, 'EOPNOTSUPP', -1), errno.EACCES, errno.EINVAL}
+_UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, getattr(errno, 'ENOTSUP', -1), getattr(errno, 'EOPNOTSUPP', -1)}
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1  # Linux, renameat2
+_RENAME_EXCL = 0x4  # macOS, renamex_np
+_NOREPLACE = []  # [funzione o None]: la rinomina senza sostituzione del sistema, cercata una volta
+DROP_SUFFIX = '.orchestrator-drop'  # nome privato di un file del motore da togliere (`_drop_name`)
+TAKE_SUFFIX = '.orchestrator-take'  # nome privato di passaggio di un file appena spostato (`_move_aside`)
+# V37 (X05): durante un aggiornamento lungo heartbeat e comando di arresto si servono a questo intervallo.
+PULSE_SECONDS = 1
+# Pulizia delle copie del motore per giro: oltre, prosegue al giro successivo (i comandi si leggono in mezzo).
+CLEANUP_SLICE_SECONDS = 2
+DROP_PREFIX = '.drop-'  # cartella privata di copie del motore da togliere (`_drop_copies`)
+
+
+class NoAtomicRename(OSError):
+    """Il disco o il sistema non offre una rinomina atomica che fallisca se la destinazione esiste."""
+
+
+def _noreplace_call():
+    if _NOREPLACE:
+        return _NOREPLACE[0]
+    fn = None
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform.startswith('linux'):
+            try:
+                f = libc.renameat2
+                f.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+                f.restype = ctypes.c_int
+
+                def fn(src, dst):
+                    return f(_AT_FDCWD, src, _AT_FDCWD, dst, _RENAME_NOREPLACE)
+            except AttributeError:  # libc senza renameat2 (glibc < 2.28): chiamata di sistema diretta
+                nr = {'x86_64': 316, 'amd64': 316, 'aarch64': 276, 'arm64': 276,
+                      'riscv64': 276}.get(platform.machine().lower())
+                if nr is not None:
+                    sc = libc.syscall
+                    sc.restype = ctypes.c_long
+
+                    def fn(src, dst):
+                        return sc(ctypes.c_long(nr), ctypes.c_int(_AT_FDCWD), ctypes.c_char_p(src),
+                                  ctypes.c_int(_AT_FDCWD), ctypes.c_char_p(dst), ctypes.c_uint(_RENAME_NOREPLACE))
+        elif sys.platform == 'darwin':
+            f = libc.renamex_np
+            f.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            f.restype = ctypes.c_int
+
+            def fn(src, dst):
+                return f(src, dst, _RENAME_EXCL)
+    except (OSError, AttributeError, ImportError):
+        fn = None
+    _NOREPLACE.append(fn)
+    return fn
+
+
+def _rename_noreplace(src, dst):
+    """V37: rinomina atomica che NON sostituisce mai. Se `dst` esiste solleva FileExistsError nella stessa
+    operazione del sistema: nessuna finestra fra controllo e rinomina. Windows: `os.rename` (MoveFileEx
+    senza sostituzione). Linux: renameat2(RENAME_NOREPLACE). macOS: renamex_np(RENAME_EXCL). Dove il disco
+    non la ammette solleva NoAtomicRename e il chiamante sceglie una via che non sostituisce."""
+    if os.name == 'nt':
+        os.rename(src, dst)
+        return
+    fn = _noreplace_call()
+    if fn is None:
+        raise NoAtomicRename(errno.ENOSYS, 'rename without replacing is not available here', str(src))
+    import ctypes
+    if fn(os.fsencode(src), os.fsencode(dst)) != 0:
+        e = ctypes.get_errno()
+        if e in _UNSUPPORTED:
+            raise NoAtomicRename(e, os.strerror(e), str(src))
+        raise OSError(e, os.strerror(e), str(src), None, str(dst))
 
 
 def _move_aside(src, dst):
@@ -112,12 +193,92 @@ def _move_aside(src, dst):
     salvataggio successivo (anche con file temporaneo e rinomina) crea un file nuovo al suo posto, che
     resta all'utente. Mai collegamento+rimozione né copia+rimozione su un file dell'utente: fra le due
     operazioni un salvataggio andrebbe perso. Se la rinomina non riesce (disco che non la ammette,
-    file in uso) il file resta dov'è e l'errore risale al chiamante. `dst` deve essere un percorso
-    nuovo (su Windows `os.rename` non rimpiazza mai; su POSIX si controlla prima che non esista).
+    file in uso) il file resta dov'è e l'errore risale al chiamante.
+    V37: neanche la destinazione si sostituisce mai. Su Windows `os.rename` rifiuta da sé. Altrove il file
+    passa da un nome casuale nella stessa cartella di `dst`, che nessun altro può conoscere, e da lì a `dst`
+    con la rinomina che il sistema rifiuta se il nome è occupato; in quel caso torna al suo posto (o resta
+    al nome casuale, che la pulizia conserva) e si solleva FileExistsError. Solo dove il disco non offre
+    quella rinomina si controlla e poi si rinomina, verso un nome nuovo di una cartella del motore.
     """
-    if os.name != 'nt' and os.path.lexists(dst):
+    src, dst = str(src), str(dst)
+    if os.name == 'nt':
+        os.rename(src, dst)
+        return
+    if os.path.lexists(dst):
         raise FileExistsError(errno.EEXIST, 'File exists', dst)
-    os.rename(src, dst)
+    private = os.path.join(os.path.dirname(dst), f'.{secrets.token_hex(8)}{TAKE_SUFFIX}')
+    os.rename(src, private)
+    try:
+        try:
+            _rename_noreplace(private, dst)
+        except NoAtomicRename:
+            if os.path.lexists(dst):
+                raise FileExistsError(errno.EEXIST, 'File exists', dst)
+            os.rename(private, dst)
+    except OSError:
+        try:
+            _rename_noreplace(private, src)
+        except OSError:
+            pass  # il posto è di nuovo occupato: il file resta, al nome casuale, nella cartella del motore
+        raise
+
+
+def _drop_name(path, check, near=None):
+    """V37: toglie un nome del MOTORE senza mai cancellare il file di un altro.
+
+    Il nome non si cancella mai direttamente. Il file si rinomina prima (atomico rispetto alla sorgente) in
+    un nome nuovo e casuale accanto a `near` (cartella del motore; predefinito: accanto a `path`), poi si
+    controlla QUEL file con `check(percorso privato)` e solo allora si cancella il nome privato, che nessun
+    altro programma conosce. Un file arrivato al posto di `path` prima della rinomina viene preso e
+    controllato (non passa: si conserva); uno arrivato dopo resta a `path`, mai toccato.
+    Restituisce None se tolto (o già assente), altrimenti il percorso privato del file da conservare.
+    Se la cancellazione non riesce il file torna, se possibile, al suo nome e l'errore risale."""
+    path = str(path)
+    label = os.path.basename(path)
+    if len(os.fsencode(label)) > 200:
+        label = 'file'  # il nome privato resterebbe oltre il limite del file system (255)
+    tmp = os.path.join(os.path.dirname(str(near or path)), f'{label}.{secrets.token_hex(4)}{DROP_SUFFIX}')
+    try:
+        _move_aside(path, tmp)
+    except FileNotFoundError:
+        return None
+    try:
+        ok = check(tmp)
+    except OSError:
+        ok = False
+    if not ok:
+        return tmp
+    try:
+        os.unlink(tmp)
+    except OSError:
+        try:
+            _rename_noreplace(tmp, path)  # si riprova dopo, dal nome registrato; mai sopra un file arrivato ora
+        except OSError:
+            pass
+        raise
+    return None
+
+
+def _same_file(path, before):
+    """`path` è un altro nome dello stesso file di `before` (lstat) e quel file ha ancora un altro nome."""
+    s = os.lstat(path)
+    return (s.st_dev, s.st_ino) == (before.st_dev, before.st_ino) and s.st_nlink > 1
+
+
+def _copy_new(src, dst):
+    """Copia in un file nuovo (creazione esclusiva, mai sopra un file esistente); restituisce l'impronta.
+    Se la copia fallisce a metà, il file troncato si toglie solo se contiene ancora soltanto byte iniziali
+    di `src`, passando da un nome privato accanto a `src` (`_drop_name`)."""
+    mine = []
+    try:
+        return _copy_exclusive(src, dst, created=lambda: mine.append(True))
+    except OSError:
+        if mine:
+            try:
+                _drop_name(dst, lambda t: _prefix_hash(t, src) is not None, near=src)
+            except OSError:
+                pass  # conta l'errore della copia
+        raise
 
 
 def _replace(src, dst):
@@ -125,17 +286,25 @@ def _replace(src, dst):
     FileExistsError. Per spostare un file dell'utente si usa `_move_aside`.
 
     Unico punto di pubblicazione (i test simulano qui uno spegnimento o un salvataggio concorrente).
-    Windows: `os.rename` non rimpiazza mai. POSIX: collegamento fisico (fallisce se `dst` esiste),
-    poi rimozione di `src`; dove i collegamenti non sono ammessi (alcuni dischi di rete o di
-    sincronizzazione) copia in creazione esclusiva. Non è atomico rispetto a `src`: ammesso solo
-    perché `src` è nella cartella di lavoro del motore, che nessun altro scrive. Le cartelle (solo
-    nell'istanza) con `os.rename`.
+    V37: rinomina atomica senza sostituzione (`_rename_noreplace`). Dove il disco non la offre: collegamento
+    fisico (atomico, fallisce se `dst` esiste) e rimozione del nome sorgente con `_drop_name`, solo se è
+    ancora lo stesso file; senza collegamenti, copia in creazione esclusiva e rimozione della sorgente solo
+    se ha ancora i byte copiati. Mai un controllo
+    seguito da una rinomina che sostituisce. Le cartelle (solo nell'istanza): una rinomina può al più
+    sostituire una cartella vuota. Restituisce None, o il percorso privato di una sorgente cambiata.
     """
-    if os.name == 'nt' or os.path.isdir(src):
-        if os.name != 'nt' and os.path.lexists(dst):
-            raise FileExistsError(errno.EEXIST, 'File exists', dst)
-        os.rename(src, dst)
-        return
+    if os.path.isdir(src) and not os.path.islink(src):
+        try:
+            _rename_noreplace(src, dst)
+        except NoAtomicRename:
+            _move_aside(src, dst)
+        return None
+    try:
+        _rename_noreplace(src, dst)
+        return None
+    except NoAtomicRename:
+        pass
+    before = os.lstat(src)
     try:
         os.link(src, dst, follow_symlinks=False)
     except FileExistsError:
@@ -143,29 +312,45 @@ def _replace(src, dst):
     except OSError as err:
         if err.errno not in _NO_LINK:
             raise
-        _copy_exclusive(src, dst)
-    os.unlink(src)
+        made = _copy_new(src, dst)
+        return _drop_name(src, lambda t: file_hash(t) == made)
+    return _drop_name(src, lambda t: _same_file(t, before))
+
+
+def _restore(src, dst):
+    """Riporta in `dst` (cartella visibile) un file che può essere dell'utente, SENZA mai rimpiazzare e
+    senza copiarlo: resta lo stesso file, anche per chi lo tiene aperto. FileExistsError se `dst` esiste.
+    Rinomina atomica senza sostituzione; altrimenti collegamento fisico e rimozione del nome sorgente con
+    `_drop_name`. Senza nessuna delle due solleva NoAtomicRename (V37, X01): il chiamante conserva il file;
+    mai un controllo seguito da una rinomina che sostituisce.
+    Restituisce None, o il percorso privato di una sorgente cambiata nel frattempo."""
+    try:
+        _rename_noreplace(src, dst)
+        return None
+    except NoAtomicRename:
+        pass
+    before = os.lstat(src)
+    try:
+        os.link(src, dst, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError as err:
+        if err.errno not in _NO_LINK:
+            raise
+        raise NoAtomicRename(err.errno, 'neither rename without replacing nor hard links are available', str(src))
+    return _drop_name(src, lambda t: _same_file(t, before))
 
 
 def _relocate(src, dst):
-    """Sposta un file che può appartenere all'utente (`src`) in un percorso nuovo `dst` SENZA copiarlo e
-    senza mai rimpiazzare (V24): resta lo stesso inode, quindi un programma che lo tiene aperto continua a
-    scrivere nel file conservato. POSIX: collegamento fisico e rimozione del solo nome vecchio (l'inode
-    resta raggiungibile da `dst`); senza collegamenti, rinomina con controllo preventivo. Windows:
-    `os.rename`, che non rimpiazza mai."""
-    if os.name == 'nt' or os.path.isdir(src):
-        _move_aside(src, dst)
-        return
+    """Sposta un file che può appartenere all'utente (`src`, in una cartella del motore) in un percorso nuovo
+    `dst` di una cartella del motore SENZA copiarlo e senza mai rimpiazzare: resta lo stesso file, quindi un
+    programma che lo tiene aperto continua a scrivere nel file conservato. V37: mai collegamento+rimozione
+    (la rimozione per nome può togliere un file arrivato nel frattempo, X02). Rinomina atomica senza
+    sostituzione; dove manca, `_move_aside` (nome nuovo in una cartella del motore). Anche cartelle."""
     try:
-        os.link(src, dst, follow_symlinks=False)
-    except FileExistsError:
-        raise
-    except OSError as err:
-        if err.errno not in _NO_LINK:
-            raise
+        _rename_noreplace(src, dst)
+    except NoAtomicRename:
         _move_aside(src, dst)
-        return
-    os.unlink(src)  # solo un secondo nome dello stesso file: i byte restano in `dst`
 
 
 class StaleCopy(OSError):
@@ -188,6 +373,20 @@ def _copy_exclusive(src, dst, created=None):
         shutil.copymode(src, dst)
     except OSError:
         pass
+    return h.hexdigest()
+
+
+def _prefix_hash(path, source):
+    """Impronta di `path` se contiene solo byte iniziali di `source` (copia del motore, anche interrotta a
+    metà); None se contiene altro."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, 'rb') as f, open(source, 'rb') as src:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            if src.read(len(chunk)) != chunk:
+                return None
+            h.update(chunk)
     return h.hexdigest()
 
 
@@ -556,7 +755,7 @@ def file_hash(path):
         return None
 
 
-def scan(root, exclusions=None, cache=None, by_content=None):
+def scan(root, exclusions=None, cache=None, by_content=None, pulse=None):
     """Impronte dei file regolari della cartella (link simbolici ed esclusioni ignorati).
 
     `cache` (facoltativa) evita di rileggere i file con dimensione, date e inode invariati: un file di
@@ -564,6 +763,7 @@ def scan(root, exclusions=None, cache=None, by_content=None):
     rispetto alla lettura non entra nella cache e viene sempre riletto (stessa regola di Git).
     `by_content` (insieme facoltativo) riceve i percorsi presenti ma esclusi per il contenuto
     (scorciatoie di Google Drive): non sono assenti, quindi non sono cancellazioni (V19).
+    `pulse` (facoltativa) è chiamata prima di ogni file (V37, X05).
     """
     ex = exclusions or _DEFAULT_EXCLUSIONS
     base = _fs(root)
@@ -585,6 +785,8 @@ def scan(root, exclusions=None, cache=None, by_content=None):
             full = os.path.join(dirpath, f)
             if ex.excluded(rel, parents=False) or os.path.islink(full):
                 continue
+            if pulse is not None:
+                pulse()
             h = _cached_hash(full, cache, seen)
             if h in (None, OTHER):
                 continue
@@ -695,6 +897,12 @@ class Storage:
         self._snap = {}  # impronte dei percorsi cambiati trovati dall'ultimo `changes` (None = assente)
         self._backup_retry_at = None  # dopo un errore del backup: prossimo tentativo (orologio del servizio)
         self._backup_error = None
+        self._unsettled = None  # parziale creato da questo processo e fallito prima di registrarne l'impronta
+        self._last_previous = None  # ultimo controllo delle versioni precedenti
+        self._previous_hashes = {}  # stesso prefiltro di `_hashes`, per le versioni precedenti
+        self._pulsed = None  # ultimo `_pulse`; None fuori da `sync`
+        self._slice_until = None  # fine del tempo di pulizia di questo giro
+        self._previous_errors = {}  # percorso -> ultimo errore segnalato (un avviso, non uno per giro)
     # --- configurazione
     @property
     def cfg(self):
@@ -800,7 +1008,26 @@ class Storage:
         return self._repo_ignore[commit]
 
     def scan(self, ex, by_content=None):
-        return scan(self.project_dir, ex, self._hashes, by_content)
+        return scan(self.project_dir, ex, self._hashes, by_content, self._pulse)
+
+    def _pulse(self):
+        """V37 (X05): fra un file e l'altro di un'operazione lunga, al più ogni PULSE_SECONDS, aggiorna
+        l'heartbeat ed esegue un eventuale comando di arresto. Solo l'arresto: gli altri comandi possono
+        cambiare lo stato della cartella e si leggono fra due giri."""
+        now = self.ctx.clock.monotonic()
+        if self._pulsed is None or now - self._pulsed < PULSE_SECONDS:
+            return
+        self._pulsed = now
+        self.ctx.heartbeat()
+        try:
+            self.ctx.process_control(only_stop=True)
+        except OSError:
+            pass  # l'esito non si scrive ora: il comando resta in attesa e si riprende al giro normale
+
+    def _slice_over(self):
+        """La pulizia si ferma qui e prosegue al giro successivo (o al prossimo avvio, se c'è un arresto)."""
+        return self.ctx.stopping or (self._slice_until is not None
+                                     and self.ctx.clock.monotonic() >= self._slice_until)
 
     def available(self):
         return os.path.isdir(_fs(self.project_dir))
@@ -855,7 +1082,8 @@ class Storage:
         if st.get('project_dir') not in (None, str(self.project_dir)):
             # Cartella cambiata: nessuna impronta valida, ogni file presente va confrontato da capo.
             self.ctx.log.warn('STORAGE', f'Project folder changed to {self.project_dir}', event='storage_ready')
-            st.update(exported={'commit': None, 'files': {}}, changes=None, decision=None, stagings={})
+            st.update(exported={'commit': None, 'files': {}}, changes=None, decision=None, stagings={},
+                      previous=[])
             if (st.get('journal') or {}).get('op') == 'export':
                 st['journal'] = None
         st['project_dir'] = str(self.project_dir)
@@ -920,6 +1148,8 @@ class Storage:
         if not lk.acquire(blocking=False):
             return
         self._ex = None
+        self._pulsed = self.ctx.clock.monotonic()
+        self._slice_until = None
         try:
             self._sync()
             self._reported = None
@@ -930,7 +1160,7 @@ class Storage:
         except Exception as ex:  # la cartella di progetto non ferma mai il coordinatore
             self._report('error', ex)
         finally:
-            self._ex = None
+            self._ex = self._pulsed = None
             lk.release()
 
     def _report(self, kind, ex):
@@ -1052,6 +1282,9 @@ class Storage:
             'changed_again': ('Files in the project folder changed again after your answer, so nothing was done. '
                               'Nothing was overwritten. Please choose again.', 'Files',
                               'Choose 1 if you made these changes on purpose.'),
+            'confirm': ('Orchestrator was updated after your answer and cannot tell whether these files are still '
+                        'the ones you saw, so nothing was done. Nothing was overwritten. Please choose again.',
+                        'Files', 'Choose 1 if you made these changes on purpose.'),
             'conflict': ('Your changes in the project folder could not be combined with the latest approved version: '
                          'both changed the same parts. Nothing was overwritten.', 'Files you changed',
                          'Choose 2 to continue with the approved version. A copy of your changes is kept, so you '
@@ -1138,6 +1371,7 @@ class Storage:
         with tarfile.open(tar, encoding='utf-8') as tf:
             for m, rel in self._members(tf, ex):
                 if rel in files:
+                    self._pulse()
                     try:
                         _write(root / rel, tf.extractfile(m).read(), m.mode & 0o111, exclusive=True)
                     except FileExistsError:
@@ -1153,25 +1387,17 @@ class Storage:
         return tar
 
     def _refresh_stage(self, st, j, stage, ex):
-        """Ripresa di un aggiornamento interrotto (V24, X05): la copia preparata è rimasta nella cartella di
-        progetto e qualcuno può averla modificata. Ogni file preparato e non ancora pubblicato con
-        un'impronta diversa da quella approvata si conserva in `recovered/` e si riscrive dal commit."""
-        rewrite = []
-        for rel, want in sorted(j['new'].items()):
-            if ex.excluded(rel) or file_hash(self.project_dir / rel) == want:
-                continue
-            present = False
-            for part in ('pub', 'new'):
-                path = stage / part / rel
-                h = file_hash(path)
-                if h is None:
-                    continue
-                if h == want:
-                    present = True
-                    continue
-                self._keep(path, f'{stage.name}/{part}/{rel}')  # mai pubblicato, mai cancellato
-            if not present:
-                rewrite.append(rel)
+        """Ripresa di un aggiornamento interrotto (V24 X05, V37): la copia preparata è rimasta nella cartella
+        di progetto e qualcuno può averla modificata, o tenerla aperta e scriverci più tardi. Non si
+        riusa MAI un file preparato prima dell'interruzione: `new/` e `pub/` si spostano interi (una
+        rinomina ciascuna) in `stale-<codice>/` e ogni file non ancora pubblicato si scrive di nuovo dal
+        commit, in un file nuovo. Alla pulizia le copie vecchie identiche a quella approvata si tolgono,
+        le altre si conservano in `recovered/`."""
+        for part in ('new', 'pub'):
+            if os.path.lexists(_fs(stage / part)):
+                _relocate(_fs(stage / part), _fs(stage / f'stale-{secrets.token_hex(4)}'))
+        rewrite = {rel for rel, want in j['new'].items()
+                   if not ex.excluded(rel) and file_hash(self.project_dir / rel) != want}
         if not rewrite:
             return
         d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
@@ -1179,33 +1405,36 @@ class Storage:
         with tarfile.open(tar, encoding='utf-8') as tf:
             for m, rel in self._members(tf, ex):
                 if rel in rewrite:
+                    self._pulse()
                     data = tf.extractfile(m).read()
                     if _hash_bytes(data) != j['new'][rel]:
                         continue
                     try:
                         _write(stage / 'new' / rel, data, m.mode & 0o111, exclusive=True)
                     except FileExistsError:
-                        pass  # comparso ora: la verifica prima della pubblicazione decide
+                        pass  # comparso ora: non è del motore, la verifica prima della pubblicazione decide
         tar.unlink()
 
     def _apply(self, st, recovered=False, discard=None, ex=None):
         j = st['journal']
         ex = ex or self.exclusions(j['commit'])
         name = j.get('staging')
+        fresh = False
         if recovered and name not in (st.get('stagings') or {}):
+            fresh = True
             # Journal della V05 (cartella fissa) o copia non registrata: nuova copia univoca. La vecchia
             # cartella fissa perde solo i file identici a quelli preparati allora dal motore.
             d, _ = self.ctx.pipeline.ensure_integration(self.rid, self.branch)
             if not name:
                 legacy = dict(j['new'])
-                self._cleanup_dir(self.project_dir / UPDATE_DIR, lambda rel, h: h == legacy.get(rel), move=False)
+                self._cleanup_dir(self.project_dir / UPDATE_DIR, lambda rel, h: h == legacy.get(rel))
             name, staged = self._stage(d, j['commit'], ex, st)
             j.update(new=staged, staging=name)
             st['stagings'][name]['old'] = j['old']
             self.save(st)
         self.require_folder()
         stage = self.project_dir / name
-        if recovered:
+        if recovered and not fresh:
             self._refresh_stage(st, j, stage, ex)
         old, new = j['old'], j['new']
         skipped = []
@@ -1213,6 +1442,7 @@ class Storage:
         for rel in sorted(set(new) | set(old)):
             if ex.excluded(rel):
                 continue  # ora escluso: resta nella cartella com'è, mai scritto, spostato o cancellato
+            self._pulse()
             try:
                 if self._place(rel, old.get(rel), new.get(rel), stage) == 'skipped':
                     skipped.append(rel)  # modificato a mano durante l'aggiornamento: mai sovrascritto
@@ -1316,6 +1546,9 @@ class Storage:
             if moved:
                 self._put_back(parked, dest, rel)  # la cartella conserva la versione precedente
             raise
+        if file_hash(dest) != want:
+            # Scritto fra l'ultima verifica e ora (anche da chi teneva aperta la copia): domanda al giro dopo.
+            return 'skipped'
         return 'done'
 
     @staticmethod
@@ -1340,15 +1573,28 @@ class Storage:
             return False
 
     def _put_back(self, src, dest, rel):
-        """Riporta al suo posto un file spostato dal motore, senza rimpiazzare nulla e senza copiarlo
-        (`_relocate`, V24: è lo stesso file, anche per chi lo tiene aperto); se il posto è occupato lo
-        conserva in `.orchestrator-backup/recovered/`. Se lo spostamento non riesce il file resta nella
+        """Riporta al suo posto un file spostato dal motore, senza rimpiazzare nulla e senza spostarne
+        un'altra copia (`_restore`: è lo stesso file, anche per chi lo tiene aperto). Se il posto è occupato
+        (un salvataggio arrivato nel frattempo) lo conserva in `.orchestrator-backup/recovered/`.
+        V37 (X01): dove il disco non offre né la rinomina senza sostituzione né i collegamenti fisici, al
+        suo posto va una copia in un file nuovo (mai sopra un file esistente) e l'originale si conserva in
+        `recovered/`: entrambe le versioni restano. Se lo spostamento non riesce il file resta nella
         cartella di lavoro registrata e il giro successivo lo riprende (mai cancellato)."""
         try:
             os.makedirs(os.path.dirname(_fs(dest)), exist_ok=True)
-            _relocate(_fs(src), _fs(dest))
+            left = _restore(_fs(src), _fs(dest))
         except FileExistsError:
             self._keep(src, rel)
+            return
+        except NoAtomicRename:
+            try:
+                _copy_new(_fs(src), _fs(dest))
+            except FileExistsError:
+                pass  # salvato proprio ora: resta quello, l'originale si conserva
+            self._keep(src, rel)
+            return
+        if left:
+            self._keep(left, rel)  # arrivato al posto del nome di lavoro: conservato
 
     def _keep(self, src, rel):
         """Conserva (mai cancella) un file trovato dove il motore non se lo aspettava."""
@@ -1356,9 +1602,9 @@ class Storage:
         self.ctx.log.warn('STORAGE', f'{rel} was kept in {dst}', event='storage_kept', path=str(dst))
         return dst
 
-    def _set_aside(self, src, rel, folder):
+    def _set_aside(self, src, rel, folder, date=None):
         """Sposta in `.orchestrator-backup/<folder>/<data>/<rel>`: stesso file, mai copiato né rimpiazzato."""
-        base = self.backup_dir / folder / stamp(self.ctx.clock.now())
+        base = self.backup_dir / folder / (date or stamp(self.ctx.clock.now()))
         for attempt in range(2):
             dst = (base if not attempt else base.with_name(f'{base.name}-{secrets.token_hex(3)}')) / rel
             try:
@@ -1369,54 +1615,85 @@ class Storage:
             return dst
         raise StorageError(f'{rel} could not be kept aside; it was left where it is ({src})')
 
-    def _keep_previous(self, st, src, rel, h):
-        """V24 (X01): la versione precedente spostata fuori dalla cartella è lo stesso file dell'utente e un
-        programma può averlo ancora aperto e scriverci: non si cancella mai, si conserva in
-        `.orchestrator-backup/previous/`. Al controllo successivo, se è cambiata, passa in `recovered/`
-        con un avviso (`_check_previous`)."""
-        dst = self._set_aside(src, rel, PREVIOUS_DIR)
-        st.setdefault('previous', []).append({'path': str(dst), 'rel': rel, 'sha256': h})
-        self.save(st)
+    def _watch_previous(self, st, root, files):
+        """V24 (X01): le versioni precedenti spostate fuori dalla cartella sono gli stessi file dell'utente e
+        un programma può averne uno ancora aperto e scriverci: non si cancellano mai, restano in
+        `.orchestrator-backup/previous/<cartella>/` e si ricontrollano (`_check_previous`). V37: una sola voce
+        per aggiornamento ({percorso: impronta}), non una per file."""
+        st.setdefault('previous', []).append({'dir': str(root), 'files': files,
+                                              'until': self.ctx.clock.now() + PREVIOUS_WATCH_SECONDS})
+
+    @staticmethod
+    def _previous_entry(item):
+        """Voce del primo giro di V24 (un file per voce) nella forma attuale."""
+        rel = item['rel']
+        root = Path(item['path']).parents[len(PurePosixPath(rel).parts) - 1]
+        out = {'dir': str(root), 'files': {rel: item.get('sha256')}}
+        if 'until' in item:
+            out['until'] = item['until']
+        return out
 
     def _check_previous(self, st):
-        """Versioni precedenti messe da parte all'ultimo aggiornamento: scritte dopo lo spostamento?"""
+        """Versioni precedenti scritte dopo lo spostamento da un programma che le teneva aperte: passano in
+        `recovered/` con un avviso. Controllo ogni `scan_seconds`, per PREVIOUS_WATCH_SECONDS. Un file si
+        toglie dall'elenco solo dopo un controllo riuscito: se non si legge o non si sposta si riprova.
+        Lo stato si salva solo se l'elenco cambia."""
         items = st.get('previous')
-        if not items:
+        now = self.ctx.clock.now()
+        if not items or (self._last_previous is not None
+                         and now - self._last_previous < self.cfg.get('scan_seconds', DEFAULT_SCAN_SECONDS)):
             return
+        self._last_previous = now
+        left, dirty = [], False
         for item in items:
-            try:
-                h = file_hash(item['path'])
-                if h not in (None, OTHER, item.get('sha256')):
-                    self._keep(item['path'], item['rel'])  # salvato da un programma che lo teneva aperto
-            except (OSError, StorageError) as err:
-                self.ctx.log.warn('STORAGE', f"{item['rel']}: {err}", event='storage_busy')
-        st['previous'] = []
-        self.save(st)
+            if 'files' not in item:
+                item, dirty = self._previous_entry(item), True
+            if 'until' not in item:  # voce senza scadenza: il periodo parte ora
+                item['until'] = now + PREVIOUS_WATCH_SECONDS
+                dirty = True
+            files = item['files']
+            for rel in sorted(files):
+                self._pulse()
+                path = _fs(Path(item['dir']).joinpath(*PurePosixPath(rel).parts))
+                try:
+                    h = _cached_hash(path, self._previous_hashes, set())
+                    if h not in (None, OTHER, files[rel]):
+                        self._keep(path, rel)  # salvato da un programma che lo teneva aperto
+                        h = None
+                except (OSError, StorageError) as err:
+                    if self._previous_errors.get(path) != str(err):
+                        self._previous_errors[path] = str(err)
+                        self.ctx.log.warn('STORAGE', f'{rel}: {err}', event='storage_busy')
+                    continue
+                self._previous_errors.pop(path, None)
+                if h in (None, OTHER) or now >= item['until']:
+                    del files[rel]
+                    self._previous_hashes.pop(path, None)
+                    dirty = True
+            if files:
+                left.append(item)
+        if dirty or len(left) != len(items):
+            st['previous'] = left
+            self.save(st)
 
-    def _cleanup_dir(self, root, known, move=True, previous=None):
-        """Svuota una cartella di lavoro del motore: si cancellano solo i file che `known(percorso,
-        impronta)` riconosce come scritti dal motore (True). Quelli per cui restituisce PREVIOUS_DIR sono
-        versioni precedenti dell'utente: passano a `previous(percorso completo, percorso, impronta)`, mai
-        cancellati (V24). Gli altri si conservano (`move`) o restano dove sono.
-        Le cartelle si tolgono solo se vuote. Restituisce True se la cartella non esiste più."""
+    def _cleanup_dir(self, root, known):
+        """Cartella fissa della V05 (`.orchestrator-update/`): si tolgono solo i file che `known(percorso,
+        impronta)` riconosce come preparati allora dal motore, passando da un nome privato (`_drop_name`);
+        tutto il resto resta dov'è. Le cartelle si tolgono solo se vuote."""
         base = _fs(root)
-        if not os.path.lexists(base):
-            return True
         if os.path.islink(base) or not os.path.isdir(base):
-            return False
+            return
         for dirpath, dirnames, filenames in os.walk(base, topdown=False):
-            for f in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+            for f in filenames:
                 full = os.path.join(dirpath, f)
                 rel = _key(os.path.relpath(full, base))
                 try:
                     h = file_hash(full)
-                    verdict = known(rel, h) if h not in (None, OTHER) else False
-                    if verdict == PREVIOUS_DIR and previous is not None:
-                        previous(full, rel, h)  # file dell'utente: mai cancellato (V24)
-                    elif verdict is True:
-                        os.unlink(full)  # scritto dal motore e ancora identico all'inventario
-                    elif move:
-                        self._keep(full, f'{root.name}/{rel}')
+                    if h in (None, OTHER) or not known(rel, h):
+                        continue
+                    left = _drop_name(full, lambda t, h=h: file_hash(t) == h)
+                    if left:
+                        self._keep(left, f'{root.name}/{rel}')  # cambiato proprio ora: conservato
                 except (OSError, StorageError) as err:
                     self.ctx.log.warn('STORAGE', f'{root.name}/{rel}: {err}', event='storage_busy')
             for dname in dirnames:
@@ -1427,28 +1704,140 @@ class Storage:
         try:
             os.rmdir(base)
         except OSError:
-            return False
-        return True
+            pass
 
     def _cleanup_stage(self, st, name):
+        """Svuota una cartella di lavoro registrata (V37). Nessun salvataggio dello stato per file.
+
+        1. `old/` (versioni precedenti dell'utente, mai cancellate) si sposta INTERA con una sola rinomina
+           atomica in `.orchestrator-backup/previous/<data>-<codice>/`; il nome si registra prima.
+        2. Le copie del motore (`new/`, `pub/`, `stale-*/`) si spostano intere in un nome privato
+           (`.drop-<codice>`); lì si toglie solo ciò che ha ancora l'impronta preparata, il resto si
+           conserva in `recovered/`.
+        Lo stato si salva una volta prima dello spostamento di `old/` e una alla fine."""
         rec = (st.get('stagings') or {}).get(name)
         if rec is None:
             return
-        new, old = rec.get('new') or {}, rec.get('old') or {}
-
-        def known(rel, h):
-            part, _, sub = rel.partition('/')
-            if part in ('new', 'pub'):
-                return h == new.get(sub)  # copia preparata dal motore, ancora identica
-            if part == 'old' and h in (old.get(sub), new.get(sub)):
-                return PREVIOUS_DIR  # versione precedente spostata dalla cartella: dell'utente (V24)
-            return False
-
-        def previous(full, rel, h):
-            self._keep_previous(st, full, rel.partition('/')[2], h)
-        if self._cleanup_dir(self.project_dir / name, known, previous=previous):
+        stage = self.project_dir / name
+        base = _fs(stage)
+        dirty = False
+        if self._slice_until is None:
+            self._slice_until = self.ctx.clock.monotonic() + CLEANUP_SLICE_SECONDS
+        if os.path.isdir(base) and not os.path.islink(base):
+            self._previous_aside(st, rec, stage)
+            for part in sorted(os.listdir(base)):
+                if part != 'old':
+                    self._drop_copies(stage, part, rec.get('new') or {})
+            try:
+                os.rmdir(base)
+            except OSError:
+                pass
+        if rec.get('previous') and not rec.get('watched') and not os.path.lexists(_fs(stage / 'old')):
+            dirty = self._register_previous(st, rec)
+        if not os.path.lexists(base):
             st['stagings'].pop(name, None)
+            dirty = True
+        if dirty:
             self.save(st)
+
+    def _previous_aside(self, st, rec, stage):
+        """`<copia>/old/` → `previous/<nome registrato>`, una rinomina senza sostituzione."""
+        src = stage / 'old'
+        if not os.path.lexists(_fs(src)):
+            return
+        if os.path.islink(_fs(src)) or not os.path.isdir(_fs(src)):
+            try:
+                self._keep(src, f'{stage.name}/old')  # non creato dal motore: conservato com'è
+            except (OSError, StorageError) as err:
+                self.ctx.log.warn('STORAGE', f'{stage.name}/old: {err}', event='storage_busy')
+            return
+        for _ in range(2):
+            if not rec.get('previous'):
+                rec['previous'] = f'{stamp(self.ctx.clock.now())}-{secrets.token_hex(3)}'
+                rec.pop('watched', None)
+                self.save(st)  # prima di spostare: una pulizia interrotta ritrova la cartella
+            dst = self.backup_dir / PREVIOUS_DIR / rec['previous']
+            try:
+                _mkdirs(dst.parent)
+                _relocate(_fs(src), _fs(dst))
+                return
+            except FileExistsError:
+                rec['previous'] = None  # nome occupato da altro: mai toccato, se ne sceglie un altro
+            except OSError as err:  # in uso (Windows): resta in old/, si riprova al giro dopo
+                self.ctx.log.warn('STORAGE', f'{stage.name}/old: {err}', event='storage_busy')
+                return
+
+    def _register_previous(self, st, rec):
+        """Elenco delle versioni precedenti spostate (una voce per aggiornamento). Un file che non è la
+        versione esportata (o quella nuova) non è una versione precedente: si conserva in `recovered/`."""
+        root = self.backup_dir / PREVIOUS_DIR / rec['previous']
+        rec['watched'] = True
+        if os.path.islink(_fs(root)) or not os.path.isdir(_fs(root)):
+            return True
+        old, new = rec.get('old') or {}, rec.get('new') or {}
+        files = {}
+        for dirpath, dirnames, filenames in os.walk(_fs(root)):
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+            for f in filenames:
+                self._pulse()
+                full = os.path.join(dirpath, f)
+                rel = _key(os.path.relpath(full, _fs(root)))
+                try:
+                    h = file_hash(full)
+                    if h is not None and h != OTHER and h in (old.get(rel), new.get(rel)):
+                        files[rel] = h
+                    elif h is not None:
+                        self._keep(full, rel)  # cambiato dopo lo spostamento o mai stato una versione
+                except (OSError, StorageError) as err:
+                    files[rel] = old.get(rel)  # si ricontrolla al giro dopo
+                    self.ctx.log.warn('STORAGE', f'{rel}: {err}', event='storage_busy')
+        st.setdefault('previous', [])
+        if files:
+            self._watch_previous(st, root, files)
+        rec['watched'] = True
+        return True
+
+    def _drop_copies(self, stage, part, new):
+        """Copie preparate dal motore in `<copia>/<part>/`: la cartella si sposta intera in un nome privato,
+        poi si toglie solo ciò che ha ancora l'impronta della versione preparata (`new`)."""
+        src = stage / part
+        full = _fs(src)
+        try:
+            if os.path.islink(full) or not os.path.isdir(full):
+                self._keep(src, f'{stage.name}/{part}')  # non creato dal motore
+                return
+            priv = src
+            if not part.startswith(DROP_PREFIX):
+                priv = stage / f'{DROP_PREFIX}{secrets.token_hex(4)}'
+                _relocate(full, _fs(priv))
+        except (OSError, StorageError) as err:
+            self.ctx.log.warn('STORAGE', f'{stage.name}/{part}: {err}', event='storage_busy')
+            return
+        root = _fs(priv)
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+            for f in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+                self._pulse()
+                if self._slice_over():
+                    return  # il resto rimane nella cartella privata, registrata: si riprende da lì
+                path = os.path.join(dirpath, f)
+                rel = _key(os.path.relpath(path, root))
+                try:
+                    h = file_hash(path)
+                    if h is not None and h != OTHER and h == new.get(rel):
+                        os.unlink(path)  # copia del motore, in una cartella che nessun altro conosce
+                    else:
+                        self._keep(path, f'{stage.name}/{part}/{rel}')
+                except (OSError, StorageError) as err:
+                    self.ctx.log.warn('STORAGE', f'{stage.name}/{part}/{rel}: {err}', event='storage_busy')
+            for dname in dirnames:
+                try:
+                    os.rmdir(os.path.join(dirpath, dname))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass
 
     def _cleanup_stagings(self, st):
         """Copie di lavoro rimaste da un'interruzione (non quella del journal in corso)."""
@@ -1462,8 +1851,8 @@ class Storage:
         """Backup della storia finché l'ultima versione non è in un bundle verificato (V19): dopo un
         aggiornamento, un'importazione, un recupero o un errore precedente. Dopo un errore si riprova
         a ogni controllo della cartella (`scan_seconds`)."""
-        if self.mode != 'gdrive' or not self.available():
-            return
+        if self.mode != 'gdrive' or self.ctx.stopping or not self.available():
+            return  # durante un arresto il backup si rimanda al prossimo avvio
         want = (self.ctx.store.integration(self.rid, self.branch) or {}).get('head')
         if not want or (self.load().get('backup') or {}).get('head') == want:
             return
@@ -1484,6 +1873,8 @@ class Storage:
             head = g.run(self.origin, *gd, 'rev-parse', f'refs/heads/{self.branch}')
             self.work.mkdir(parents=True, exist_ok=True)
             tmp = self.work / 'history.bundle'
+            if b.get('partial') and b['partial'] == self._unsettled:
+                self._settle_partial(st, tmp)  # prima di rifare `tmp`, con cui si confronta
             if tmp.exists():
                 tmp.unlink()  # cartella dell'istanza
             g.run(self.origin, *gd, 'bundle', 'create', '-q', str(tmp), '--all')
@@ -1507,21 +1898,32 @@ class Storage:
                 self.save(st)
             try:
                 sha = _copy_exclusive(_fs(tmp), _fs(partial), created=owned)
+                b['partial_sha256'] = sha
+                self.save(st)
             except FileExistsError:
                 # Un file con quel nome c'era già: non è del motore, non si tocca mai.
                 b.update(partial=None, partial_owned=None, partial_sha256=None)
                 self.save(st)
                 raise StorageError(f'{partial.name} already exists and was not made by Orchestrator; it was left '
                                    'as it is. Orchestrator will try again with another name.')
-            b['partial_sha256'] = sha
-            self.save(st)
+            except (OrchestratorError, OSError):
+                if b.get('partial_owned'):  # disco pieno, errore di scrittura: il parziale non si accumula
+                    self._settle_partial(st, tmp)
+                raise
             try:
-                _replace(_fs(partial), _fs(self.backup_dir / name))
+                left = _replace(_fs(partial), _fs(self.backup_dir / name))
             except FileExistsError:
                 name = f'history-{stamp(now)}-{head[:12]}-{secrets.token_hex(3)}.bundle'
-                _replace(_fs(partial), _fs(self.backup_dir / name))
+                left = _replace(_fs(partial), _fs(self.backup_dir / name))
+            b.update(partial=None, partial_owned=None, partial_sha256=None)
+            self.save(st)
+            if left:
+                self._keep(left, partial.name)  # arrivato al posto del parziale dopo la copia: conservato
+            # V37 (X04): conta solo il file pubblicato davvero. Un file cambiato in transito (sincronizzazione,
+            # altro programma) non è un backup: si conserva in `recovered/` e si riprova.
+            self._check_bundle(g, gd, self.backup_dir / name, sha, head)
             b['bundles'].append({'name': name, 'sha256': sha})
-            b.update(partial=None, partial_owned=None, partial_sha256=None, head=head, at=iso(now))
+            b.update(head=head, at=iso(now))
             self.save(st)
             tmp.unlink()
             self._rotate(st)
@@ -1535,34 +1937,92 @@ class Storage:
         self.ctx.log.info('STORAGE', f'History backup {name}', event='storage_backup')
         return True
 
+    def _settle_partial(self, st, source):
+        """Copia fallita in QUESTO processo: il parziale è del motore (creazione esclusiva riuscita). Se
+        contiene solo i byte iniziali di `source` si toglie subito, così lo spazio si libera; se non si può
+        togliere se ne registra l'impronta per il tentativo successivo. Se contiene altro, qualcuno l'ha
+        modificato: resta, e `_drop_partial` lo conserva. Se ora non si legge si riprova al prossimo tentativo."""
+        b = st['backup']
+        path = _fs(self.backup_dir / b['partial'])
+        self._unsettled = b['partial']
+        try:
+            sha = _prefix_hash(path, _fs(source))
+            if sha is None:
+                return
+            # Prima l'impronta (persistita), poi la rimozione: se non riesce, il tentativo dopo la ritrova.
+            b.update(partial_owned=True, partial_sha256=sha)
+            self.save(st)
+            left = _drop_name(path, lambda t: file_hash(t) == sha)  # V37: mai una rimozione per nome
+            if left:
+                self._keep(left, b['partial'])  # cambiato proprio ora: conservato
+            b.update(partial=None, partial_owned=None, partial_sha256=None)
+            self.save(st)
+        except (OrchestratorError, OSError):
+            pass  # in uso o illeggibile: si riprova al prossimo tentativo; resta l'errore della copia
+
     def _drop_partial(self, st):
-        """Copia parziale di un tentativo precedente. Si cancella solo se il motore l'ha creata (creazione
-        esclusiva riuscita) e ha ancora l'impronta registrata a copia completa. Se proprietà o contenuto
-        non sono certi (nome solo prenotato, copia interrotta a metà, file modificato, stato di una versione
-        precedente) si conserva in `.orchestrator-backup/recovered/` e il nuovo tentativo usa un altro nome."""
+        """Copia parziale di un tentativo precedente. Si toglie solo se il motore l'ha creata (creazione
+        esclusiva riuscita) e ha ancora l'impronta registrata, controllata DOPO averla spostata in un nome
+        privato (`_drop_name`, V37 X03). Se proprietà o contenuto non sono certi (nome solo prenotato,
+        computer spento a metà copia, file modificato, stato di una versione precedente) si conserva in
+        `.orchestrator-backup/recovered/` e il nuovo tentativo usa un altro nome."""
         b = st['backup']
         if b.get('partial'):
             path = self.backup_dir / b['partial']
             if os.path.lexists(_fs(path)):
                 sha = b.get('partial_sha256')
                 if b.get('partial_owned') is True and sha and file_hash(path) == sha:
-                    os.unlink(_fs(path))  # creato in esclusiva dal motore e ancora identico
+                    left = _drop_name(_fs(path), lambda t: file_hash(t) == sha)
+                    if left:
+                        self._keep(left, b['partial'])  # sostituito fra il controllo e lo spostamento
+                elif sha:
+                    self._keep(path, b['partial'])  # impronta nota e contenuto diverso: modificato da altri
                 else:
-                    self._keep(path, b['partial'])
+                    dst = self._set_aside(path, b['partial'], RECOVERED_DIR)
+                    self.ctx.log.warn('STORAGE', f'An earlier backup did not finish; its file was kept in {dst}',
+                                      event='storage_backup_failed', path=str(dst))
             b.update(partial=None, partial_owned=None, partial_sha256=None)
             self.save(st)
 
     def _rotate(self, st):
         """Restano gli ultimi `backup_keep` bundle creati dal motore; si cancella un bundle solo se è
-        nell'inventario e ha ancora l'impronta registrata. Gli altri file non si toccano."""
+        nell'inventario e ha ancora l'impronta registrata, controllata dopo lo spostamento in un nome privato
+        (`_drop_name`, V37). Gli altri file non si toccano."""
         b = st['backup']
         keep = self.cfg.get('backup_keep', DEFAULT_KEEP)
         while len(b['bundles']) > keep:
             old = b['bundles'].pop(0)
             p = self.backup_dir / old['name']
-            if file_hash(p) == old.get('sha256'):
-                os.unlink(_fs(p))
+            sha = old.get('sha256')
+            if sha and file_hash(p) == sha:
+                left = _drop_name(_fs(p), lambda t, sha=sha: file_hash(t) == sha)
+                if left:
+                    self._keep(left, old['name'])  # sostituito proprio ora: conservato
             self.save(st)
+
+    def _check_bundle(self, g, gd, path, sha, head):
+        """V37 (X04): il bundle pubblicato ha i byte copiati, Git lo legge e contiene la versione attesa.
+        Altrimenti si conserva in `recovered/` (mai cancellato) e il backup si ritenta."""
+        problem = None
+        if file_hash(path) != sha:
+            problem = 'it changed while it was being saved'
+        else:
+            try:
+                g.run(self.origin, *gd, 'bundle', 'verify', '-q', str(path))
+                heads = g.run(self.origin, *gd, 'bundle', 'list-heads', str(path), f'refs/heads/{self.branch}')
+                if head not in heads.split():
+                    problem = 'it does not contain the latest version'
+            except OrchestratorError:
+                problem = 'it cannot be read back'
+        if problem is None:
+            return
+        try:
+            dst = self._set_aside(path, path.name, RECOVERED_DIR)
+            where = f'; the file was kept in {dst}'
+        except (OSError, StorageError):
+            where = ''
+        raise StorageError(f'the saved history backup {path.name} is not valid: {problem}{where}. '
+                           'Orchestrator will save it again.')
 
     # --- risposte
     def record_decision(self, q, choice, who):
@@ -1655,6 +2115,12 @@ class Storage:
                 raise StorageBusy(f'{rel}: {err}')
             except FileNotFoundError:
                 continue
+            except FileExistsError:
+                # Nome occupato da un file non del motore: resta, al giro dopo si usa un'altra cartella (V37).
+                dec['aside'] = f'{aside}-{secrets.token_hex(3)}'
+                self.save(st)
+                raise StorageError(f'{dst} already exists and was not made by Orchestrator; it was left as it is. '
+                                   'Orchestrator will try again with another folder.')
             if file_hash(dst) != want:
                 # Salvato di nuovo fra il controllo e lo spostamento: torna al suo posto, nuova domanda dopo.
                 self._put_back(dst, src, rel)
@@ -1689,6 +2155,11 @@ class Storage:
         base = exported['commit'] or head
         ex = self._ex = self.exclusions(head)
         changes = self.changes(st)  # nessun file escluso entra mai nella storia
+        if st['decision'].get('files') is None:
+            # V37 (V4RC12-X03): scelta salvata prima della V19, senza le impronte mostrate. Stessi percorsi
+            # non vuol dire stessi byte: nulla entra nella storia senza una nuova conferma. (Lo scarto
+            # resta valido: non pubblica nulla e conserva i file.)
+            return self._ask_again(st, changes, 'confirm')
         if not self._confirmed(st, changes):
             return self._ask_again(st, changes, 'changed_again')
         if not changes:
@@ -1768,9 +2239,10 @@ class Storage:
         self._ask(st, changes, reason, shown)
         if reason == 'link':
             self.ctx.log.warn('STORAGE', 'Import not possible: link', event='storage_link')
-        elif reason == 'changed_again':
-            self.ctx.log.warn('STORAGE', 'The project folder changed after the answer; asked again',
-                              event='storage_recheck')
+        elif reason in ('changed_again', 'confirm'):
+            self.ctx.log.warn('STORAGE', 'The project folder changed after the answer; asked again'
+                              if reason == 'changed_again' else 'An answer saved by an earlier version must be '
+                              'confirmed again', event='storage_recheck')
         else:
             self.ctx.log.warn('STORAGE', f'Import not possible: {reason}', event='storage_conflict')
 
@@ -1806,7 +2278,7 @@ class Storage:
 
     def resumed(self):
         """Dopo un resume: nuovo controllo immediato della cartella."""
-        self._last_scan = None
+        self._last_scan = self._last_previous = None
 
 
 def _token():

@@ -89,7 +89,7 @@ class OpenDescriptorLocal(FolderEnv):
         self.assertEqual(self.staging_dirs(), [])
 
     def test_write_after_the_update_is_kept_and_reported(self):
-        """Il programma scrive molto dopo, a giro concluso: i byte restano raggiungibili."""
+        """Il programma scrive a giro concluso (molto dopo: test_v24_previous): i byte restano raggiungibili."""
         self.change_keep()
         svc = self.service()
         self.until_done(svc)
