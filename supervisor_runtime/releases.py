@@ -22,8 +22,43 @@ def newer(record, current):
     return bool(record) and (not current or version_key(record['tag']) > version_key(current['tag']))
 
 
+# Update channels: "stable" offers only final releases (engine/X.Y.Z),
+# "preview" also offers release candidates (engine/X.Y.Z-rcN).
+CHANNELS = ('stable', 'preview')
+_SHA = re.compile(r'[0-9a-f]{40,64}')
+
+
+def is_preview(tag):
+    return version_key(tag)[3] is False
+
+
+def allowed(tag, channel):
+    """True when a valid engine tag may be offered on the given channel."""
+    if channel not in CHANNELS:
+        raise ValueError('unknown update channel: ' + str(channel))
+    try:
+        preview = is_preview(tag)
+    except ValueError:
+        return False
+    return channel == 'preview' or not preview
+
+
+def select_latest(records, channel):
+    """Highest version among tagged records allowed on the channel, else None.
+
+    Only records carrying a valid engine tag and a full commit id are
+    considered: branches and untagged commits never qualify.
+    """
+    usable = [r for r in records or () if isinstance(r, dict) and allowed(r.get('tag'), channel)
+              and isinstance(r.get('sha'), str) and _SHA.fullmatch(r['sha'])]
+    return max(usable, key=lambda r: version_key(r['tag']), default=None)
+
+
 class ReleaseChannel:
-    def __init__(self, root, repository, python, git='git'):
+    def __init__(self, root, repository, python, git='git', channel='preview'):
+        if channel not in CHANNELS:
+            raise ValueError('unknown update channel: ' + str(channel))
+        self.channel = channel  # 'preview' keeps the RC7 behaviour (rc tags included)
         self.root = Path(root)
         self.repository = repository
         self.python = python
@@ -50,20 +85,33 @@ class ReleaseChannel:
             raise ValueError('mirror origin differs from configured repository')
         self.git_dir('fetch', '--tags', 'origin', timeout=60)
         tags = self.git_dir('for-each-ref', '--format=%(refname:strip=2)', 'refs/tags/engine/').splitlines()
-        tags = [t for t in tags if _TAG.fullmatch(t)]
+        tags = [t for t in tags if _TAG.fullmatch(t) and allowed(t, self.channel)]
         if not tags:
             return None
         tag = max(tags, key=version_key)
+        return {'tag': tag, 'sha': self.resolve(tag)}
+
+    def tags(self):
+        """Fetch and list every engine tag as {'tag', 'sha'} records (all channels)."""
+        self.poll()  # fetch + origin check
+        names = self.git_dir('for-each-ref', '--format=%(refname:strip=2)', 'refs/tags/engine/').splitlines()
+        return [{'tag': t, 'sha': self.resolve(t)} for t in names if _TAG.fullmatch(t)]
+
+    def resolve(self, tag):
         sha = self.git_dir('rev-parse', '--verify', 'refs/tags/' + tag + '^{commit}')
-        if not re.fullmatch(r'[0-9a-f]{40,64}', sha):
+        if not _SHA.fullmatch(sha):
             raise ValueError('invalid Git object id')
-        return {'tag': tag, 'sha': sha}
+        return sha
 
     def stage(self, record):
         tag, sha = record['tag'], record['sha']
         version_key(tag)
         if not re.fullmatch(r'[0-9a-f]{40,64}', sha):
             raise ValueError('invalid Git object id')
+        # Only the commit a release tag points to may be staged: never a
+        # branch tip or an untagged commit, even if its id was supplied.
+        if self.resolve(tag) != sha:
+            raise ValueError('release tag does not point to the requested commit')
         self.engines.mkdir(parents=True, exist_ok=True)
         dest = self.engines / (tag.split('/')[1] + '-' + sha)
         if not dest.exists():
