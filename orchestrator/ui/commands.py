@@ -25,13 +25,14 @@ from pathlib import Path
 
 from .. import __version__
 from ..core.config import ROOT_FIELD, STRUCTURE_ERRORS, ConfigError, IdentityError, load_config
-from ..core.util import (InstallationBusy, InstallationUse, ProcessLock, iso, is_locked, pid_alive as _pid_alive,
+from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
 from . import home, platform_open
 from .activity import local_time
 from .term import colorize
 
 LAUNCHER_RECORD = 'launcher.json'      # state/launcher.json: PID of the last background start
+LAUNCHER_LOCK = 'launcher.lock'         # state/launcher.lock: held by a background start (and by the wizard)
 STARTING_GRACE_SECONDS = 120           # a fresh background start counts as running before it locks
 START_CONFIRM_SECONDS = 20
 REQUEST_WAIT_SECONDS = 10
@@ -50,7 +51,7 @@ class System:
     def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
                  open_window=None, pid_alive=None, tz=None, engine=None, stdin=None, open_url=None,
-                 detect_drive=None):
+                 detect_drive=None, cwd=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -70,6 +71,7 @@ class System:
         self.engine = Path(engine) if engine else home.ENGINE_DIR
         self.open_url = open_url or _open_url
         self._detect_drive = detect_drive
+        self._cwd = cwd
 
     def detect_drive(self):
         """Google Drive for desktop folders ("My Drive"), for the project wizard."""
@@ -82,6 +84,11 @@ class System:
     @property
     def home(self):
         return Path.home() if self._home is None else Path(self._home)
+
+    @property
+    def cwd(self):
+        """Folder where the command was given: relative paths typed by the person start here."""
+        return Path.cwd() if self._cwd is None else Path(self._cwd)
 
     @property
     def settings(self):
@@ -150,12 +157,15 @@ def engine_state(instance, ctx):
     """'running', 'starting' (background start not yet locked) or 'stopped'."""
     if is_locked(instance / 'instance.lock') or is_locked(instance / 'supervisor.lock'):
         return 'running'
+    return 'starting' if start_in_progress(instance, ctx) else 'stopped'
+
+
+def start_in_progress(instance, ctx):
+    """A recent background start whose process is alive but does not hold the engine locks yet."""
     record = _read(instance / 'state' / LAUNCHER_RECORD, {})
     epoch = record.get('epoch')
-    if (type(epoch) in (int, float) and 0 <= ctx.now() - epoch < STARTING_GRACE_SECONDS
-            and ctx.pid_alive(record.get('pid'))):
-        return 'starting'
-    return 'stopped'
+    return bool(type(epoch) in (int, float) and 0 <= ctx.now() - epoch < STARTING_GRACE_SECONDS
+                and ctx.pid_alive(record.get('pid')))
 
 
 SETTINGS_FILE = 'the project settings (project.json)'
@@ -409,8 +419,9 @@ def cmd_start(a, ctx):
 
 def _start(a, ctx, launched):
     instance = find_instance(a, ctx)
-    guard = ProcessLock(instance / 'state' / 'launcher.lock')
-    if not guard.try_acquire():
+    # Stable: the wizard removes this file, while it holds it, when it replaces a project (V32).
+    guard = acquire_stable(instance / 'state' / LAUNCHER_LOCK)
+    if guard is None:
         ctx.write('Orchestrator is already starting. No second copy was started.', 'WARN')
         return EXIT_BUSY
     # Until the engine holds its own use of the installation, this start holds one, so that an
