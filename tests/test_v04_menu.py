@@ -14,7 +14,7 @@ from orchestrator.core.plan import plan_hash, validate_plan
 from orchestrator.core.util import ProcessLock, write_json
 from orchestrator.ui import commands, menu
 
-BLUE = '\033[34m'
+BLUE = '\033[94m'
 
 
 class Terminal(io.StringIO):
@@ -123,7 +123,7 @@ class InputHandling(MenuCase):
     def test_invalid_choices_show_a_message_and_the_menu_again(self):
         self.assertEqual(self.session('x', '', '12', '0'), 0)
         self.assertIn('"x" is not a choice. Type one of the numbers from 0 to 9', self.text)
-        self.assertIn('You did not type a number. Type one of the numbers from 0 to 9', self.text)
+        self.assertNotIn('You did not type a number', self.text)
         self.assertIn('"12" is not a choice', self.text)
         self.assertEqual(self.menus_shown(), 4)
         self.assertNotIn('Traceback', self.text)
@@ -190,7 +190,7 @@ class ReusesTheSimpleCommands(MenuCase):
         self.assertIn('Status: Show what is happening right now.', self.text)
         self.assertIn('Orchestrator: stopped', self.text)
         self.assertIn('Python 3.12.1', self.text)
-        self.assertIn('Project folder: ' + str(self.instance), self.text)
+        self.assertIn("Orchestrator's files for this project: " + str(self.instance), self.text)
         self.assertIn('Automatic checks: test', self.text)
         self.assertIn(str(self.instance / 'project.json'), self.text)
         self.assertIn('No AI assistant was found', self.text)
@@ -372,7 +372,7 @@ class Approvals(MenuCase):
 
 
 class NewTask(MenuCase):
-    ANSWERS = ('Monthly report', 'Print the visits of the month', 'The report opens', 'Totals are right', '',
+    ANSWERS = ('Monthly report', 'Print the orders of the month', 'The report opens', 'Totals are right', '',
                r'reports\monthly, src/print.py', '')
 
     def setUp(self):
@@ -387,7 +387,7 @@ class NewTask(MenuCase):
         self.assertEqual([t['id'] for t in plan['tasks']], ['A1', 'T02'])
         task = plan['tasks'][1]
         self.assertEqual(task['title'], 'Monthly report')
-        self.assertEqual(task['description'], 'Print the visits of the month')
+        self.assertEqual(task['description'], 'Print the orders of the month')
         self.assertEqual(task['acceptance_criteria'], ['The report opens', 'Totals are right'])
         self.assertEqual(task['allowed_paths'], ['reports/monthly', 'reports/monthly/*', 'src/print.py', 'src/print.py/*'])
         self.assertEqual((task['priority'], task['repository'], task['integration_branch']), ('P2', 'app', 'develop'))
@@ -474,7 +474,7 @@ class NewTask(MenuCase):
         self.with_approvals(given=['OK-START'])
         self.assertEqual(self.session('6', *self.ANSWERS, 'n', '0'), 0)
         note = 'you will be asked again for: OK-START for task A1.'
-        self.assertLess(self.text.index(note), self.text.index('Add this task to the plan?'))
+        self.assertLess(self.text.index(note), self.text.index('Save this task?'))
         self.assertNotIn('OK-MERGE', self.text)
         self.assertNotIn('Remember to give', self.text)
         self.assertEqual(self.session('6', *self.ANSWERS, 'y', '0'), 0)
@@ -494,7 +494,7 @@ class NewTask(MenuCase):
         self.assertEqual(self.session('6', *self.ANSWERS, self.key(lambda: self.give('OK-START'), 'y'), 'n', '0'), 0)
         self.assertIn('The approvals changed while you were answering.', self.text)
         self.assertIn('asked again for: OK-START for task A1.', self.text)
-        self.assertEqual(self.text.count('Add this task to the plan?'), 2)
+        self.assertEqual(self.text.count('Save this task?'), 2)
         self.assertFalse((self.instance / 'control' / 'inbox').exists())
 
     def test_plan_changed_during_the_wizard_is_explained(self):
@@ -533,7 +533,7 @@ class NewTask(MenuCase):
         self.assertEqual(req['args']['plan'], self.plan_on_disk())
 
     def test_invalid_input_is_explained_and_asked_again(self):
-        answers = ['', 'Monthly report', '', 'Print the visits', '', 'Opens', '',
+        answers = ['', 'Monthly report', '', 'Print the orders', '', 'Opens', '',
                    '/outside/x', r'C:\outside\x', '../other', '.env', 'src/a:b', '', '9', '1', 'n', '0']
         self.assertEqual(self.session('6', *answers), 0)
         for message in ('The title cannot be empty.', 'The description cannot be empty.',

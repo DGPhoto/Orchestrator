@@ -2,7 +2,8 @@
 import os
 import sys
 
-COLORS = {'OK': 32, 'INFO': None, 'WARN': 33, 'ERROR': 31, 'QUESTION': 34}
+# QUESTION is bright blue (94): plain blue (34) cannot be read on a black window (V28, V4UX-16).
+COLORS = {'OK': 32, 'INFO': None, 'WARN': 33, 'ERROR': 31, 'QUESTION': 94}
 
 
 def _enable_vt(stream):

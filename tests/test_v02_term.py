@@ -12,7 +12,7 @@ class TermTests(unittest.TestCase):
         stream = Mock()
         stream.isatty.return_value = True
         with patch.object(sys, 'platform', 'linux'):
-            for level, code in [('OK', 32), ('WARN', 33), ('ERROR', 31), ('QUESTION', 34)]:
+            for level, code in [('OK', 32), ('WARN', 33), ('ERROR', 31), ('QUESTION', 94)]:
                 self.assertEqual(term.colorize('x', level, stream), f'\033[{code}mx\033[0m')
             self.assertEqual(term.colorize('x', 'INFO', stream), 'x')
             with patch.dict(os.environ, {'NO_COLOR': ''}):

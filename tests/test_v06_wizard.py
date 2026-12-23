@@ -18,7 +18,7 @@ from orchestrator.core import storage as storage_mod
 from orchestrator.core.plan import validate_plan
 from orchestrator.ui import home, wizard
 
-GITHUB = 'https://github.com/someone/clinic-agenda'
+GITHUB = 'https://github.com/someone/my-app'
 SYMREF = 'ref: refs/heads/main\tHEAD\n' + '1' * 40 + '\tHEAD\n' + '1' * 40 + '\trefs/heads/main\n'
 
 
@@ -74,7 +74,7 @@ class WizardCase(V03Case):
     def engine_instances(self):
         return self.root / 'engine' / 'instances'
 
-    def project(self, pid='clinic-agenda'):
+    def project(self, pid='my-app'):
         return load_config(self.engine_instances / pid)
 
     def assert_complete(self, instance):
@@ -135,11 +135,11 @@ class StorageTimesAgents(WizardCase):
                     self.assertEqual(cfg.data['workers']['development'], 1)
 
     def test_a_new_task_on_the_new_project_makes_a_valid_plan(self):
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--storage', 'local', '--yes'), 0)
+        self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--yes'), 0)
         answers = ('Report', 'Print the report', 'It prints', '', '', '')
         self.assertEqual(self.orch_default('menu', stdin=Keys('6', *answers, 'y', '0')), 0)
         self.assertIn('Your approval is asked before it goes into your project', self.text)  # balanced
-        instance = self.engine_instances / 'clinic-agenda'
+        instance = self.engine_instances / 'my-app'
         plan = json.loads((instance / 'plan.json').read_text(encoding='utf-8'))
         cfg = load_config(instance)
         self.assertEqual(len(plan['tasks']), 1)
@@ -149,7 +149,7 @@ class StorageTimesAgents(WizardCase):
 class NoAssistant(WizardCase):
     def test_explains_and_stops_cleanly(self):
         self.which_map = {'git': '/bin/git'}
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--storage', 'local', '--yes'), 0)
+        self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--yes'), 0)
         self.assertIn('No AI assistant was found', self.text)
         self.assertIn('https://docs.claude.com/en/docs/claude-code', self.text)
         self.assertIn('https://github.com/openai/codex', self.text)
@@ -158,53 +158,53 @@ class NoAssistant(WizardCase):
         self.assertFalse(self.engine_instances.exists())
 
     def test_detection_sends_no_request_to_the_assistants(self):
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--storage', 'local', '--yes'), 0)
+        self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--yes'), 0)
         for argv in self.calls('codex') + self.calls('claude'):
             self.assertIn(argv[1:], (['--version'], ['login', 'status']))
 
 
 class Interactive(WizardCase):
     def test_local_folder_with_choices(self):
-        keys = Keys('Clinic agenda', '2', '', 'y',   # name, local folder (default, created after a yes)
+        keys = Keys('My app', '2', '', 'y',   # name, local folder (default, created after a yes)
                     '', '',                          # coder ChatGPT/Codex, reviewer Claude (defaults)
                     '2', '3', '', '')                # 2 coders, supervised, suggested check, create
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
-        cfg = self.assert_complete(self.engine_instances / 'clinic-agenda')
+        cfg = self.assert_complete(self.engine_instances / 'my-app')
         self.assertEqual(cfg.data['roles'], {'coder': 'codex', 'reviewer': 'claude'})
         self.assertEqual(cfg.data['workers']['development'], 2)
         self.assertEqual(cfg.agents['codex']['max_sessions'], 2)
         self.assertEqual(cfg.agents['claude']['max_sessions'], 1)
         self.assertEqual(cfg.data['autonomy'], 'supervised')
-        self.assertEqual(Path(cfg.data['storage']['project_dir']), self.home / 'Clinic agenda')
-        self.assertTrue((self.home / 'Clinic agenda').is_dir())
+        self.assertEqual(Path(cfg.data['storage']['project_dir']), self.home / 'My app')
+        self.assertTrue((self.home / 'My app').is_dir())
         for text in ('GitHub (recommended)', 'use up your AI subscription faster', 'autonomous: asks you only',
                      'balanced: also asks your approval before each finished task',
                      'supervised: also asks your approval before it starts each task', 'Next steps'):
             self.assertIn(text, self.text)
 
     def test_choose_coder_and_reviewer(self):
-        keys = Keys('Clinic agenda', '2', '', 'y', '2', '1', '', '', '', '')  # Claude codes, Codex checks
+        keys = Keys('My app', '2', '', 'y', '2', '1', '', '', '', '')  # Claude codes, Codex checks
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertEqual(self.project().data['roles'], {'coder': 'claude', 'reviewer': 'codex'})
 
     def test_same_program_for_both_stays_two_assistants(self):
-        keys = Keys('Clinic agenda', '2', '', 'y', '2', '2', '', '', '', '')
+        keys = Keys('My app', '2', '', 'y', '2', '2', '', '', '', '')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertEqual(self.project().data['roles'], {'coder': 'claude-coder', 'reviewer': 'claude-reviewer'})
         self.assertIn('as two separate assistants', self.text)
 
     def test_nothing_is_created_without_the_final_yes(self):
-        keys = Keys('Clinic agenda', '2', '', 'y', '', '', '', '', '', 'n')
+        keys = Keys('My app', '2', '', 'y', '', '', '', '', '', 'n')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0)
         self.assertIn('Nothing was created', self.text)
         self.assertFalse(self.engine_instances.exists())
-        self.assertFalse((self.home / 'Clinic agenda').exists())
+        self.assertFalse((self.home / 'My app').exists())
 
     def test_existing_folder_and_suggested_tests(self):
         folder = self.root / 'existing'
         (folder / 'tests').mkdir(parents=True)
         (folder / 'conftest.py').write_text('', encoding='utf-8')
-        keys = Keys('Clinic agenda', '2', str(folder), '', '', '', '', '', '')
+        keys = Keys('My app', '2', str(folder), '', '', '', '', '', '')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertIn('This folder already has files', self.text)
         cfg = self.project()
@@ -212,7 +212,7 @@ class Interactive(WizardCase):
                                                                                         'pytest', '-q']}])
 
     def test_own_check_command(self):
-        keys = Keys('Clinic agenda', '2', '', 'y', '', '', '', '', '2', '', 'make check', '')
+        keys = Keys('My app', '2', '', 'y', '', '', '', '', '2', '', 'make check', '')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertEqual(self.project().data['validation']['steps'][0]['command'], ['make', 'check'])
 
@@ -220,28 +220,28 @@ class Interactive(WizardCase):
         drive = self.root / 'My Drive'
         drive.mkdir()
         self.drives = [str(drive)]
-        keys = Keys('Clinic agenda', '2', '', 'y', '', '', '', '', '', '')
+        keys = Keys('My app', '2', '', 'y', '', '', '', '', '', '')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertIn('Google Drive: your project folder inside Google Drive', self.text)
         cfg = self.project()
-        self.assertEqual(cfg.data['storage'], {'mode': 'gdrive', 'project_dir': str(drive / 'Clinic agenda')})
+        self.assertEqual(cfg.data['storage'], {'mode': 'gdrive', 'project_dir': str(drive / 'My app')})
 
     def test_google_drive_not_offered_when_missing(self):
-        self.orch_default('new-project', stdin=Keys('Clinic agenda', ''))
+        self.orch_default('new-project', stdin=Keys('My app', ''))
         self.assertIn('GitHub (recommended)', self.text)
         self.assertNotIn('Google Drive:', self.text)
 
     def test_end_of_input_stops_cleanly(self):
-        self.assertEqual(self.orch_default('new-project', stdin=Keys('Clinic agenda')), 1)
+        self.assertEqual(self.orch_default('new-project', stdin=Keys('My app')), 1)
         self.assertIn('Nothing was created', self.text)
         self.assertNotIn('Traceback', self.text)
         self.assertFalse(self.engine_instances.exists())
 
     def test_menu_choice_8_runs_the_wizard(self):
-        keys = Keys('8', 'Clinic agenda', '2', '', 'y', '', '', '', '', '', '', '0')
+        keys = Keys('8', 'My app', '2', '', 'y', '', '', '', '', '', '', '0')
         self.assertEqual(self.ork('menu', stdin=keys), 0, self.text)
         self.assertIn('menu - project: instance', self.text)
-        self.assert_complete(self.engine_instances / 'clinic-agenda')
+        self.assert_complete(self.engine_instances / 'my-app')
         self.assertEqual(self.text.count('Choose a number and press Enter:'), 2)
 
 
@@ -250,7 +250,7 @@ class GitHub(WizardCase):
         return ('', '', '', '', '', '')  # agents, coders, autonomy, check, create
 
     def test_existing_repository_is_checked(self):
-        keys = Keys('Clinic agenda', '', '1', 'not an address', 'https://github.com/someone/secret',
+        keys = Keys('My app', '', '1', 'not an address', 'https://github.com/someone/secret',
                     GITHUB, *self.answers_after_github())
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertIn('This is not a repository address', self.text)
@@ -268,7 +268,7 @@ class GitHub(WizardCase):
     def test_access_denied_is_explained(self):
         url = 'https://github.com/someone/private'
         self.remotes[url] = Result(128, '', "fatal: Authentication failed for 'https://github.com/someone/private/'")
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--github-url', url), 1)
+        self.assertEqual(self.new('--name', 'My app', '--github-url', url), 1)
         self.assertIn('Access was denied. Sign in to GitHub', self.text)
         self.assertFalse(self.engine_instances.exists())
 
@@ -281,13 +281,13 @@ class GitHub(WizardCase):
 
     def test_create_private_repository_with_gh(self):
         self.which_map['gh'] = '/bin/gh'
-        keys = Keys('Clinic agenda', '', '',        # GitHub, no repository yet
+        keys = Keys('My app', '', '',        # GitHub, no repository yet
                     '', 'y',                         # private (default), explicit yes
                     '',                              # empty: start with a README
                     *self.answers_after_github())
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
-        self.assertIn(['/bin/gh', 'repo', 'create', 'clinic-agenda', '--private'], self.calls('gh'))
-        url = 'https://github.com/someone/clinic-agenda.git'
+        self.assertIn(['/bin/gh', 'repo', 'create', 'my-app', '--private'], self.calls('gh'))
+        url = 'https://github.com/someone/my-app.git'
         self.assertEqual(self.project().data['repositories']['app']['url'], url)
         push = [argv for argv in self.calls('git') if 'push' in argv]
         self.assertEqual(len(push), 1)
@@ -297,36 +297,36 @@ class GitHub(WizardCase):
 
     def test_gh_creation_needs_a_yes(self):
         self.which_map['gh'] = '/bin/gh'
-        keys = Keys('Clinic agenda', '', '', '', 'n', GITHUB, *self.answers_after_github())
+        keys = Keys('My app', '', '', '', 'n', GITHUB, *self.answers_after_github())
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertFalse([argv for argv in self.calls('gh') if argv[1:3] == ['repo', 'create']])
         self.assertEqual(self.opened, [wizard.GITHUB_NEW])  # falls back to the guided path
 
     def test_scripted_gh_creation(self):
         self.which_map['gh'] = '/bin/gh'
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--create-github-repo'), 1)
+        self.assertEqual(self.new('--name', 'My app', '--create-github-repo'), 1)
         self.assertIn('Add --yes to confirm', self.text)
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--create-github-repo', '--yes'), 0, self.text)
-        self.assertIn(['/bin/gh', 'repo', 'create', 'clinic-agenda', '--private'], self.calls('gh'))
+        self.assertEqual(self.new('--name', 'My app', '--create-github-repo', '--yes'), 0, self.text)
+        self.assertIn(['/bin/gh', 'repo', 'create', 'my-app', '--private'], self.calls('gh'))
 
     def test_guided_path_without_gh(self):
-        keys = Keys('Clinic agenda', '', '', GITHUB, *self.answers_after_github())
+        keys = Keys('My app', '', '', GITHUB, *self.answers_after_github())
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertEqual(self.opened, [wizard.GITHUB_NEW])
-        for text in ('Repository name: clinic-agenda', 'Choose "Private"', 'Do NOT add a README'):
+        for text in ('Repository name: my-app', 'Choose "Private"', 'Do NOT add a README'):
             self.assertIn(text, self.text)
         self.assertEqual(self.project().data['repositories']['app']['url'], GITHUB)
 
     def test_guided_path_when_gh_is_not_signed_in(self):
         self.which_map['gh'] = '/bin/gh'
         self.gh_signed_in = False
-        keys = Keys('Clinic agenda', '', '', GITHUB, *self.answers_after_github())
+        keys = Keys('My app', '', '', 'n', GITHUB, *self.answers_after_github())
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertEqual(self.opened, [wizard.GITHUB_NEW])
         self.assertFalse([argv for argv in self.calls('gh') if argv[1:3] == ['repo', 'create']])
 
     def test_browser_that_does_not_open_shows_the_address(self):
-        keys = Keys('Clinic agenda', '', '', GITHUB, *self.answers_after_github())
+        keys = Keys('My app', '', '', GITHUB, *self.answers_after_github())
         self.assertEqual(self.orch_default('new-project', stdin=keys, open_url=lambda url: False), 0)
         self.assertIn(f'Open this page in your browser: {wizard.GITHUB_NEW}', self.text)
 
@@ -360,7 +360,7 @@ class EmptyRepositoryWithRealGit(WizardCase):
         (seed / 'src').mkdir(parents=True)
         (seed / 'src' / 'app.py').write_text('print("hi")\n', encoding='utf-8')
         (seed / '.env').write_text('SECRET=1\n', encoding='utf-8')
-        args = ('--name', 'Clinic agenda', '--github-url', str(self.bare), '--project-dir', str(seed), '--publish-files')
+        args = ('--name', 'My app', '--github-url', str(self.bare), '--project-dir', str(seed), '--publish-files')
         self.assertEqual(self.new(*args), 0, self.text)
         self.assertEqual(self.files(), ['src/app.py'])  # never the secrets
         cfg = self.project()
@@ -370,7 +370,7 @@ class EmptyRepositoryWithRealGit(WizardCase):
         self.assertEqual((info['empty'], info['branch'], problem), (False, 'main', None))
 
     def test_readme_when_there_are_no_files(self):
-        keys = Keys('Clinic agenda', '', '1', str(self.bare), '', *('',) * 6)
+        keys = Keys('My app', '', '1', str(self.bare), '', *('',) * 6)
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertIn('It is empty: Orchestrator will put a first version in it.', self.text)
         self.assertEqual(self.files(), ['README.md'])
@@ -386,7 +386,7 @@ class EmptyRepositoryWithRealGit(WizardCase):
                         '-c', f'user.email={storage_mod.GIT_EMAIL}', '-c',
                         'commit.gpgsign=false', 'commit', '-qm', 'x'], check=True)
         subprocess.run([self.git, '-C', str(seed), 'push', '-q', str(self.bare), 'trunk'], check=True)
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--github-url', str(self.bare)), 0, self.text)
+        self.assertEqual(self.new('--name', 'My app', '--github-url', str(self.bare)), 0, self.text)
         self.assertEqual(self.files('trunk'), ['a.txt'])
         self.assertFalse([argv for argv, _ in self.run_calls if 'push' in argv])
         self.assertEqual(list(self.project().data['repositories']['app']['integration_branches']), ['trunk'])
@@ -394,7 +394,7 @@ class EmptyRepositoryWithRealGit(WizardCase):
 
 class Choices(WizardCase):
     def test_scripted_coder_reviewer_and_coders(self):
-        args = ('--name', 'Clinic agenda', '--storage', 'local', '--yes')
+        args = ('--name', 'My app', '--storage', 'local', '--yes')
         self.assertEqual(self.new(*args, '--coder', 'claude', '--coders', '3', '--autonomy', 'autonomous'), 0)
         cfg = self.project()
         self.assertEqual(cfg.data['roles'], {'coder': 'claude', 'reviewer': 'codex'})
@@ -404,12 +404,12 @@ class Choices(WizardCase):
 
     def test_number_of_coders_is_limited(self):
         for count in ('0', '4'):
-            self.assertEqual(self.new('--name', 'Clinic agenda', '--storage', 'local', '--yes', '--coders', count), 2)
+            self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--yes', '--coders', count), 2)
             self.assertIn('from 1 to 3', self.text)
 
     def test_missing_program_is_refused(self):
         self.which_map.pop('claude')
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--storage', 'local', '--yes', '--reviewer', 'claude'), 1)
+        self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--yes', '--reviewer', 'claude'), 1)
         self.assertIn('Claude (Claude Code) was not found', self.text)
 
     def test_coder_and_reviewer_are_never_the_same_assistant(self):
@@ -430,7 +430,7 @@ class Choices(WizardCase):
 
     def test_unsigned_codex_is_reported(self):
         self.codex_signed_in = False
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--storage', 'local', '--yes'), 0)
+        self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--yes'), 0)
         self.assertIn('not signed in: sign in with: codex login', self.text)
 
     def test_suggested_checks(self):
@@ -454,25 +454,25 @@ class Choices(WizardCase):
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ['bad.py', 'good.py'])
 
     def test_validation_option_on_windows_keeps_backslashes(self):
-        args = ('--name', 'Clinic agenda', '--storage', 'local', '--yes', '--validation', r'C:\tools\check.cmd --all')
+        args = ('--name', 'My app', '--storage', 'local', '--yes', '--validation', r'C:\tools\check.cmd --all')
         self.assertEqual(self.new(*args, platform='win32'), 0, self.text)
         self.assertEqual(self.project().data['validation']['steps'][0]['command'], [r'C:\tools\check.cmd', '--all'])
 
 
 class ExistingProject(WizardCase):
-    args = ('--name', 'Clinic agenda', '--storage', 'local', '--yes')
+    args = ('--name', 'My app', '--storage', 'local', '--yes')
 
     def test_refuses_to_replace_without_confirmation(self):
         self.assertEqual(self.new(*self.args), 0)
-        instance = self.engine_instances / 'clinic-agenda'
+        instance = self.engine_instances / 'my-app'
         before = (instance / 'project.json').read_bytes()
-        self.assertEqual(self.new('--name', 'Clinic agenda', '--storage', 'local', '--autonomy', 'supervised'), 1)
+        self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--autonomy', 'supervised'), 1)
         self.assertIn('A project already exists', self.text)
         self.assertEqual((instance / 'project.json').read_bytes(), before)
 
     def test_replaces_with_confirmation_and_keeps_a_backup(self):
         self.assertEqual(self.new(*self.args), 0)
-        instance = self.engine_instances / 'clinic-agenda'
+        instance = self.engine_instances / 'my-app'
         before = (instance / 'project.json').read_bytes()
         self.assertEqual(self.new(*self.args, '--autonomy', 'supervised'), 0, self.text)
         self.assertEqual(self.project().data['autonomy'], 'supervised')
@@ -483,7 +483,7 @@ class ExistingProject(WizardCase):
         # The old engine state (installed plan, task states, approvals, logs, commands) must not
         # stay: the engine would go on with the old tasks in the new project.
         self.assertEqual(self.new(*self.args), 0)
-        instance = self.engine_instances / 'clinic-agenda'
+        instance = self.engine_instances / 'my-app'
         old = {'state/plan/current.json': {'schema_version': 1, 'tasks': [{'id': 'T1'}]},
                'state/service.json': {'plan': {'rev': 3, 'sha': 'abc'}},
                'state/tasks/T1.json': {'id': 'T1', 'status': 'DONE', 'started': True},
@@ -517,12 +517,12 @@ class ExistingProject(WizardCase):
 
     def test_interactive_no_asks_another_name(self):
         self.assertEqual(self.new(*self.args), 0)
-        before = (self.engine_instances / 'clinic-agenda' / 'project.json').read_bytes()
-        keys = Keys('Clinic agenda', 'n', 'Clinic two', '2', '', 'y', '', '', '', '', '', '')
+        before = (self.engine_instances / 'my-app' / 'project.json').read_bytes()
+        keys = Keys('My app', 'n', 'Other app', '2', '', 'y', '', '', '', '', '', '')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertIn('Choose another name.', self.text)
-        self.assertEqual((self.engine_instances / 'clinic-agenda' / 'project.json').read_bytes(), before)
-        self.assert_complete(self.engine_instances / 'clinic-two')
+        self.assertEqual((self.engine_instances / 'my-app' / 'project.json').read_bytes(), before)
+        self.assert_complete(self.engine_instances / 'other-app')
 
     def snapshot(self, folder):
         return sorted((str(p.relative_to(folder)), p.read_bytes() if p.is_file() else None)
@@ -536,7 +536,7 @@ class ExistingProject(WizardCase):
         (other / 'letter.txt').write_text('keep me', encoding='utf-8')
         (other / 'photos' / 'a.jpg').write_bytes(b'\x00\x01')
         before = self.snapshot(other)
-        args = ('--name', 'Clinic agenda', '--storage', 'github', '--github-url', GITHUB, '--yes',
+        args = ('--name', 'My app', '--storage', 'github', '--github-url', GITHUB, '--yes',
                 '--instance-dir', str(other))
         self.assertNotEqual(self.new(*args), 0)
         self.assertIn('not an Orchestrator project', self.text)
@@ -545,14 +545,14 @@ class ExistingProject(WizardCase):
         self.assertIsNone(home.default_instance(self.system().settings))
 
     def test_interactive_folder_that_is_not_a_project_asks_another_name(self):
-        instance = self.engine_instances / 'clinic-agenda'
+        instance = self.engine_instances / 'my-app'
         instance.mkdir(parents=True)
         (instance / 'notes.txt').write_text('mine', encoding='utf-8')
-        keys = Keys('Clinic agenda', 'Clinic two', '2', '', 'y', '', '', '', '', '', '')
+        keys = Keys('My app', 'Other app', '2', '', 'y', '', '', '', '', '', '')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertIn('not an Orchestrator project', self.text)
         self.assertEqual(sorted(p.name for p in instance.iterdir()), ['notes.txt'])
-        self.assert_complete(self.engine_instances / 'clinic-two')
+        self.assert_complete(self.engine_instances / 'other-app')
 
     def test_engine_or_settings_folder_is_refused(self):
         settings_dir = Path(self.system().settings).parent
@@ -563,7 +563,7 @@ class ExistingProject(WizardCase):
             with self.subTest(folder=folder):
                 (folder / 'project.json').write_text('{}', encoding='utf-8')  # even if it looks like one
                 before = self.snapshot(folder)
-                args = ('--name', 'Clinic agenda', '--storage', 'github', '--github-url', GITHUB, '--yes',
+                args = ('--name', 'My app', '--storage', 'github', '--github-url', GITHUB, '--yes',
                         '--instance-dir', str(folder))
                 self.assertEqual(self.new(*args), 1)
                 self.assertIn('cannot hold a project', self.text)
@@ -572,7 +572,7 @@ class ExistingProject(WizardCase):
 
     def test_project_started_while_answering_is_not_replaced(self):
         self.assertEqual(self.new(*self.args), 0)
-        instance = self.engine_instances / 'clinic-agenda'
+        instance = self.engine_instances / 'my-app'
         before = self.snapshot(instance)
         from orchestrator.core.util import ProcessLock
         lock = ProcessLock(instance / 'instance.lock')
@@ -594,7 +594,7 @@ class ExistingProject(WizardCase):
     def test_running_project_is_never_replaced(self):
         self.assertEqual(self.new(*self.args), 0)
         from orchestrator.core.util import ProcessLock
-        lock = ProcessLock(self.engine_instances / 'clinic-agenda' / 'instance.lock')
+        lock = ProcessLock(self.engine_instances / 'my-app' / 'instance.lock')
         self.assertTrue(lock.try_acquire())
         self.addCleanup(lock.release)
         self.assertEqual(self.new(*self.args), 1)
