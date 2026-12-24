@@ -3,14 +3,15 @@ import builtins
 import errno
 import io
 import os
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from helpers import Env, read_json, write_json
-from orchestrator.core import diskspace, util
+from orchestrator.core import controlauth, diskspace, util
 from orchestrator.core.gitops import Git, GitError
-from orchestrator.core.pipeline import Pipeline, TaskBlocked
+from orchestrator.core.pipeline import BranchQuarantine, Interrupted, Pipeline, TaskBlocked
 from orchestrator.core.service import Service
 from test_v03_support import V03Case
 from orchestrator.ui import doctor
@@ -58,6 +59,12 @@ class DiskCase(Env):
             p.start()
             self.addCleanup(p.stop)
         return disk
+
+    def request(self, name, cmd, by='op', **args):
+        """A signed request left in the folder, as `ork` does: the engine reads it at its next turn."""
+        path = self.instance / 'control' / 'inbox' / f'{name}.json'
+        write_json(path, controlauth.sign(self.instance, {'id': name, 'cmd': cmd, 'by': by, 'args': args}))
+        return path
 
     def log_text(self):
         return (self.instance / 'logs' / 'orchestrator.log').read_text(encoding='utf-8')
@@ -317,6 +324,112 @@ class NoSpace(DiskCase):
         write_json(inbox / 's.json', controlauth.sign(self.instance, {'id': 's', 'cmd': 'stop', 'by': 'op', 'args': {}}))
         self.assertEqual(svc.run_forever(), 0)
         self.assertFalse(util.is_locked(self.instance / 'instance.lock'))
+
+    def test_stop_on_a_full_disk_is_not_applied_again_at_the_next_start(self):
+        svc = self.service()
+        disk = self.full(lambda p: 'inbox' not in p.parts)
+        disk.on = True
+        request = self.request('s', 'stop')
+        self.assertEqual(svc.run_forever(), 0)
+        self.assertFalse(request.exists())
+        disk.on = False
+        svc = self.service(approve=False)
+        self.run_ticks(svc, 8)
+        self.assertFalse(svc.stopping)
+        self.assertEqual(self.tstate(svc, 'T1')['status'], 'DONE')
+
+    def test_stop_now_on_a_full_disk_interrupts_the_running_step(self):
+        entered = threading.Event()
+
+        def develop(pipeline, task, state, cancel, *args):
+            entered.set()
+            cancel.wait(30)
+            raise Interrupted('interrupted by the test')
+        svc = Service(self.instance, clock=self.clock, echo=False)      # steps run in real threads
+        svc.disk_free = lambda path: 50 * GB
+        svc.start('op')
+        self.addCleanup(svc.release)
+        with patch.object(Pipeline, 'develop', develop):
+            svc.tick()
+            job = svc.jobs['T1']
+            self.addCleanup(job.thread.join)
+            self.addCleanup(job.cancel.set)
+            self.assertTrue(entered.wait(30))
+            disk = self.full(lambda p: 'inbox' not in p.parts)
+            disk.on = True
+            denied = self.request('0', 'stop', by='guest', now=True)
+            plain = self.request('1', 'stop')
+            svc.tick()
+            svc.tick()
+            self.assertTrue(svc.stopping)
+            self.assertFalse(job.cancel.is_set())       # a plain stop waits for the step
+            self.assertTrue(plain.exists())             # not saved yet: after a crash it is still valid
+            now = self.request('2', 'stop', now=True)
+            svc.tick()
+            self.assertTrue(job.cancel.is_set())
+            self.assertEqual(svc.run_forever(), 0)
+        self.assertEqual([p.exists() for p in (denied, plain, now)], [False] * 3)
+        self.assertEqual(self.log_text().count('STOP richiesto da op'), 2)      # each one carried out once
+        disk.on = False
+        svc = self.service(approve=False)
+        self.run_ticks(svc, 8)
+        self.assertEqual(self.tstate(svc, 'T1')['status'], 'DONE')
+
+    def refused_result(self, *names):
+        """A step has ended; the disk refuses these files while its result is recorded; then space returns."""
+        svc = self.service()
+        svc.tick()
+        disk = self.full(lambda p: p.name.startswith(names))
+        disk.on = True
+        self.run_ticks(svc, 3)
+        self.assertGreater(disk.refused, 0)
+        self.assertEqual(svc.svc['status'], 'PAUSED')
+        disk.on = False
+        self.clock.advance(61)
+        self.run_ticks(svc, 3)
+        self.assertEqual(svc.questions.data, read_json(self.instance / 'questions' / 'questions.json'))
+        self.assertEqual(svc.services.data, read_json(self.instance / 'state' / 'services.json'))
+        self.assertEqual(self.log_text().count('Disk space is available again'), 1)
+        return svc
+
+    def test_question_of_an_agent_is_not_lost(self):
+        self.set_scenario({'code': [{'status': 'STOP', 'question': 'Which one?'},
+                                    {'write': {'src/a.txt': 'A'}, 'status': 'DONE'}], 'review': [{'verdict': 'APPROVED'}]})
+        svc = self.refused_result('questions.json')
+        self.assertEqual(len(self.prompts('code')), 1)
+        [q] = svc.questions.items()
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((t['status'], t['blocked']['question'], t['job']), ('BLOCKED_HUMAN', q['id'], None))
+        self.assertEqual(t['counters']['interrupted'], 0)
+        self.assertTrue(self.control(svc, 'answer', question=q['id'], text='the first')['ok'])
+        self.run_ticks(svc, 8)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((t['status'], [d['answer'] for d in t['decisions']]), ('DONE', ['the first']))
+        self.assertEqual(len(self.prompts('code')), 2)
+
+    def test_service_that_needs_a_person_is_not_lost(self):
+        self.set_scenario({'code': [{'exit': 1, 'stderr': 'not logged in'}]})
+        svc = self.refused_result('questions.json', 'services.json')
+        [q] = svc.questions.items()
+        self.assertEqual((q['kind'], q['service'], q['blocked_tasks']), ('service', 'alpha', ['T1']))
+        self.assertEqual(svc.services.get('alpha')['status'], 'REQUIRES_HUMAN')
+        self.assertEqual(self.tstate(svc, 'T1')['status'], 'WAITING_SERVICE')
+        self.assertEqual(len(self.prompts('code')), 1)
+
+    def test_quota_wait_is_counted_once(self):
+        self.set_scenario({'code': [{'exit': 1, 'stderr': 'usage limit'}]})
+        svc = self.refused_result('services.json')
+        self.assertEqual((svc.services.get('alpha')['status'], svc.services.get('alpha')['attempts']), ('WAITING_QUOTA', 1))
+        self.assertEqual(self.tstate(svc, 'T1')['status'], 'WAITING_SERVICE')
+        self.assertEqual(len(self.prompts('code')), 1)
+
+    def test_quarantine_is_not_lost(self):
+        with patch.object(Pipeline, 'develop', side_effect=BranchQuarantine('app', 'dev', 'moved')) as develop:
+            svc = self.refused_result('questions.json')
+        [q] = svc.questions.items()
+        self.assertEqual(q['quarantine'], 'app:dev')
+        self.assertIn('app:dev', svc.svc['quarantined'])
+        self.assertEqual(develop.call_count, 1)
 
 
 class Doctor(V03Case):

@@ -11,6 +11,7 @@ import os
 import queue
 import threading
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -111,6 +112,7 @@ class Service:
         self._disk_retry = None   # after a refused write: time of the next attempt
         self._disk_dirty = False  # a refused write may have left memory and disk different
         self._unsaved = []        # finished steps whose result could not be saved
+        self._carried_out = {}    # requests carried out but still in control/inbox: {file: (request, result, denied)}
 
     def _load(self):
         """Settings and saved state, as they are on disk now.
@@ -614,12 +616,15 @@ class Service:
             while True:
                 self.tick()
                 if self.stopping and not self.jobs:
+                    self._forget_stops()
                     break
                 self.clock.sleep(loop)
         except KeyboardInterrupt:
             # An OS/console interrupt is not an authenticated operator STOP.
             # Cancel safely and preserve work; allow the supervisor to recover.
             interrupted = not self.stopping
+            if self.stopping:
+                self._forget_stops()
             self.log.warn('ORCHESTRATOR', 'Interruzione esterna da tastiera, non STOP autorizzato', event='keyboard_interrupt')
         finally:
             self.shutdown()
@@ -633,7 +638,8 @@ class Service:
                 job.thread.join()
         self.pipeline.git_logs.close()
         self._if_space(self.reap)
-        self._if_space(self._save_finished)
+        if self._unsaved:
+            self._if_space(self._save_finished)
         self._if_space(self.drain_accounting)
         # A stopped engine holds nothing back: the lines about waiting tasks would no longer be true.
         self.svc.pop('waiting_tasks', None)
@@ -779,7 +785,38 @@ class Service:
             self.log.info('ORCHESTRATOR', 'Disk space is available again: work continues.', event='resumed')
         return False
 
+    @contextmanager
+    def _saves_kept(self):
+        """While the result of a step is applied, a full disk does not interrupt it halfway: questions and
+        services change in memory, and the refused writes go in the list given to the caller, which must
+        raise them at the end. Only the main thread saves these two files."""
+        refused = []
+
+        def kept(save):
+            def attempt():
+                try:
+                    save()
+                except Exception as ex:
+                    if not self._disk_error(ex):
+                        raise
+                    refused.append(ex)
+            return attempt
+        records = [(record, vars(record).get('save')) for record in (self.questions, self.services)]
+        for record, _ in records:
+            record.save = kept(record.save)
+        try:
+            yield refused
+        finally:
+            for record, own in records:
+                if own is None:
+                    del record.save  # the method of the class again
+                else:
+                    record.save = own
+
     def _save_finished(self):
+        """Questions first: a saved task never waits for a question that is not saved."""
+        self.questions.save()
+        self.services.save()
         while self._unsaved:
             self.store.save_task(self._unsaved[0])
             self._unsaved.pop(0)
@@ -787,8 +824,6 @@ class Service:
     def _reconcile_disk(self):
         """Same rules as the start after a crash, without a restart. Raises again if the disk is still full."""
         self._save_finished()
-        self.questions.save()
-        self.services.save()
         journal = self.store.get('plan/journal.json', None)
         if journal:
             self._complete_plan_journal(journal)
@@ -1256,6 +1291,10 @@ class Service:
             self.apply_outcome(job)
 
     def apply_outcome(self, job):
+        with self._saves_kept() as refused:
+            self._apply_outcome(job, refused)
+
+    def _apply_outcome(self, job, refused):
         t, task = job.state, job.task
         tid = task['id']
         kind, ex = job.outcome
@@ -1355,6 +1394,8 @@ class Service:
                 self._reset_development(t, pending['reason'])
                 applied = True
         try:
+            if refused:
+                raise refused[0]  # the task is never saved before its question
             self.store.save_task(t)
         except OSError as save_error:
             if is_disk_full(save_error):
@@ -1523,18 +1564,31 @@ class Service:
 
     # ------------------------------------------------------------------ comandi dell'operatore
     def request_stop(self, who, now=False):
+        # First what needs no disk: a stop is carried out even when nothing can be written.
         self.stopping = True
-        self.svc['stop_requested'] = True
-        self.svc['shutdown_reason'] = 'OPERATOR_STOP'
-        self.svc['managed_stop_nonce'] = self.manager_token
-        self.svc['stop_by'] = who
-        self.save_svc()
         if now:
             self.cancel_all.set()
             for j in self.jobs.values():
                 j.cancel.set()
+        self.svc['stop_requested'] = True
+        self.svc['shutdown_reason'] = 'OPERATOR_STOP'
+        self.svc['managed_stop_nonce'] = self.manager_token
+        self.svc['stop_by'] = who
+        self._if_space(self.save_svc)  # if refused, process_control keeps the request until this is saved
         self.log.info('ORCHESTRATOR', f'STOP richiesto da {who}' + (' (immediato: i passi in corso vengono interrotti, lavoro parziale conservato)' if now else ' (si attende la fine dei passi in corso)'),
                       event='stop_requested')
+
+    def _forget_stops(self):
+        """The stop is complete. On a full disk its request can still be in the folder, and it must not stop
+        the engine again at the next start. Removing a file needs no space."""
+        for name, (req, _, _) in list(self._carried_out.items()):
+            if not isinstance(req, dict) or req.get('cmd') != 'stop':
+                continue
+            try:
+                (self.instance / 'control' / 'inbox' / name).unlink(missing_ok=True)
+                del self._carried_out[name]
+            except OSError as ex:
+                self.log.warn('OPERATOR', f'Stop request {name} could not be removed: {ex}', event='operator_command')
 
     def process_control(self, only_stop=False):
         if not only_stop:  # la sola lettura degli arresti non libera i task trattenuti in questo giro
@@ -1542,6 +1596,7 @@ class Service:
         inbox = self.instance / 'control' / 'inbox'
         if not inbox.exists():
             return
+        refused = None
         for f in sorted(inbox.glob('*.json')):
             try:
                 req = json.loads(f.read_text(encoding='utf-8'))
@@ -1549,33 +1604,49 @@ class Service:
                     continue
             except (OSError, ValueError):
                 continue
-            denied = False
+            done = self._carried_out.get(f.name)
+            if done and done[0] == req:
+                _, result, denied = done  # already carried out: only its record is missing
+            else:
+                denied = False
+                try:
+                    if not controlauth.verify(self.instance, req):
+                        result = {'ok': False, 'error': 'richiesta senza firma valida: ignorata (solo la CLI dell\'operatore può inviare comandi)'}
+                        self.log.critical('OPERATOR', f'Richiesta non firmata in control/inbox ({f.name}, cmd {req.get("cmd")}, by {req.get("by")}): rifiutata',
+                                          event='unsigned_request')
+                    else:
+                        result = self.handle(req)
+                except RoleDenied as ex:
+                    denied = True
+                    result = {'ok': False, 'error': str(ex)}
+                except Exception as ex:
+                    if self._disk_error(ex):
+                        raise  # the request stays in its folder and is carried out when there is space
+                    result = {'ok': False, 'error': f'{type(ex).__name__}: {ex}'}
+                if result.get('deferred'):
+                    continue
+                result.update(processed=iso(self.clock.now()))
+                self._carried_out[f.name] = (req, result, denied)
             try:
-                if not controlauth.verify(self.instance, req):
-                    result = {'ok': False, 'error': 'richiesta senza firma valida: ignorata (solo la CLI dell\'operatore può inviare comandi)'}
-                    self.log.critical('OPERATOR', f'Richiesta non firmata in control/inbox ({f.name}, cmd {req.get("cmd")}, by {req.get("by")}): rifiutata',
-                                      event='unsigned_request')
-                else:
-                    result = self.handle(req)
-            except RoleDenied as ex:
-                denied = True
-                result = {'ok': False, 'error': str(ex)}
-            except Exception as ex:
-                if self._disk_error(ex):
-                    raise  # the request stays in its folder and is carried out when there is space
-                result = {'ok': False, 'error': f'{type(ex).__name__}: {ex}'}
-            if result.get('deferred'):
-                continue
-            result.update(processed=iso(self.clock.now()))
-            out = self.instance / 'control' / 'processed' / f.name
-            out.parent.mkdir(parents=True, exist_ok=True)
-            write_json(out, {'request': req, 'result': result})
-            f.unlink(missing_ok=True)
+                if self.stopping:
+                    self.save_svc()  # a stop leaves the folder only when the state says it
+                out = self.instance / 'control' / 'processed' / f.name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                write_json(out, {'request': req, 'result': result})
+                f.unlink(missing_ok=True)
+            except OSError as ex:
+                if not only_stop or not self._disk_error(ex):
+                    raise
+                refused = ex
+                continue  # another stop in the folder can ask for more (--now)
+            del self._carried_out[f.name]
             lvl = 'INFO' if result.get('ok') else 'WARN'
             self.log.emit(lvl, 'OPERATOR', f"Comando {req.get('cmd')} da {req.get('by')}: {'eseguito' if result.get('ok') else 'rifiutato'}"
                           + (' (non autorizzato)' if denied else '')
                           + (f" ({result.get('error') or result.get('message')})" if result.get('error') or result.get('message') else ''),
                           event='operator_command', cmd=req.get('cmd'))
+        if refused:
+            raise refused
 
     def handle(self, req):
         cmd, who, a = req.get('cmd'), req.get('by'), req.get('args') or {}
