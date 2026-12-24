@@ -1,4 +1,8 @@
-# Orchestrator
+# Orkestrator
+
+<p align="center">
+  <img src="assets/orkestrator-logo.png" alt="Orkestrator — orc orchestra conductor" width="320">
+</p>
 
 Generic, persistent and configurable AI-assisted software development orchestrator.
 
