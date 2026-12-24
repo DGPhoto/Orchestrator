@@ -63,14 +63,28 @@ def _valid_pid(pid):
 
 
 def _proc_read(path):
-    return path.read_text()
+    return path.read_bytes()
+
+
+def _proc_bytes(path):
+    data = _proc_read(path)
+    return data.encode('utf-8', 'surrogateescape') if isinstance(data, str) else data
 
 
 def linux_boot_id():
     try:
-        return _canonical_uuid(_proc_read(_PROC / 'sys' / 'kernel' / 'random' / 'boot_id').strip())
-    except (OSError, UnicodeDecodeError):
+        return _canonical_uuid(_proc_bytes(_PROC / 'sys' / 'kernel' / 'random' / 'boot_id').decode('ascii').strip())
+    except (OSError, UnicodeError):
         return None
+
+
+def _stat_fields(path):
+    """Fields of a /proc/PID/stat after the process name (state first); [] if malformed.
+
+    The name is never decoded: it can hold any byte, also ")" and half of a UTF-8 character (Linux
+    cuts it at 15 bytes). Everything after the last ")" is ASCII written by the kernel (V42)."""
+    _, sep, tail = _proc_bytes(path).rpartition(b')')
+    return tail.decode('ascii', 'replace').split() if sep else []
 
 
 def linux_lookup(pid):
@@ -78,13 +92,11 @@ def linux_lookup(pid):
     if not _valid_pid(pid) or not (_PROC / 'self' / 'stat').exists():
         return UNKNOWN, None
     try:
-        text = _proc_read(_PROC / str(pid) / 'stat')
+        stat = _stat_fields(_PROC / str(pid) / 'stat')
     except (FileNotFoundError, ProcessLookupError):
         return ABSENT, None
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeError):
         return UNKNOWN, None
-    parts = text.rsplit(')', 1)
-    stat = parts[1].split() if len(parts) == 2 else []
     if len(stat) < 20 or not _START_TICKS.fullmatch(stat[19]):
         return UNKNOWN, None
     boot = linux_boot_id()
@@ -97,14 +109,31 @@ def linux_identity(pid):
     return linux_lookup(pid)[1]
 
 
-def linux_group_live(pid):
-    """True if a non-zombie process is in group ``pid`` (the leader may have exited), False only when
-    every process of the scan was read and none is a member, None (unknown) otherwise.
+def _kernel_pgid(pid):
+    """Second evidence for a process whose stat gives no group: getpgid(2), which needs no file.
 
-    Detects descendants even if the group leader has exited; zombies own no files. A process that
-    disappears during the scan (no stat file any more) is certainly not a member. A stat file that
-    cannot be read (permission, I/O error) or is malformed could be the only live member: then
-    there is no proof of absence and the answer is None, never False (V26, V4RC13-X03).
+    The group, 0 when the kernel says that the process is gone (0 is never a group of ours), None if
+    there is no answer. Asked only about the /proc of this system: its PIDs are the ones of getpgid."""
+    if _PROC != Path('/proc') or not hasattr(os, 'getpgid'):
+        return None
+    try:
+        return os.getpgid(pid)
+    except ProcessLookupError:
+        return 0
+    except OSError:
+        return None
+
+
+def linux_group_live(pid):
+    """True if a live process is in group ``pid`` (the leader may have exited), False only when no
+    process of the scan can be a member, None (unknown) otherwise.
+
+    Detects descendants even if the group leader has exited. Not members: a process that disappears
+    during the scan, a zombie or dead one (states Z and X: it owns no files), one that the kernel has
+    already taken out of its group (group -1). When a stat cannot be read or is malformed, the kernel
+    is asked for the group of that process: an unrelated process does not make the answer unknown
+    (V42). If it is in this group, or nobody can tell, it could be the only live member: then there
+    is no proof of absence and the answer is None, never False (V26, V4RC13-X03).
     """
     if not _valid_pid(pid) or not (_PROC / 'self' / 'stat').exists():
         return None
@@ -117,19 +146,20 @@ def linux_group_live(pid):
         if not p.name.isdigit():
             continue
         try:
-            text = _proc_read(p / 'stat')
+            stat = _stat_fields(p / 'stat')
         except (FileNotFoundError, ProcessLookupError):
             continue  # exited during the scan: certainly not a live member
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeError):
+            stat = []
+        if len(stat) >= 3 and len(stat[0]) == 1:
+            if stat[0] in 'ZXx' or stat[2] == '-1':
+                continue
+            if _START_TICKS.fullmatch(stat[2]):
+                if int(stat[2]) == pid:
+                    return True
+                continue
+        if _kernel_pgid(int(p.name)) in (None, pid):
             unknown = True
-            continue
-        parts = text.rsplit(')', 1)
-        stat = parts[1].split() if len(parts) == 2 else []
-        if len(stat) < 3 or len(stat[0]) != 1 or not _START_TICKS.fullmatch(stat[2]):
-            unknown = True
-            continue
-        if int(stat[2]) == pid and stat[0] != 'Z':
-            return True
     return None if unknown else False
 
 
@@ -332,12 +362,23 @@ def _marker_remove(path):
         _retry_io(lambda: path.unlink(missing_ok=True))
 
 
-def _drain_group(pid, identity, *, grace=.15, timeout=3):
-    """Only called for a group we created, or a recovered matching leader."""
-    end = time.monotonic() + grace
-    while group_live(pid) is True and time.monotonic() < end:
+def _wait_group(pid, *, live_until, unknown_until):
+    """Poll the group: False as soon as it is certainly empty, else the last answer (True or None)
+    when its own time is over. An unknown answer is only a reason to look again (V42)."""
+    while True:
+        live = group_live(pid)
+        if live is False or time.monotonic() >= (live_until if live else unknown_until):
+            return live
         time.sleep(.025)
-    live = group_live(pid)
+
+
+def _drain_group(pid, identity, *, grace=.15, timeout=3):
+    """True only when the group is certainly empty; its live members are killed after ``grace``.
+
+    Only called for a group we created, or a recovered matching leader. While the state of the group
+    is unknown it is read again, up to ``timeout``; it is never signalled on an unknown state."""
+    start = time.monotonic()
+    live = _wait_group(pid, live_until=start + grace, unknown_until=start + max(grace, timeout))
     if live is not True:
         return live is False
     state, current = process_lookup(pid)
@@ -354,9 +395,7 @@ def _drain_group(pid, identity, *, grace=.15, timeout=3):
     except PermissionError:
         return False
     end = time.monotonic() + timeout
-    while group_live(pid) is True and time.monotonic() < end:
-        time.sleep(.025)
-    return group_live(pid) is False
+    return _wait_group(pid, live_until=end, unknown_until=end) is False
 
 
 def _ended(rec, recover=False):
@@ -517,6 +556,7 @@ def tracked_popen(command, **kwargs):
     finally:
         ended = proc is None
         cleanup_error = None
+        cleanup_start = time.monotonic()
         try:
             if proc is not None:
                 if not authorized and gated and proc.stdin:
@@ -533,6 +573,7 @@ def tracked_popen(command, **kwargs):
         except (OSError, subprocess.TimeoutExpired) as ex:
             cleanup_error = ex
         finally:
+            waited = time.monotonic() - cleanup_start
             if job:
                 job.close()
             if marker:
@@ -547,7 +588,9 @@ def tracked_popen(command, **kwargs):
                     finally:
                         _live_markers.discard(marker)
         if not ended:
-            raise ProcessRegistryError(f'Processo/gruppo non terminato: {rec.get("pid")} ({cleanup_error or "attesa scaduta"}); registro conservato')
+            raise ProcessRegistryError(f'Processo/gruppo non terminato: {rec.get("pid")} '
+                                       f'({cleanup_error or "termine non dimostrato"}, dopo {waited:.1f} s di attesa); '
+                                       'registro conservato')
 
 
 class CommandNotFound(OrchestratorError):
