@@ -13,6 +13,7 @@ import test_v05_storage as v05
 from helpers import git
 from orchestrator.core import storage as storage_mod
 from orchestrator.core.config import ConfigError, load_config
+from orchestrator.core.gitops import Git
 from orchestrator.core.util import read_json, write_json
 
 DAY = 24 * 3600
@@ -268,6 +269,57 @@ class ExcludedFiles(DriveBackup):
         self.write('out/.gitignore', 'report.txt\n')
         svc.tick()
         self.assert_never('out/report.txt')
+
+
+class NamesThatDifferOnlyInCase(DriveBackup):
+    """Su Windows e macOS `git init` scrive `core.ignorecase=true`: la copia della storia non deve per questo
+    confondere due nomi che differiscono solo per le maiuscole. Qui l'impostazione è forzata su ogni sistema."""
+
+    def setUp(self):
+        super().setUp()
+        self.forced = 0
+        real = Git.run
+
+        def run(g, cwd, *args, **kw):
+            out = real(g, cwd, *args, **kw)
+            if args[0] == 'init' and args[-1].endswith('backup.git'):
+                real(g, cwd, '--git-dir', args[-1], 'config', 'core.ignorecase', 'true')
+                self.forced += 1
+            return out
+        p = patch.object(Git, 'run', run)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def versions_after(self, *later):
+        """Nomi dei file, dalla versione più vecchia, nell'ultimo backup rifatto senza `out/`."""
+        self.write('out/report.txt', OLD_TEXT)
+        self.write('readme.md', 'about\n')
+        svc = self.service()
+        self.save_version(svc, {'readme.md': None, 'README.md': 'about\n'})
+        for changes in later:
+            self.save_version(svc, changes)
+        svc = self.configure(svc, ignore=['out/'])
+        svc.tick()
+        self.assertEqual(self.events('storage_backup_failed'), [])
+        self.assertTrue(self.forced)
+        clone = self.restore(self.bundles()[-1])
+        self.assertNotIn('out/report.txt', self.paths_in(self.bundles()[-1]))
+        out = [git(clone, 'ls-tree', '-r', '--name-only', c).splitlines()
+               for c in git(clone, 'rev-list', '--reverse', 'HEAD').splitlines()]
+        return [[p for p in names if p.lower() == 'readme.md'] for names in out]
+
+    def assert_renamed_once(self, versions, after):
+        self.assertIn(['readme.md'], versions)
+        first = versions.index(['README.md'])
+        self.assertNotIn(['README.md'], versions[:first])
+        self.assertEqual(versions[first:], [['README.md']] * after)
+
+    def test_renamed_file_stays_in_the_backup(self):
+        self.assert_renamed_once(self.versions_after(), 1)
+
+    def test_renamed_file_is_in_the_versions_in_between_too(self):
+        # Modificato dopo: l'ultima versione è giusta comunque, contano quelle intermedie.
+        self.assert_renamed_once(self.versions_after({'base.txt': 'second\n'}, {'README.md': 'more\n'}), 3)
 
 
 class ExcludedFromTask(DriveBackup):

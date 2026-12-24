@@ -2108,8 +2108,11 @@ class Storage:
         stream = area / 'stream'
         with open(r.stdout_path, 'rb') as src, open(stream, 'wb') as dst:
             _filter_stream(src, dst, dropped)
+        # Su Windows e macOS `git init` scrive `core.ignorecase=true`: `fast-import` confonderebbe i nomi che
+        # differiscono solo per le maiuscole e perderebbe un file rinominato così.
         r = run_process([sys.executable, '-c', _STDIN_RUNNER, str(stream),
-                         *resolve_command(['git', *g.safe, *new, 'fast-import', '--quiet', '--force'])],
+                         *resolve_command(['git', *g.safe, '-c', 'core.ignorecase=false', *new, 'fast-import',
+                                           '--quiet', '--force'])],
                         self.work, area, 'import', timeout=g.timeout, env=g.env)
         if r.returncode or r.timed_out or r.cancelled:
             raise StorageError(f'the history for the backup could not be prepared: {r.stderr[-300:]}')
