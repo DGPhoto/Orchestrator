@@ -521,9 +521,11 @@ New task T01: Say hello
   May change: the whole project
   Urgency: P2
   Your approval is asked before it goes into your project (change this in menu choice 7).
-Add this task to the plan? Type y for yes, n for no [n]: y
-Task T01 was added to the plan. It will be approved when you start Orchestrator (menu choice 1).
+Save this task? Type y for yes, n for no [Y/n]: y
+Task T01 was added to the plan. It will be approved when you start Orchestrator (ork start, or menu choice 1).
 ```
+
+At the last question, Enter alone also saves the task; type `n` to throw it away.
 
 Tips:
 
@@ -912,6 +914,9 @@ and the interrupted work continues from where it was.
 the exact command).
 
 **"No project is selected."** Create one with `ork new-project`, or menu choice 8.
+
+**"Your project has no tasks yet."** `ork start` has nothing to do yet and starts nothing. Add a task
+with `ork task add`, or menu choice 6 (section 5), then type `ork start` again.
 
 **Anything else.** Type `ork doctor` and follow the `Fix:` lines. The full list of commands:
 

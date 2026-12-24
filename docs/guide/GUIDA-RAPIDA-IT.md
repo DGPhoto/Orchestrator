@@ -546,12 +546,14 @@ New task T01: Say hello
   May change: the whole project
   Urgency: P2
   Your approval is asked before it goes into your project (change this in menu choice 7).
-Add this task to the plan? Type y for yes, n for no [n]: y
-Task T01 was added to the plan. It will be approved when you start Orchestrator (menu choice 1).
+Save this task? Type y for yes, n for no [Y/n]: y
+Task T01 was added to the plan. It will be approved when you start Orchestrator (ork start, or menu choice 1).
 ```
 
 Le domande sono: titolo, cosa fare, come capire che è finito (un punto per riga, Invio su una
 riga vuota per terminare), quali file o cartelle si possono cambiare, urgenza.
+
+All'ultima domanda anche il solo Invio salva il task; scrivi `n` per scartarlo.
 
 Consigli:
 
@@ -947,6 +949,10 @@ e il lavoro interrotto riprende da dove era.
 messaggio dopo `ork start` mostra il comando esatto).
 
 **"No project is selected."** Creane uno con `ork new-project` o con la voce 8 del menu.
+
+**"Your project has no tasks yet."** (il progetto non ha ancora task) `ork start` non ha ancora nulla
+da fare e non avvia nulla. Aggiungi un task con `ork task add` o con la voce 6 del menu (sezione 5),
+poi scrivi di nuovo `ork start`.
 
 **Altro.** Scrivi `ork doctor` e segui le righe `Fix:`. L'elenco completo dei comandi:
 
