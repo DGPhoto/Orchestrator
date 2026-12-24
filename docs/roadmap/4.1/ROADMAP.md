@@ -58,6 +58,13 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
     provate con R17;
   - stesse misure riusate per la dashboard (R08), la diagnosi dello spazio e le notifiche (R10).
 
+## Decisioni dell'operatore sulla 4.2 (25/12/2026)
+
+- **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
+  discutere con ChatGPT. Piattaforme dei lavoratori: prima **Linux** fino a maturità, poi **macOS**, **Windows per
+  ultimo ed eventuale**. L'operatore propone di valutare l'heartbeat via SSH o via Git, con un ramo separato per ogni
+  macchina che contiene heartbeat e log.
+
 ### Sequenza 4.1 aggiornata
 
 - **A — aggiornamento sicuro e misura:** R19 con le garanzie di D6, R17 (prove native, necessarie per R19), R05,
@@ -67,7 +74,7 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
 - **C — configurazione sicura:** R06, R07, R03 (contratto delle capacità, anche per il planner esterno).
 - **D — operatività:** R08, R10, R12, R15, R09, resto di R11 e voci C59–C75 classificate 4.1.
 - **Prodotto separato:** Project Planner (R01, R02), in parallelo, con rilascio proprio.
-- **4.2:** R21 dinamico, R22, R23.
+- **4.2:** R21 dinamico, R22, R23, R26 (lavoratori remoti, D10).
 
 ## Proposte
 
@@ -169,6 +176,10 @@ operatività (elenco interno C59–C73).
 **R21 — Worker dinamici e scheduling consapevole della quota**, con una riserva per review e recuperi. (ChatGPT)
 
 **R22 — Esecuzione isolata degli agenti** (container o sandbox del sistema operativo). (ChatGPT)
+
+**R26 — Lavoratori su altre macchine via SSH**: sviluppo e validazione su macchine diverse, un solo motore, Git
+come canale dei risultati, heartbeat via SSH e/o ramo Git per macchina; prima Linux, poi macOS, Windows ultimo ed
+eventuale (D10). Dettagli in `06__claude__proposal.md`. (Operatore e Claude)
 
 **R23 — Console locale interattiva**, leggera, senza framework pesanti: resta la regola della sola libreria standard
 Python per il motore. (ChatGPT)
