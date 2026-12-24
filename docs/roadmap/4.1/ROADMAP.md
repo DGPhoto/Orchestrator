@@ -65,6 +65,10 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   ultimo ed eventuale**. L'operatore propone di valutare l'heartbeat via SSH o via Git, con un ramo separato per ogni
   macchina che contiene heartbeat e log.
 
+- **D11.** Dopo `07__chatgpt__response.md`: va prevista anche la **modalità Git** per le macchine non raggiungibili
+  via SSH. Heartbeat via Git ogni **5–10 minuti**; il ramo della macchina contiene heartbeat, `logs/`, `tasks/` e
+  simili. Proposta di dettaglio in `08__claude__response.md`, da discutere con ChatGPT.
+
 ### Sequenza 4.1 aggiornata
 
 - **A — aggiornamento sicuro e misura:** R19 con le garanzie di D6, R17 (prove native, necessarie per R19), R05,
