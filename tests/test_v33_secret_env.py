@@ -133,9 +133,16 @@ class BuildEnv(unittest.TestCase):
         self.assertEqual(allowed['V33_PRIVATE_KEY'], OTHER)
         self.assertEqual(allowed['BUILD_SLOT'], 'plain')
         self.assertEqual(allowed['BUILD_COPY'], OTHER)
+        self.warnings.clear()
         other = self.build(cfg, agent_id='beta')
         self.assertNotIn('V33_PRIVATE_KEY', other)
         self.assertNotIn('BUILD_COPY', other)
+        # This process is an agent that is not listed: the WARN must not blame validation, git or hooks.
+        self.assertEqual(len(self.warnings), 2)
+        for message in self.warnings:
+            self.assertIn('env.agent_private', message)
+            self.assertNotIn('validation', message)
+            self.assertNotIn(OTHER, message)
 
     def test_warning_written_once_in_engine_log_without_value(self):
         with tempfile.TemporaryDirectory() as tmp:

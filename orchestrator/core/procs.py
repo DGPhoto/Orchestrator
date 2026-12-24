@@ -584,7 +584,7 @@ def secret_like_name(name):
 
 def _env_warning(name, reason, warn=None):
     """One WARN per name and reason in the engine log; the value is never written."""
-    message = (f'The variable {name} from env.set was not given to a validation, git or hook process: '
+    message = (f'The variable {name} from env.set was not given to a process that must not receive it: '
                f'{reason}. Secrets go in env.agent_private, never in env.set.')
     if warn is not None:
         warn(message)
