@@ -100,7 +100,7 @@ OK     Settings folder can be written (~/.config/orchestrator)
 WARN   No project is selected.
        Fix: Create a project with: ork new-project
 
-Everything needed is in place. See the notes above.
+This computer is ready, but something is still to do: follow the "Fix" lines above.
 
 Orchestrator is installed in ~/Orchestrator.
 Create your first project now? [y/n] n
@@ -158,7 +158,7 @@ OK     Settings folder can be written (~/.config/orchestrator)
 WARN   No project is selected.
        Fix: Create a project with: ork new-project
 
-Everything needed is in place. See the notes above.
+This computer is ready, but something is still to do: follow the "Fix" lines above.
 ```
 
 `WARN No project is selected` (nessun progetto selezionato) adesso è normale: crei il progetto
@@ -245,7 +245,7 @@ ork new-project
 A new project in 6 short steps. Press Enter to keep the suggestion in [brackets]. Press Ctrl+C at any time to stop: nothing is created until you confirm at the end.
 
 1. Project name
-   A short name you will recognise, for example "Clinic agenda".
+   A short name you will recognise, for example "My app".
 Project name [My project]: My first project
 ```
 
@@ -275,9 +275,11 @@ I posti possibili sono tre:
 Qualunque sia la scelta, la cartella del progetto contiene sempre l'ultima versione approvata del
 programma, come file normali.
 
-**Con GitHub**, la procedura ti aiuta a creare lo spazio online (chiamato *repository*). Se lo
-strumento di GitHub `gh` è installato e collegato al tuo account, propone di creare per te un
-repository privato. Altrimenti apre la pagina di GitHub nel browser e spiega cosa compilare:
+**Con GitHub**, la procedura ti aiuta a creare lo spazio online (chiamato *repository*). Le domande
+esatte possono essere leggermente diverse dalle schermate qui sotto: rispondi come dice lo schermo. Se
+lo strumento di GitHub `gh` è installato e collegato al tuo account, propone di creare per te un
+repository privato. Altrimenti spiega come ottenere `gh` (puoi anche proseguire senza), apre la pagina
+di GitHub nel browser e spiega cosa compilare:
 
 ```text
 Your project goes in a GitHub repository (an online project space). Only you can see a private repository.
@@ -285,13 +287,18 @@ Do you already have a repository for this project?
   1) Yes: I will paste its address
   2) No: create a new one now (default)
 Choose a number from 1 to 2, or press Enter for the default:
+Orchestrator needs to be signed in to GitHub on this computer. The easiest way is the free GitHub tool (gh), which was not found here:
+  1. Install it: https://cli.github.com
+  2. Open a new terminal window and sign in: gh auth login --web
+  3. Run this again: ork new-project
+You can also go on now, or keep the project on this computer and move to GitHub later.
 Create the repository on the GitHub page. Fill it in like this:
   - Repository name: my-second-project
   - Choose "Private"
   - Do NOT add a README, a .gitignore or a license (Orchestrator adds the first version)
   - Press "Create repository", then copy the address shown on the next page
 The page https://github.com/new was opened in your browser.
-Paste the repository address here (for example https://github.com/your-name/your-project): https://github.com/your-name/my-second-project
+Paste the repository address here (for example https://github.com/your-name/your-project), or type 1 to go on without GitHub for now: https://github.com/your-name/my-second-project
 Checking the repository...
 The repository can be used. It is empty: Orchestrator will put a first version in it.
 The repository is empty. Orchestrator puts a first version in it so it can start working.
@@ -318,6 +325,13 @@ If you already have files for this project, type their folder; press Enter to st
 Tieni **Only you (private)** (solo tu) a meno che tu voglia davvero che tutti vedano il progetto. Se
 rispondi `n` a "Create the private repository", la procedura apre invece la pagina di GitHub, come
 sopra.
+
+Se `gh` è installato ma non collegato, la procedura chiede prima `Sign in to GitHub now?` (accedere
+ora a GitHub?). Rispondi **y**: si apre il browser e ti mostra cosa fare. Rispondi **n** per usare la
+pagina di GitHub come sopra.
+
+Su Windows e macOS la riga `1. Install it:` mostra il comando che installa `gh` sul tuo computer
+(per esempio `winget install --id GitHub.cli -e` su Windows).
 
 Un repository nuovo è vuoto, quindi Orchestrator vi mette una prima versione del progetto. Alla
 domanda sui tuoi file:
@@ -357,17 +371,24 @@ dalla cartella i file che non devono andare online, poi scrivi di nuovo `ork new
 Se qualcosa va storto con GitHub, la procedura spiega e chiede di nuovo:
 
 ```text
-Paste the repository address here (for example https://github.com/your-name/your-project): my-project
+Paste the repository address here (for example https://github.com/your-name/your-project), or type 1 to go on without GitHub for now: my-project
 This is not a repository address. Copy it from the GitHub page, for example https://github.com/your-name/your-project
-Paste the repository address here (for example https://github.com/your-name/your-project): https://github.com/your-name/does-not-exist
+You can try 2 more times.
+Paste the repository address here (for example https://github.com/your-name/your-project), or type 1 to go on without GitHub for now: https://github.com/your-name/does-not-exist
 Checking the repository...
 This repository was not found. Check the address. If the repository is private, make sure you are signed in to GitHub on this computer with an account that can see it.
+You can try 1 more time.
 ```
 
 Altri messaggi possibili: `Access was denied. Sign in to GitHub on this computer...` (accesso
 negato: accedi a GitHub e riprova) e
 `GitHub could not be reached. Check the internet connection and try again.` (controlla la
 connessione a Internet).
+
+Hai tre tentativi. Se nessun indirizzo funziona, o se alla domanda scrivi `1`, la procedura chiede
+`How do you want to go on without GitHub?`: tenere per ora il progetto in una cartella su questo
+computer (potrai spostarlo su GitHub più tardi), oppure fermarti e preparare prima GitHub. Se ti
+fermi non viene creato nulla.
 
 **Con una cartella su questo computer** (l'esempio continua con questa scelta):
 
@@ -450,8 +471,9 @@ Choose a number from 1 to 3, or press Enter for the default:
 ```text
 6. Automatic check
    Orchestrator runs it on every change before it is reviewed.
+   No tests were found in this project. The suggested check only looks for typing mistakes in Python files: it does not tell you that the program works, and it always passes when there are no Python files. If you have a better command, type it now; you can also change it later.
 Which check should run?
-  1) Suggested: check that the Python files have no syntax errors (default)
+  1) Suggested: only a very basic check, that Python files have no syntax errors (default)
   2) My own command
 Choose a number from 1 to 2, or press Enter for the default:
 
@@ -461,18 +483,24 @@ Your new project:
   Writes the code: ChatGPT (Codex)   Checks the code: Claude (Claude Code)
   Coders at the same time: 1
   How much it asks you: balanced, also asks your approval before each finished task goes into your project.
-  Automatic check: check that the Python files have no syntax errors
+  Automatic check: only a very basic check, that Python files have no syntax errors
   Orchestrator's files for this project: ~/Orchestrator/instances/my-first-project
 Create the project? Type y for yes, n for no [Y/n]:
 
 The project "My first project" was created and is now your default project.
+
+Your project has no tasks yet. Describe the first piece of work now? Type y for yes, n for no [Y/n]: n
 Next steps:
-  1. Describe the first piece of work: ork menu, then choice 6 (New task).
+  1. Describe the first piece of work: ork task add (or ork menu, then choice 6, New task).
   2. Start working: ork start (or menu choice 1).
 ```
 
 Il controllo automatico viene eseguito a ogni modifica prima della revisione. Se la cartella
-contiene già dei test, il suggerimento è eseguire quelli.
+contiene già dei test, il suggerimento è eseguire quelli. Il controllo suggerito è molto semplice:
+trova solo errori di battitura nei file Python.
+
+Alla fine la procedura propone di descrivere subito il primo task. In questa guida la risposta è
+`n`, così puoi leggere prima la sezione 5; rispondendo `y` ti fa le stesse domande della sezione 5.
 
 Se qualcosa va storto: rispondi `n` a "Create the project?" e non viene creato nulla. Premi
 Ctrl+C in qualsiasi momento per interrompere. Se esiste già un progetto con lo stesso nome, la
@@ -486,7 +514,8 @@ Se git non è mai stato usato su questo computer (per esempio l'ha appena instal
 fai prima il breve controllo "git non conosce il tuo nome" della sezione 10. Altrimenti il primo task
 si ferma a metà.
 
-Un task è un lavoro, descritto con parole semplici. Apri il menu e scegli 6:
+Un task è un lavoro, descritto con parole semplici. Apri il menu e scegli 6 (scrivendo
+`ork task add` ottieni le stesse domande senza il menu):
 
 ```sh
 ork menu
@@ -631,7 +660,7 @@ ork log
 
 ```text
 2026-12-23 00:15:43 +01:00  INFO      Orchestrator started.
-2026-12-23 00:15:43 +01:00  OK        The files in the project folder were saved as the first version.
+2026-12-23 00:15:43 +01:00  OK        The project folder is empty: the project starts from zero.
 2026-12-23 00:15:43 +01:00  INFO      The project folder is ready.
 2026-12-23 00:15:43 +01:00  OK        The plan was installed.
 2026-12-23 00:15:44 +01:00  INFO      Task T01 — Selected for work.
@@ -936,6 +965,7 @@ Orchestrator commands:
   ork log             Follow the activity (--lines N: lines shown first; Ctrl+C closes)
   ork questions       Show the questions waiting for your answer
   ork answer Q-007 "your answer"
+  ork task add        Describe a new task, step by step, and add it to the plan
   ork doctor          Check this computer and tell how to fix problems
   ork menu            Menu with numbered choices (also: ork with nothing after it)
   ork new-project     Create a new project, step by step
