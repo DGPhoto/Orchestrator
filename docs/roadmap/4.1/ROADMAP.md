@@ -29,6 +29,29 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
 - **D4.** Task e test devono essere **parallelizzabili il più possibile**, per uno sviluppo più veloce.
 - **D5.** Il planner deve poter **dividere un task in parti**.
 
+## Decisioni dell'operatore dopo la discussione (24/12/2026, su 01__chatgpt e 02__claude)
+
+- **D6.** **L'aggiornamento del motore (R19) è la priorità più alta della 4.1**, non va rinviato alla 4.2: permette di
+  migliorare Orkestrator un po' alla volta mentre lavora. Si applicano le garanzie proposte da ChatGPT per R19: punto
+  sicuro globale, drain esplicito, installazione atomica, periodo di prova e ritorno automatico alla versione precedente
+  con evidenze; mai una release candidate promossa in automatico, mai un aggiornamento parziale dei processi.
+- **D7.** **Il Project Planner (R01, R02) è un prodotto a parte**, sviluppato in modo indipendente dal motore. Comunica
+  con Orkestrator solo attraverso un `plan.json` valido, che il motore verifica e l'operatore approva come oggi.
+- **D8.** Tutte le altre modifiche di `01__chatgpt__response.md` e `02__claude__response.md` sono approvate, compresi:
+  integrazione a gruppi con validazione completa del risultato combinato e senza la scorciatoia dei file disgiunti (R04);
+  nessuna promozione su un nuovo tentativo verde e nessuna quarantena implicita (R05); R17, R13, R14, R16 e una riserva
+  statica per le review (R21) anticipati; classificazione C59–C75 della tabella in `02__claude__response.md`.
+
+### Sequenza 4.1 aggiornata
+
+- **A — aggiornamento sicuro e misura:** R19 con le garanzie di D6, R17 (prove native, necessarie per R19), R05,
+  telemetria di R04, limite di spazio R18, checkpoint minimo di R11 come base per il ritorno indietro di R19.
+- **B — integrazione più rapida:** R04 a gruppi, R13, R14, R16, riserva statica di R21; C61, C62, C64.
+- **C — configurazione sicura:** R06, R07, R03 (contratto delle capacità, anche per il planner esterno).
+- **D — operatività:** R08, R10, R12, R15, R09, resto di R11 e voci C59–C75 classificate 4.1.
+- **Prodotto separato:** Project Planner (R01, R02), in parallelo, con rilascio proprio.
+- **4.2:** R21 dinamico, R22, R23.
+
 ## Proposte
 
 ### Priorità alta
