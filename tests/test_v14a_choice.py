@@ -156,7 +156,39 @@ class MacPaths(unittest.TestCase):
         self.assertEqual((c.source, c.name), (P.FROM_CURRENT_FOLDER, 'alpha'))
 
 
+    # The same accented name as one character (typed) and as letter plus accent (from Finder or the disk).
+    COMPOSED = '/Volumes/Data/Universit\u00e0'
+    DECOMPOSED = '/Volumes/Data/Universita\u0300'
+
+    def test_accented_letters_are_the_same_in_both_forms(self):
+        self.assertNotEqual(self.COMPOSED, self.DECOMPOSED)
+        self.assertTrue(P.same_path(self.COMPOSED, self.DECOMPOSED, 'darwin'))
+        self.assertTrue(P.same_path(self.COMPOSED.upper(), self.DECOMPOSED, 'darwin'))
+        self.assertFalse(P.same_path(self.COMPOSED, '/Volumes/Data/Universita', 'darwin'))
+        self.assertFalse(P.same_path(self.COMPOSED, self.DECOMPOSED, 'linux'))     # two folders on Linux
+
+    def test_accented_current_folder_is_not_mistaken_for_the_last_used_project(self):
+        for registered, current in ((self.COMPOSED, self.DECOMPOSED), (self.DECOMPOSED, self.COMPOSED)):
+            reg = P.Registry('darwin')
+            reg.add('alpha', '/data/alpha', registered)
+            reg.add('beta', '/data/beta')
+            reg.mark_used('beta', T0)
+            c = P.choose_project(reg, cwd=current + '/src')
+            self.assertEqual((c.source, c.name), (P.FROM_CURRENT_FOLDER, 'alpha'))
+
+    def test_accented_instance_folder_cannot_be_registered_twice(self):
+        reg = P.Registry('darwin')
+        reg.add('alpha', self.COMPOSED)
+        self.assertEqual(reg.find_instance(self.DECOMPOSED).name, 'alpha')
+        with self.assertRaises(P.ProjectExists):
+            reg.add('beta', self.DECOMPOSED)
+
+
 class PathHelpers(unittest.TestCase):
+    def test_windows_letters_are_compared_one_by_one(self):
+        self.assertTrue(P.same_path('C:/Citt\u00e0', 'c:/CITT\u00c0', 'win32'))
+        self.assertFalse(P.same_path('C:/stra\u00dfe', 'C:/strasse', 'win32'))      # two folders on NTFS
+
     def test_inside_and_same(self):
         self.assertTrue(P.inside('/a/b/c', '/a/b', 'linux'))
         self.assertTrue(P.inside('/a/b', '/a/b/', 'linux'))

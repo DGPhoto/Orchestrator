@@ -22,6 +22,7 @@ import os
 import posixpath
 import sys
 import time
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -75,7 +76,11 @@ class UnknownProject(ProjectsError, KeyError):
 
 
 class RegistryDamaged(ProjectsError):
-    pass
+    """The file cannot be read as a registry. ``repair_registry`` can continue from the last good copy."""
+
+
+class RegistryTooNew(ProjectsError):
+    """A newer version wrote the file. It is not damaged: update, never repair (not a RegistryDamaged)."""
 
 
 class RegistryBusy(ProjectsError):
@@ -198,11 +203,17 @@ def suggest_name(text, taken=()):
 
 # --------------------------------------------------------------------------- paths
 
+def _windows_upper(text):
+    # One character at a time, as Windows does: "ß" stays as it is ("SS" would be another folder).
+    return ''.join(c.upper() if len(c.upper()) == 1 else c for c in text)
+
+
 def path_key(value, platform=None):
     """Normalised form of an absolute path for comparison, without touching the disk.
 
     Windows: ``/`` and ``\\`` are the same, letter case does not count, ``\\\\?\\`` prefixes are removed.
-    macOS: letter case does not count (the default disk format). Linux: compared as written.
+    macOS: letter case does not count (the default disk format), and an accented letter is the same whether
+    it is stored as one character or as a letter plus an accent. Linux: compared as written.
     ``.`` and ``..`` are resolved as text in every case. Returns a tuple of path parts.
     """
     text = os.fspath(value)
@@ -212,11 +223,11 @@ def path_key(value, platform=None):
             text = '\\\\' + text[8:]
         elif text[:4] in ('\\\\?\\', '\\\\.\\'):
             text = text[4:]
-        text = ntpath.normpath(text).casefold()
+        text = _windows_upper(ntpath.normpath(text))
         return PureWindowsPath(text).parts
     text = posixpath.normpath(text)
     if _platform(platform) == 'darwin':
-        text = text.casefold()
+        text = unicodedata.normalize('NFD', unicodedata.normalize('NFD', text).casefold())
     return PurePosixPath(text).parts
 
 
@@ -338,7 +349,8 @@ class Registry:
 
     @classmethod
     def from_dict(cls, data, platform=None, where='the list of projects'):
-        """Read the current format strictly: anything unexpected is ``RegistryDamaged``, never dropped."""
+        """Read the current format strictly: anything unexpected is ``RegistryDamaged``, never dropped.
+        A format version above ``FORMAT_VERSION`` is ``RegistryTooNew``."""
         def damaged(why):
             return RegistryDamaged(f'{where} is damaged ({why}).')
 
@@ -348,8 +360,8 @@ class Registry:
         if not isinstance(version, int) or isinstance(version, bool):
             raise damaged('no format version')
         if version > FORMAT_VERSION:
-            raise RegistryDamaged(f'{where} was written by a newer version of Orkestrator. '
-                                  'Update Orkestrator to use it.')
+            raise RegistryTooNew(f'{where} was written by a newer version of Orkestrator. '
+                                 'Update Orkestrator to use it. Nothing was changed.')
         reg = cls(platform)
         items = data.get('projects')
         if not isinstance(items, dict):
@@ -446,8 +458,10 @@ def load_registry(path, platform=None, legacy_settings=None, home=None):
     - Missing file: empty registry, or the conversion of the V03 settings file ``legacy_settings``
       (``converted_from`` is then that file; nothing is written: the next save stores the new format).
     - A file in the V03 format: converted the same way.
-    - Damaged file (not JSON, wrong structure, newer version): ``RegistryDamaged`` with a clear
-      sentence. The file is never changed or removed by reading.
+    - Damaged file (not JSON, wrong structure): ``RegistryDamaged`` with a clear sentence.
+    - File written by a newer version: ``RegistryTooNew``.
+
+    The file is never changed or removed by reading.
     """
     path = Path(path)
     try:
@@ -472,6 +486,18 @@ def load_registry(path, platform=None, legacy_settings=None, home=None):
         raise RegistryDamaged(f'{error}{_damaged_help(path)}') from None
 
 
+def _replace(src, dst, attempts=5):
+    """``os.replace``, tried again shortly: on Windows it fails while a reader has the file open
+    (same rule as ``util.write_json``)."""
+    for i in range(attempts):
+        try:
+            return os.replace(src, dst)
+        except OSError:
+            if i == attempts - 1:
+                raise
+            time.sleep(0.05 * (i + 1))
+
+
 def _write_bytes_atomic(path, data):
     path = Path(path)
     tmp = path.with_name(path.name + f'.{os.getpid()}.tmp')
@@ -480,7 +506,7 @@ def _write_bytes_atomic(path, data):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _replace(tmp, path)
     finally:
         try:
             tmp.unlink(missing_ok=True)
@@ -491,7 +517,8 @@ def _write_bytes_atomic(path, data):
 def save_registry(path, registry):
     """Write the registry atomically, keeping the previous good file as ``<file>.bak``.
 
-    A damaged file in place is never overwritten: ``RegistryDamaged`` is raised (see ``repair_registry``).
+    A file in place that is damaged or written by a newer version is never overwritten:
+    ``RegistryDamaged`` (see ``repair_registry``) or ``RegistryTooNew`` is raised.
     """
     path = Path(path)
     try:
@@ -533,6 +560,10 @@ def repair_registry(path, now, platform=None, wait=10.0, clock=time.monotonic, s
     it is valid, otherwise an empty registry. Returns ``(registry, kept_file)``; ``kept_file`` is None
     when the file was not damaged (nothing is done then). Works under the same lock as
     ``update_registry`` (do not call it from inside ``change``).
+
+    ``RegistryTooNew`` is raised, and nothing is changed, if a newer version wrote the registry, or if
+    the registry is damaged and a newer version wrote the backup (updating recovers those projects;
+    continuing with an empty registry would hide them).
     """
     path = Path(path)
     try:
@@ -546,6 +577,11 @@ def repair_registry(path, now, platform=None, wait=10.0, clock=time.monotonic, s
             pass
         try:
             registry = _parse(_read_text(backup_path(path)), platform, 'The backup copy')
+        except RegistryTooNew:
+            raise RegistryTooNew(
+                f'The list of projects {path} is damaged, and its backup copy {backup_path(path)} was written '
+                'by a newer version of Orkestrator. Update Orkestrator to recover your projects. '
+                'Nothing was changed.') from None
         except (FileNotFoundError, ValueError, RegistryDamaged):
             registry = Registry(platform)
         kept = path.with_name(f'{path.name}.damaged-{stamp(now)}')

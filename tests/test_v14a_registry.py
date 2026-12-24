@@ -136,12 +136,61 @@ class Damaged(Base):
     def test_newer_version_is_not_read_nor_overwritten(self):
         text = '{"version": 2, "projects": {}}'
         self.write(text)
-        with self.assertRaises(P.RegistryDamaged) as ctx:
+        with self.assertRaises(P.RegistryTooNew) as ctx:
             P.load_registry(self.path, 'linux')
-        self.assertIn('newer version', str(ctx.exception))
-        with self.assertRaises(P.RegistryDamaged):
+        # A healthy file: the only advice is to update.
+        self.assertNotIsInstance(ctx.exception, P.RegistryDamaged)
+        message = str(ctx.exception)
+        self.assertIn('newer version', message)
+        self.assertIn('Update Orkestrator', message)
+        self.assertIn(str(self.path), message)
+        advice = message.replace(str(self.path), '').lower()       # the temporary folder name is random
+        self.assertNotIn('repair', advice)
+        self.assertNotIn('damaged', advice)
+        with self.assertRaises(P.RegistryTooNew):
             P.save_registry(self.path, self.sample())
+        with self.assertRaises(P.RegistryTooNew):
+            P.update_registry(self.path, lambda reg: reg.add('x', '/i/x'), 'linux')
         self.assertEqual(self.path.read_text(encoding='utf-8'), text)
+
+    def files(self):
+        return {p.name: p.read_bytes() for p in self.path.parent.iterdir() if not p.name.endswith('.lock')}
+
+    def test_repair_never_replaces_a_file_of_a_newer_version(self):
+        P.save_registry(self.path, self.sample())
+        P.save_registry(self.path, self.sample())                  # a valid backup exists
+        self.write('{"version": 2, "projects": {"a": {}, "b": {}, "c": {}}}')
+        before = self.files()
+        with self.assertRaises(P.RegistryTooNew) as ctx:
+            P.repair_registry(self.path, T0, 'linux')
+        self.assertNotIn('repair', str(ctx.exception).replace(str(self.path), '').lower())
+        self.assertEqual(self.files(), before)                     # same bytes, no .damaged-* file
+
+    def test_repair_checks_the_version_again_once_it_has_the_lock(self):
+        self.write('{damaged')
+        other = ProcessLock(self.path.parent / 'projects.json.lock')
+        self.assertTrue(other.try_acquire())
+        self.addCleanup(other.release)
+        newer = b'{"version": 2, "projects": {}}'
+
+        def newer_program_writes(seconds):
+            self.path.write_bytes(newer)
+            other.release()
+
+        with self.assertRaises(P.RegistryTooNew):
+            P.repair_registry(self.path, T0, 'linux', wait=1.0, clock=lambda: 0.0, sleep=newer_program_writes)
+        self.assertEqual(self.files(), {'projects.json': newer})
+
+    def test_repair_with_a_backup_of_a_newer_version_changes_nothing(self):
+        # Starting from an empty registry would hide the projects that updating can recover.
+        self.write('{damaged')
+        P.backup_path(self.path).write_text('{"version": 2, "projects": {"a": {}}}', encoding='utf-8')
+        before = self.files()
+        with self.assertRaises(P.RegistryTooNew) as ctx:
+            P.repair_registry(self.path, T0, 'linux')
+        self.assertIn(str(P.backup_path(self.path)), str(ctx.exception))
+        self.assertIn('Update Orkestrator', str(ctx.exception))
+        self.assertEqual(self.files(), before)
 
     def test_saving_never_replaces_a_damaged_file(self):
         self.write('{broken')
@@ -244,6 +293,23 @@ class Damaged(Base):
         reg, kept = P.repair_registry(self.path, T0, 'linux')
         self.assertIsNone(kept)
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_backup_briefly_open_in_another_program_does_not_stop_the_save(self):
+        P.save_registry(self.path, self.sample())
+        good = self.path.read_bytes()
+        real_replace, failures = os.replace, []
+
+        def busy_twice(src, dst):
+            if Path(dst) == P.backup_path(self.path) and len(failures) < 2:
+                failures.append(dst)
+                raise PermissionError(13, 'in use')
+            return real_replace(src, dst)
+
+        with patch('orchestrator.core.projects.os.replace', side_effect=busy_twice), \
+                patch('orchestrator.core.projects.time.sleep'):
+            P.save_registry(self.path, self.sample())
+        self.assertEqual(len(failures), 2)
+        self.assertEqual(P.backup_path(self.path).read_bytes(), good)
 
     def test_failed_write_leaves_the_old_file_whole(self):
         P.save_registry(self.path, self.sample())
