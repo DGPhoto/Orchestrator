@@ -1257,7 +1257,8 @@ class Service:
                       event='stop_requested')
 
     def process_control(self, only_stop=False):
-        self._held = set()
+        if not only_stop:  # la sola lettura degli arresti non libera i task trattenuti in questo giro
+            self._held = set()
         inbox = self.instance / 'control' / 'inbox'
         if not inbox.exists():
             return
