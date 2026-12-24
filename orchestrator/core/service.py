@@ -13,6 +13,7 @@ import threading
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from ..adapters import make_adapter
 from ..adapters.provider_limits import describe
@@ -21,8 +22,8 @@ from .eventlog import EventLog, read_events
 from .gitops import StopRequested
 from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
-from .plan import (ancestors, autonomy_role, compare_revisions, delta, plan_hash, plan_text, priority_rank,
-                   task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
+from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
+                   priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
 from .questions import OPEN, Questions
 from .procs import (ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
 from .reports import dashboard_html, progress_md, write_tolerant
@@ -71,31 +72,27 @@ class Job:
     extra: dict = field(default_factory=dict)
 
 
+class Hold(NamedTuple):
+    """Why the scheduler does not start a task now.
+
+    ``message`` (plain English, for the user) only when the task is ready and something else holds it:
+    a conflict or a limit. Dependencies, approvals and questions are shown in their own place."""
+    kind: str
+    text: str
+    message: str = None
+    delay: dict = None
+
+
 class Service:
     def __init__(self, instance, clock=None, inline=False, echo=True):
         self.instance = Path(instance).resolve()
         self.clock = clock or Clock()
-        self.config = load_config(self.instance)
-        self._checked_source = self.config.source
-        self._read_error = None
-        lc = self.config.data['logging']
-        self.log = EventLog(self.instance / 'logs', self.config.project_id, self.clock, lc.get('max_bytes'),
-                            lc.get('keep_archives'), lc.get('level', 'INFO'), echo)
-        self.store = Store(self.instance)
-        self.services = Services(self.store, self.clock, self.log)
-        self.questions = Questions(self.instance, self.clock, self.config.project_id)
-        self.pipeline = Pipeline(self)
-        self.storage = Storage(self)  # V05: inattivo senza `storage` in project.json
+        self.echo = echo
+        self._load()  # provvisorio: `acquire` rilegge tutto con il lock in mano
         self.inline = inline
         self.jobs = {}
         self.lock = threading.RLock()
         self.cancel_all = threading.Event()
-        self.svc = self.store.service()
-        self.svc.pop('config_reload_pending', None)
-        self.svc['project_name'] = self.config.project_name
-        self.publish_identity()
-        self.plan = self.store.get('plan/current.json', None)
-        self._adapters = {}
         self._last_report = 0.0
         self._last_tick = None
         self.stopping = False
@@ -108,6 +105,33 @@ class Service:
         self._process_holds = {}
         self._redevelop_skipped = set()
         self._unknown_processes = []
+
+    def _load(self):
+        """Settings and saved state, as they are on disk now.
+
+        What is read without `instance.lock` can belong to a project that is being replaced (V34), so
+        `acquire` calls this again: nothing read before the lock is written or used to decide."""
+        config = load_config(self.instance)
+        lc = config.data['logging']
+        log = EventLog(self.instance / 'logs', config.project_id, self.clock, lc.get('max_bytes'),
+                       lc.get('keep_archives'), lc.get('level', 'INFO'), self.echo)
+        store = Store(self.instance)
+        services = Services(store, self.clock, log)
+        questions = Questions(self.instance, self.clock, config.project_id)
+        svc = store.service()
+        plan = store.get('plan/current.json', None)
+        # Everything was readable: replace the old values all together.
+        self.config, self._checked_source, self._read_error = config, config.source, None
+        self.log, self.store, self.services, self.questions = log, store, services, questions
+        self.svc, self.plan, self._adapters = svc, plan, {}
+        self.pipeline = Pipeline(self)
+        # V05: inattivo senza `storage` in project.json. The way to find Google Drive belongs to this
+        # computer, not to the project: a second read keeps it.
+        self.storage = Storage(self, getattr(getattr(self, 'storage', None), 'detector', None))
+        self.svc.pop('config_reload_pending', None)
+        self.svc.pop('waiting_tasks', None)
+        self.svc['project_name'] = self.config.project_name
+        self.publish_identity()
 
     def publish_identity(self):
         """Default identity of the settings in use: the CLI signs stop/pause/resume with it when
@@ -322,7 +346,8 @@ class Service:
         self._last_report = 0.0
 
     def check_plan(self, new_plan):
-        errors, warnings = validate_plan(new_plan, self.config, self.config.data['workers']['development'])
+        errors, warnings = validate_plan(new_plan, self.config, self.config.data['workers']['development'],
+                                         previous=self.plan)
         if self.plan:
             done = [tid for tid, s in self.store.tasks().items() if s.get('status') == DONE]
             errors += compare_revisions(self.plan, new_plan, done)
@@ -362,9 +387,20 @@ class Service:
 
         Con il lock in mano, un RUNNING.lock rimasto da un crash o da un riavvio è per definizione
         residuo (niente controlli sui PID, che Windows riutilizza). I processi degli agenti ancora vivi
-        di una sessione precedente bloccano solo il loro task (recover)."""
+        di una sessione precedente bloccano solo il loro task (recover).
+
+        Impostazioni e stato si rileggono con il lock in mano: quelli letti prima possono essere di un
+        progetto sostituito nel frattempo (V34)."""
         if not self._plock.try_acquire():
             raise InstanceBusy('Istanza già in esecuzione (lock del sistema operativo occupato)')
+        try:
+            self._load()
+        except (ConfigError, ValueError, TypeError, KeyError) as ex:
+            self._plock.release()
+            raise StartupRefused(f'Configurazione o stato non leggibile: {ex}') from ex
+        except BaseException:
+            self._plock.release()
+            raise
         lock = self.instance / 'RUNNING.lock'
         if lock.exists():
             try:
@@ -446,21 +482,25 @@ class Service:
             self.save_svc()
 
     def process_conflict(self, task):
+        return self.process_blocker(task) is not None
+
+    def process_blocker(self, task):
+        """Task (anche lo stesso) i cui processi residui impediscono di avviare `task`, o None."""
         if task['id'] in self._process_holds:
-            return True
+            return task['id']
         for tid, recs in self._process_holds.items():
             other = self.task(tid)
             if not other or other['repository'] != task['repository']:
                 continue
             if task_conflicts(task, other):
-                return True
+                return tid
             # A residual on an integration/reports clone can affect all tasks
             # in the repository. Unknown legacy cwd is treated conservatively.
             root = self.pipeline.task_dir(tid).resolve()
             for rec in recs:
                 if not rec.get('cwd') or not Path(rec['cwd']).resolve().is_relative_to(root):
-                    return True
-        return False
+                    return tid
+        return None
 
     def replay_answer(self):
         if self.svc.get('answer_journal_error') or self._unknown_processes:
@@ -480,8 +520,12 @@ class Service:
 
     def start(self, approve_plan_by=None, recover_only=False, managed_token=None):
         """Avvio del servizio. Il primo piano si installa solo con l'approvazione esplicita di un responsabile."""
+        seen = self.config.source
         self.acquire()
         try:
+            if approve_plan_by and self.config.source != seen:
+                # The approval was given for the project as it was before the lock.
+                raise StartupRefused('The project changed while it was starting. Check the plan, then run start again.')
             if managed_token:
                 from .managed import preflight
                 if approve_plan_by or recover_only or not preflight(self, managed_token):
@@ -580,6 +624,9 @@ class Service:
                 job.thread.join()
         self.reap()
         self.drain_accounting()
+        # A stopped engine holds nothing back: the lines about waiting tasks would no longer be true.
+        self.svc.pop('waiting_tasks', None)
+        self.svc['status_reason'] = (self.svc.get('status_reason') or '').split('\n', 1)[0]
         self.svc.update(status=SVC_STOPPED, stopped_by_operator=bool(self.svc.get('stop_requested')), stopped_at=self.clock.now())
         self.save_svc()
         self.heartbeat()
@@ -719,6 +766,11 @@ class Service:
 
     def budget_reason(self, step):
         """Limite raggiunto per un passo che consuma agenti (None se si può procedere)."""
+        found = self._budget(step)
+        return found[0] if found else None
+
+    def _budget(self, step):
+        """(testo, frase inglese per l'utente) del limite raggiunto, o None."""
         if step not in AGENT_STEPS:
             return None
         lim = self.limits()
@@ -726,16 +778,19 @@ class Service:
         c = self.svc.get('counters', {})
         scope = w if lim.get('window_hours') else c
         if lim.get('development_hours') is not None and step == STEP_DEVELOP and scope.get('development_seconds', 0) >= lim['development_hours'] * 3600:
-            return f"tempo di sviluppo {lim['development_hours']} h raggiunto"
+            return (f"tempo di sviluppo {lim['development_hours']} h raggiunto",
+                    f"the development time limit of {lim['development_hours']} h is reached")
         if lim.get('reviews') is not None and step == STEP_REVIEW and scope.get('reviews', 0) + sum(j.step == STEP_REVIEW for j in self.jobs.values()) >= lim['reviews']:
-            return f"limite di {lim['reviews']} review raggiunto"
+            return f"limite di {lim['reviews']} review raggiunto", f"the limit of {lim['reviews']} reviews is reached"
         sessions = scope.get('sessions', 0) if scope is w else sum((c.get('sessions') or {}).values())
         if lim.get('agent_sessions') is not None and sessions + sum(j.step in AGENT_STEPS for j in self.jobs.values()) >= lim['agent_sessions']:
-            return f"limite di {lim['agent_sessions']} sessioni raggiunto"
+            return (f"limite di {lim['agent_sessions']} sessioni raggiunto",
+                    f"the limit of {lim['agent_sessions']} AI sessions is reached")
         if lim.get('cost_usd') is not None and scope.get('cost_usd', 0.0) >= lim['cost_usd']:
-            return f"limite di spesa {lim['cost_usd']} USD raggiunto"
+            return f"limite di spesa {lim['cost_usd']} USD raggiunto", f"the spending limit of {lim['cost_usd']} USD is reached"
         if lim.get('session_wall_hours') is not None and self.clock.now() - self.svc.get('started', self.clock.now()) >= lim['session_wall_hours'] * 3600:
-            return f"durata massima della sessione {lim['session_wall_hours']} h raggiunta"
+            return (f"durata massima della sessione {lim['session_wall_hours']} h raggiunta",
+                    f"the engine has run for the {lim['session_wall_hours']} h allowed")
         return None
 
     def quarantined(self, rid, branch):
@@ -743,7 +798,12 @@ class Service:
 
     def deps_state(self, task, states, probe=True):
         """(soddisfatte, motivo). Il codice delle dipendenze deve essere nella base del task."""
-        reasons = []
+        kind, why = self._deps(task, states, probe)
+        return kind is None, why
+
+    def _deps(self, task, states, probe):
+        """(None | 'dep' | 'unchecked', motivo). 'unchecked': dipendenze completate, base non ancora verificata."""
+        reasons, unchecked = [], None
         for d in task.get('depends_on', []):
             if d in self._process_holds:
                 reasons.append(f'{d}: processi da riconciliare')
@@ -763,15 +823,18 @@ class Service:
             key = (task['repository'], task['integration_branch'], sha)
             if key not in self._branch_cache:
                 if not probe:
-                    return False, f'verifica della base di {d} in attesa dello scheduler'
+                    unchecked = unchecked or f'verifica della base di {d} in attesa dello scheduler'
+                    continue
                 try:
                     self._branch_cache[key] = bool(sha) and self.pipeline.contains(task['repository'], task['integration_branch'], sha)
                 except Exception as ex:
                     self.log.debug('SCHEDULER', f"{task['id']}: verifica della base non riuscita ({ex})", task=task['id'])
-                    return False, f'verifica della base di {d} non riuscita'
+                    return 'dep', f'verifica della base di {d} non riuscita'
             if not self._branch_cache[key]:
                 reasons.append(f"codice di {d} ({(sha or '-')[:12]}) assente da {task['integration_branch']}")
-        return (not reasons), '; '.join(reasons)
+        if reasons:
+            return 'dep', '; '.join(reasons)
+        return ('unchecked', unchecked) if unchecked else (None, '')
 
     def display_status(self, task, states):
         """Stato leggibile e motivo per ogni task, anche non avviato."""
@@ -808,69 +871,92 @@ class Service:
             return READY, f"prossimo passo: {s.get('step')}"
         return READY, 'eseguibile'
 
-    def dispatch(self):
-        states = self.store.tasks()
-        self._branch_cache = {}
-        plan_tasks = [t for t in self.tasks() if t.get('status', 'approved') == 'approved']
-        anc = ancestors(self.plan) if self.plan else {}
+    def _parked(self, task):
+        """Not approved to run (suspended, back to a proposal, no longer in the plan): no new step will
+        start, so only a step still running counts for the other tasks."""
+        return task is None or (task['id'] not in self.jobs and task.get('status', 'approved') != 'approved')
+
+    def candidates(self, states):
+        """Task avviabili per stato proprio, nell'ordine dello scheduler: [(tid, task, stato, passo)]."""
         order = self.config.data['scheduling']['step_order']
         cands = []
-        for task in plan_tasks:
+        for task in self.tasks():
             tid = task['id']
-            if tid in self.jobs or tid in self._held:
+            if task.get('status', 'approved') != 'approved' or tid in self.jobs or tid in self._held:
                 continue
             s = states.get(tid)
-            # Il passo proprietario deve prima riconciliare il journal Git.
             if s and s.get('redevelop_pending') and not self._git_pending(s):
-                result = self.cmd_redevelop(tid, s['redevelop_pending']['reason'])
-                if not result['ok']:
-                    if tid not in self._redevelop_skipped:
-                        self.log.warn('TASK', f"{tid}: redevelop in attesa, {result['error']}",
-                                      task=tid, event='redevelop_skipped')
-                        self._redevelop_skipped.add(tid)
-                    continue
-                s = states[tid] = self.store.task(tid)
+                continue
             if s and s.get('status') in (DONE, BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED):
                 continue
             if any(q.get('task') == tid for q in self.questions.items(OPEN)) and s and s.get('status') != READY:
                 continue
             step = s['step'] if s else STEP_DEVELOP
             started = bool(s and s.get('started'))
-            cands.append((order.index(step) if step in order else 9, priority_rank(self.plan, task), 0 if started else 1, tid, task, s, step))
-        cands.sort(key=lambda x: x[:4])
+            cands.append(((order.index(step) if step in order else 9, priority_rank(self.plan, task), 0 if started else 1, tid),
+                          task, s, step))
+        cands.sort(key=lambda x: x[0])
+        return [(key[-1], task, s, step) for key, task, s, step in cands]
+
+    def selection(self, states, probe=True):
+        """The one place that decides what can start now: (tid, task, state, step, Hold or None), in order.
+
+        `dispatch` starts the tasks without a Hold while it iterates, so each decision sees the steps just
+        started. Status and progress read the same decisions with ``probe=False``: no Git, no AI service."""
+        anc = ancestors(self.plan) if self.plan else {}
         workers = self.config.data['workers']
-        running_steps = [j.step for j in self.jobs.values()]
-        for _, _, _, tid, task, s, step in cands:
+        for tid, task, s, step in self.candidates(states):
             if self.stopping:
-                break
-            reason = self.blocking_reason(task, s, step, states, anc, running_steps, workers)
-            if reason:
-                kind, text = reason
-                if kind in (WAITING_SERVICE, WAITING_BUDGET) and (not s or s.get('status') != kind or s.get('waiting_reason') != text):
-                    s = s or new_task_state(tid)
-                    s.update(status=kind, waiting_reason=text)
-                    self.store.save_task(s)
+                return
+            running_steps = [j.step for j in self.jobs.values()]
+            hold = (self.blocking_reason(task, s, step, states, anc, running_steps, workers, probe)
+                    or self.quota_hold(s, step, probe))
+            yield tid, task, s, step, hold
+
+    def waiting_tasks(self, states=None):
+        """{task: 'waits ...'} for the ready tasks held by a conflict or by a limit, in scheduler order.
+        Empty when the engine starts nothing for another reason (pause, protection, stop)."""
+        if (self.stopping or self.svc.get('status') == SVC_STOPPED or self.svc.get('paused') or self.svc.get('safe_mode')
+                or self.svc.get('answer_journal_error') or self._unknown_processes):
+            return {}
+        states = self.store.tasks() if states is None else states
+        return {tid: hold.message for tid, _, _, _, hold in self.selection(states, probe=False)
+                if hold and hold.message}
+
+    def _apply_redevelops(self, states):
+        for task in self.tasks():
+            tid = task['id']
+            if task.get('status', 'approved') != 'approved' or tid in self.jobs or tid in self._held:
                 continue
-            if step == STEP_DEVELOP and (s or {}).get('protocol_recovery') is None:
-                agent = self.config.role_agent(AGENT_STEPS[step])
-                minimum = (self.config.agents[agent].get('quota') or {}).get('min_remaining_percent')
-                if minimum:
-                    now = self.clock.now()
-                    delay = (s or {}).get('development_wait') or {}
-                    if (delay.get('agent') != agent or delay.get('minimum') != minimum
-                            or delay.get('next_attempt', 0) <= now):
-                        wait = self.adapter(agent).development_wait(now)
-                        delay = None
-                        if wait:
-                            delay = dict(agent=agent, minimum=minimum, next_attempt=float(wait.reset_at) + 60,
-                                         detail=f'{agent} {wait.detail} · {describe(wait.reset_at.windows)}')
-                    if delay:
-                        text = f"{delay['detail']} · prossimo tentativo {iso(delay['next_attempt'])}"
-                        if not s or s.get('waiting_reason') != text or s.get('status') != WAITING_SERVICE:
-                            s = s or new_task_state(tid)
-                            s.update(status=WAITING_SERVICE, waiting_reason=text, development_wait=delay)
-                            self.store.save_task(s)
-                        continue
+            s = states.get(tid)
+            # Il passo proprietario deve prima riconciliare il journal Git.
+            if s and s.get('redevelop_pending') and not self._git_pending(s):
+                result = self.cmd_redevelop(tid, s['redevelop_pending']['reason'])
+                if result['ok']:
+                    states[tid] = self.store.task(tid)
+                elif tid not in self._redevelop_skipped:
+                    self.log.warn('TASK', f"{tid}: redevelop in attesa, {result['error']}",
+                                  task=tid, event='redevelop_skipped')
+                    self._redevelop_skipped.add(tid)
+
+    def dispatch(self):
+        states = self.store.tasks()
+        self._branch_cache = {}
+        self._apply_redevelops(states)
+        for tid, task, s, step, hold in self.selection(states):
+            if hold:
+                if hold.kind == WAITING_BUDGET and self.svc.get('budget_notified') != hold.text:
+                    self.svc['budget_notified'] = hold.text
+                    self.log.warn('BUDGET', f'Limite autorizzato raggiunto: {hold.text}; operazioni sospese in attesa', event='budget_reached')
+                    self.notify('budget', f'budget:{hold.text}', f'Limite raggiunto: {hold.text}. Operazioni degli agenti sospese, servizio attivo.')
+                if hold.kind in (WAITING_SERVICE, WAITING_BUDGET) and (not s or s.get('status') != hold.kind or s.get('waiting_reason') != hold.text):
+                    s = s or new_task_state(tid)
+                    s.update(status=hold.kind, waiting_reason=hold.text)
+                    if hold.delay:
+                        s['development_wait'] = hold.delay
+                    self.store.save_task(s)
+                    states[tid] = s
+                continue
             if s is None:
                 s = new_task_state(tid)
                 self.log.info('SCHEDULER', f"{tid}: selezionato ({task.get('priority')}, {task.get('stream')}): dipendenze soddisfatte, nessun conflitto",
@@ -878,84 +964,139 @@ class Service:
             elif s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
                 self.log.info('SCHEDULER', f'{tid}: ripresa automatica ({step})', task=tid, event='resumed')
             self.launch(task, s, step)
-            running_steps.append(step)
             states[tid] = s
 
-    def blocking_reason(self, task, s, step, states, anc, running_steps, workers):
+    def quota_hold(self, s, step, probe=True):
+        """Hold while the coder has less than `min_remaining_percent` left.
+        ``probe=False``: only a wait already recorded, no question to the AI service."""
+        if step != STEP_DEVELOP or (s or {}).get('protocol_recovery') is not None:
+            return None
+        agent = self.config.role_agent(AGENT_STEPS[step])
+        minimum = (self.config.agents[agent].get('quota') or {}).get('min_remaining_percent')
+        if not minimum:
+            return None
+        now = self.clock.now()
+        delay = (s or {}).get('development_wait') or {}
+        if (delay.get('agent') != agent or delay.get('minimum') != minimum
+                or delay.get('next_attempt', 0) <= now):
+            wait = self.adapter(agent).development_wait(now) if probe else None
+            delay = None
+            if wait:
+                delay = dict(agent=agent, minimum=minimum, next_attempt=float(wait.reset_at) + 60,
+                             detail=f'{agent} {wait.detail} · {describe(wait.reset_at.windows)}')
+        if not delay:
+            return None
+        when = iso(delay['next_attempt'])
+        return Hold(WAITING_SERVICE, f"{delay['detail']} · prossimo tentativo {when}",
+                    f'waits: {agent} is close to its usage limit; next attempt at {when}', delay)
+
+    def _step_lane(self, task, step, running_steps, workers):
+        """Hold se i posti per questo tipo di passo sono occupati."""
+        if step == STEP_DEVELOP:
+            limit = int(workers.get('development', 1))
+            if running_steps.count(step) >= limit:
+                return Hold('busy', 'worker di sviluppo occupati', f'waits for a free development slot (limit: {limit})')
+        elif step == STEP_PUBLISH:
+            limit = int(workers.get('validation', 1))
+            if running_steps.count(step) >= limit:
+                return Hold('busy', 'validazione occupata', f'waits for a free test slot (limit: {limit})')
+        elif step == STEP_INTEGRATE:
+            for j in self.jobs.values():
+                if j.step == step and j.task['repository'] == task['repository']:
+                    return Hold('busy', 'integrazione seriale per repository',
+                                f"waits for {j.tid}: only one task at a time is merged into {task['repository']}")
+        return None
+
+    def _agent_lane(self, agent):
+        """Hold se l'agente ha già tutte le sessioni occupate."""
+        if agent is None:
+            return None
+        limit = int(self.config.agents[agent].get('max_sessions', 1))
+        if sum(j.agent == agent for j in self.jobs.values()) < limit:
+            return None
+        return Hold('busy', f'{agent} occupato', f'waits: {agent} is busy with other tasks (limit: {limit} at a time)')
+
+    def blocking_reason(self, task, s, step, states, anc, running_steps, workers, probe=True):
+        """Hold se il task non può partire ora, altrimenti None. Non modifica nulla."""
         tid = task['id']
         rid, ib = task['repository'], task['integration_branch']
-        if self.process_conflict(task):
-            return ('conflict', 'Processi residui da riconciliare')
+        holder = self.process_blocker(task)
+        if holder is not None:
+            whose = 'an earlier step of this task' if holder == tid else holder
+            return Hold('conflict', 'Processi residui da riconciliare',
+                        f'waits: a process left by {whose} has not ended yet')
         if self.quarantined(rid, ib):
-            return (WAITING_SERVICE, f'branch {ib} in quarantena')
+            return Hold(WAITING_SERVICE, f'branch {ib} in quarantena',
+                        f'waits: branch {ib} must be checked first, see the open questions')
+        role = AGENT_STEPS.get(step)
+        agent = self.config.role_agent(role) if role else None
+        step_lane = self._step_lane(task, step, running_steps, workers)
+        agent_lane = self._agent_lane(agent)
+        unverified = None
         if not (s and s.get('integration_journal')):
             # A dependency Git probe may launch several durably tracked
             # subprocesses. Do not start it simply to learn that no worker
             # can accept this candidate. The cache is still tick-scoped and
             # a real probe is mandatory before dispatch when capacity returns.
-            role = AGENT_STEPS.get(step)
-            agent = self.config.role_agent(role) if role else None
-            lane_full = (
-                (step == STEP_DEVELOP and running_steps.count(step) >= int(workers.get('development', 1)))
-                or (step == STEP_PUBLISH and running_steps.count(step) >= int(workers.get('validation', 1)))
-                or (step == STEP_INTEGRATE and any(j.step == step and j.task['repository'] == rid
-                                                  for j in self.jobs.values()))
-                or (agent is not None and sum(j.agent == agent for j in self.jobs.values())
-                    >= int(self.config.agents[agent].get('max_sessions', 1))))
-            ok, why = self.deps_state(task, states, probe=not lane_full)
-            if not ok:
-                return ('dep', why)
+            lane = agent_lane or step_lane
+            kind, why = self._deps(task, states, probe and not lane)
+            if kind == 'unchecked' and lane:
+                unverified = lane
+            elif kind:
+                return Hold('dep', why)
             if self.missing_approvals(task, 'start'):
-                return ('approval', 'approvazioni mancanti')
+                return Hold('approval', 'approvazioni mancanti')
         if not (s and s.get('started')):
             if any(q.get('task') == tid for q in self.questions.items(OPEN)):
-                return ('question', 'domanda aperta')
+                return Hold('question', 'domanda aperta')
             # limite di candidati in attesa di review quando il reviewer non è disponibile
-            pending_review = {x['id'] for x in states.values() if x.get('step') in (STEP_PUBLISH, STEP_REVIEW) and x.get('status') != DONE}
+            pending_review = {x['id'] for x in states.values() if x.get('step') in (STEP_PUBLISH, STEP_REVIEW)
+                              and x.get('status') not in (DONE, SUSPENDED) and not self._parked(self.task(x['id']))}
             pending_review.update(j.tid for j in self.jobs.values() if j.step in (STEP_DEVELOP, STEP_PUBLISH, STEP_REVIEW))
-            waiting_review = len(pending_review)
-            if waiting_review >= workers.get('max_unreviewed_candidates', 1) and not self.services.usable(self.config.role_agent('reviewer')):
-                return (WAITING_SERVICE, 'troppi candidati in attesa di review')
+            reviewer = self.config.role_agent('reviewer')
+            if (unverified is None and len(pending_review) >= workers.get('max_unreviewed_candidates', 1)
+                    and not self.services.usable(reviewer)):
+                return Hold(WAITING_SERVICE, 'troppi candidati in attesa di review',
+                            f"waits: {', '.join(sorted(pending_review))} must be reviewed first and {reviewer} is not available")
         # conflitti con i task attivi (avviati e non completati), salvo dipendenza esplicita
+        blockers = []
         for other_id, o in states.items():
             if other_id == tid or (not o.get('started') and other_id not in self.jobs) or o.get('status') == DONE:
                 continue
             ot = self.task(other_id)
             if not ot or other_id in anc.get(tid, set()) or tid in anc.get(other_id, set()):
                 continue
+            # A suspended task keeps its work but does not reserve its scope (V34). A process left
+            # by its last step still does: see process_blocker above.
+            if self._parked(ot) or (o.get('status') == SUSPENDED and other_id not in self.jobs):
+                continue
             # Running jobs always reserve their scope. Between previously started idle
             # tasks, choose the scheduler's first candidate, not a mutual deadlock.
             if (other_id in self.jobs or not (s and s.get('started'))) and task_conflicts(task, ot):
-                return ('conflict', f'conflitto con {other_id} attivo: ' + '; '.join(task_conflicts(task, ot)))
+                blockers.append(ot)
+        if blockers:
+            return Hold('conflict',
+                        '; '.join(f"conflitto con {ot['id']} attivo: " + '; '.join(task_conflicts(task, ot)) for ot in blockers),
+                        'waits ' + '; and '.join(f"for {ot['id']}: {conflict_text(task, ot)}" for ot in blockers))
+        if unverified:
+            return unverified
         net = f'network:{rid}'
         if not self.services.usable(net):
-            return (WAITING_SERVICE, f'rete verso {rid} non disponibile')
-        role = AGENT_STEPS.get(step)
+            return Hold(WAITING_SERVICE, f'rete verso {rid} non disponibile', f'waits: the repository {rid} cannot be reached')
         if role:
-            agent = self.config.role_agent(role)
             if not self.services.usable(agent):
-                st = self.services.status(agent)
-                return (WAITING_SERVICE, f'{agent} {st}')
-            busy = sum(1 for j in self.jobs.values() if j.agent == agent)
-            if busy >= int(self.config.agents[agent].get('max_sessions', 1)):
-                return ('busy', f'{agent} occupato')
-            why = self.budget_reason(step)
-            if why:
-                if not self.svc.get('budget_notified') == why:
-                    self.svc['budget_notified'] = why
-                    self.log.warn('BUDGET', f'Limite autorizzato raggiunto: {why}; operazioni sospese in attesa', event='budget_reached')
-                    self.notify('budget', f'budget:{why}', f'Limite raggiunto: {why}. Operazioni degli agenti sospese, servizio attivo.')
-                return (WAITING_BUDGET, why)
-        if step == STEP_DEVELOP and running_steps.count(STEP_DEVELOP) >= int(workers.get('development', 1)):
-            return ('busy', 'worker di sviluppo occupati')
-        if step == STEP_PUBLISH and running_steps.count(STEP_PUBLISH) >= int(workers.get('validation', 1)):
-            return ('busy', 'validazione occupata')
-        if step == STEP_INTEGRATE:
-            for j in self.jobs.values():
-                if j.step == STEP_INTEGRATE and j.task['repository'] == rid:
-                    return ('busy', 'integrazione seriale per repository')
-            if self.missing_approvals(task, 'integrate'):
-                return ('approval', 'approvazioni di integrazione mancanti')
+                limited = self.services.get(agent)['status'] == WAITING_QUOTA
+                return Hold(WAITING_SERVICE, f'{agent} {self.services.status(agent)}',
+                            f'waits: {agent} ' + ('has reached its usage limit' if limited else 'is not available'))
+            if agent_lane:
+                return agent_lane
+            limit = self._budget(step)
+            if limit:
+                return Hold(WAITING_BUDGET, limit[0], f'waits: {limit[1]}')
+        if step_lane:
+            return step_lane
+        if step == STEP_INTEGRATE and self.missing_approvals(task, 'integrate'):
+            return Hold('approval', 'approvazioni di integrazione mancanti')
         return None
 
     # ------------------------------------------------------------------ esecuzione
@@ -1168,12 +1309,21 @@ class Service:
                 elif self.questions.items(OPEN) or any(self.missing_approvals(t, 'start') or ((states.get(t['id']) or {}).get('step') == STEP_INTEGRATE and self.missing_approvals(t, 'integrate')) for t in remaining):
                     st, reason = SVC_WAITING_HUMAN, f'{len(self.questions.items(OPEN))} domande aperte o approvazioni mancanti'
                 else:
-                    st, reason = SVC_IDLE, 'nessuna attività eseguibile al momento'
+                    st, reason = SVC_IDLE, 'no task can start now'
+        waiting = [f'{tid} {why}' for tid, why in self.waiting_tasks().items()]
         self.svc['status'] = st
-        self.svc['status_reason'] = reason
+        self.svc['status_reason'] = '\n  '.join([reason] + waiting)  # `status` prints it: one line per task
+        # An engine that stays idle writes again only when what it waits for has changed.
+        news = st == SVC_IDLE and waiting and waiting != self.svc.get('waiting_tasks')
+        if waiting:
+            self.svc['waiting_tasks'] = waiting
+        else:
+            self.svc.pop('waiting_tasks', None)
         self.svc['degraded'] = degraded
-        if st != prev:
+        if st != prev or news:
             lvl = 'WARN' if st in (SVC_SAFE_MODE, SVC_DEGRADED) else 'INFO'
+            if waiting and st == SVC_IDLE:
+                reason += ': ' + '; '.join(waiting)
             self.log.emit(lvl, 'ORCHESTRATOR', f'Stato: {st}' + (f' ({reason})' if reason else ''), event='status', status=st)
         for sid, s in self.services.data.items():
             alarm_h = (self.config.agents.get(sid, {}).get('quota') or {}).get('alarm_after_hours')
@@ -1223,7 +1373,11 @@ class Service:
     def display(self):
         states = self.store.tasks()
         self._branch_cache = getattr(self, '_branch_cache', {})
-        return states, {t['id']: self.display_status(t, states) for t in self.tasks()}
+        disp = {t['id']: self.display_status(t, states) for t in self.tasks()}
+        for tid, why in self.waiting_tasks(states).items():
+            if disp[tid][0] in (READY, FIXING):
+                disp[tid] = (disp[tid][0], why)
+        return states, disp
 
     def reports(self, force=False):
         every = float(self.config.data['monitoring']['report_every_seconds'])

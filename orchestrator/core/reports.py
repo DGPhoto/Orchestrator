@@ -43,6 +43,9 @@ def progress_md(svc, plan, tstates, display, questions, services, now):
              f"Aggiornato: {iso(now)} · stato orchestratore: **{svc.get('status')}** · piano rev. {(svc.get('plan') or {}).get('rev', '-')}", '']
     if svc.get('config_reload_pending'):
         lines += [svc['config_reload_pending']['message'], '']
+    waiting = svc.get('waiting_tasks') or []  # le decisioni dello scheduler: qui non si ricalcola nulla
+    if waiting:
+        lines += [f'## Ready tasks that cannot start yet: {len(waiting)}', '', *(f'- {w}' for w in waiting), '']
     c = svc.get('counters', {})
     lines += ['## Tempi', '', f"- Sviluppo effettivo: {fmt_hours(c.get('development_seconds'))}",
               f"- Validazione: {fmt_hours(c.get('validation_seconds'))} · review: {fmt_hours(c.get('review_seconds'))} · integrazione: {fmt_hours(c.get('integration_seconds'))}",
@@ -96,13 +99,17 @@ def dashboard_html(svc, plan, tstates, display, questions, services, events, now
                      for k, v in sorted(services.items()))
     ev_rows = ''.join(f"<div class=ev>{e(display_timestamp(r.get('ts')))} {e(r.get('level'))} {e(r.get('task') or r.get('component'))} {e(r.get('message'))}</div>" for r in events)
     c = svc.get('counters', {})
+    reason = (svc.get('status_reason') or '').split('\n', 1)[0]
+    waiting = ''.join(f'<li>{e(w)}</li>' for w in svc.get('waiting_tasks') or [])
+    if waiting:
+        waiting = f'<h2>Ready tasks that cannot start yet</h2><ul>{waiting}</ul>\n'
     return f"""<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="15"><meta name="viewport" content="width=device-width">
 <title>Orchestratore – {e(svc.get('project_name'))}</title>
 <style>body{{font:14px system-ui;margin:1rem;color:#222}}table{{border-collapse:collapse;width:100%}}td,th{{padding:.4rem;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}}th{{background:#f0f0f0}}.ev{{font:12px ui-monospace,monospace;white-space:pre-wrap}}.s{{font-size:1.2rem}}</style>
 <h1>{e(svc.get('project_name'))}</h1>
-<p class=s>Stato: <b>{e(svc.get('status'))}</b> · {e(svc.get('status_reason') or '')} · {e(iso(now))} · heartbeat pid {e(svc.get('pid'))}</p>
+<p class=s>Stato: <b>{e(svc.get('status'))}</b> · {e(reason)} · {e(iso(now))} · heartbeat pid {e(svc.get('pid'))}</p>
 <p>Sviluppo effettivo {fmt_hours(c.get('development_seconds'))} · attesa quote {fmt_hours(c.get('wait_quota_seconds'))} · attesa decisioni {fmt_hours(c.get('wait_human_seconds'))} · review {e(c.get('reviews', 0))}</p>
-<h2>Task</h2><table><tr><th>ID</th><th>Titolo</th><th>Area</th><th>Pr.</th><th>Stato</th><th>Passo</th><th>SHA</th><th>Gate</th><th>Validazione</th><th>Motivo</th></tr>{''.join(rows)}</table>
+{waiting}<h2>Task</h2><table><tr><th>ID</th><th>Titolo</th><th>Area</th><th>Pr.</th><th>Stato</th><th>Passo</th><th>SHA</th><th>Gate</th><th>Validazione</th><th>Motivo</th></tr>{''.join(rows)}</table>
 <h2>Domande aperte</h2><ul>{q_rows}</ul>
 <h2>Servizi</h2><table><tr><th>Servizio</th><th>Stato</th><th>Prossimo tentativo</th><th>Motivo</th></tr>{s_rows}</table>
 <h2>Ultimi eventi</h2>{ev_rows}
