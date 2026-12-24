@@ -27,9 +27,10 @@ from pathlib import Path
 
 from .. import __version__
 from ..core.config import ROOT_FIELD, STRUCTURE_ERRORS, ConfigError, IdentityError, load_config
+from ..core.diskspace import free_bytes
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
-from . import home, platform_open
+from . import doctor, home, platform_open
 from .activity import STARTED, local_time
 from .term import colorize
 
@@ -55,7 +56,7 @@ class System:
     def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
                  open_window=None, pid_alive=None, tz=None, engine=None, stdin=None, open_url=None,
-                 detect_drive=None, cwd=None):
+                 detect_drive=None, cwd=None, disk_free=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -76,6 +77,7 @@ class System:
         self.open_url = open_url or (lambda url: _open_url(url, self.platform, self.env))
         self._detect_drive = detect_drive
         self._cwd = cwd
+        self.disk_free = disk_free or free_bytes
         self.output_closed = False      # nobody reads the output any more (for example: ork status | head -2)
 
     def detect_drive(self):
@@ -853,8 +855,11 @@ def cmd_status(a, ctx):
     instance = find_instance(a, ctx)
     svc = _read(instance / 'state' / 'service.json', {})
     state = engine_state(instance, ctx)
-    if state == 'running' and svc.get('paused'):
-        ctx.write('Orchestrator: running, work is paused (continue with: ork resume)', 'WARN')
+    disk = svc.get('disk_low')
+    disk = f'. {disk["message"]}' if isinstance(disk, dict) and disk.get('message') else ''
+    if state == 'running' and (svc.get('paused') or disk):
+        ctx.write('Orchestrator: running, work is paused'
+                  + (' (continue with: ork resume)' if svc.get('paused') else '') + disk, 'WARN')
     elif state == 'running':
         ctx.write('Orchestrator: running', 'OK')
     elif state == 'starting':
@@ -1006,8 +1011,10 @@ def doctor_checks(ctx, instance=None, project_error=None):
     except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
         yield 'ERROR', f'The project settings have a problem. {settings_problem(ex)}', \
             f'Correct {instance / "project.json"} or create the project again with: ork new-project'
+        yield from doctor.disk_checks(ctx, instance)
         return
     yield 'OK', 'Project settings are valid', None
+    yield from doctor.disk_checks(ctx, instance, cfg.data)
     problem = None if _read(instance / 'state' / 'service.json', {}).get('plan') else plan_problem(instance)
     if problem:
         yield 'ERROR', problem, f'Correct {instance / "plan.json"}, or ask for help.'
@@ -1043,6 +1050,13 @@ def cmd_doctor(a, ctx):
         instance = find_instance(a, ctx)
     except Stop as ex:
         project_error = str(ex).split(' Create one')[0]
+    code = _report_checks(ctx, instance, project_error)
+    if instance is not None:
+        doctor.offer_cleanup(ctx, instance)
+    return code
+
+
+def _report_checks(ctx, instance, project_error):
     errors = warnings = 0
     for level, message, fix in doctor_checks(ctx, instance, project_error):
         ctx.write(f'{level:<6} {message}', level)

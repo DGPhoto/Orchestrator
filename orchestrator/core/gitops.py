@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import re
 import shutil
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 
 from .procs import run_process
@@ -30,7 +31,24 @@ class IntegrityError(OrchestratorError):
 
 NET = re.compile(r'(?i)(could not resolve host|failed to connect|couldn.t connect|connection (?:timed out|reset|refused|was reset)|operation timed out|timed out after|unable to access|early eof|rpc failed|the remote end hung up|ssl_|ssl connect|tls|schannel|gnutls|http/2 stream|returned error: 5\d\d|error: 5\d\d|temporary failure in name resolution|network is unreachable|unexpected disconnect)')
 NET_COMMANDS = ('fetch', 'push', 'clone', 'ls-remote', 'pull')
+# Commands that only read (V43): when they succeed they leave no log file. Anything not listed keeps its log.
+READ_COMMANDS = frozenset((
+    'cat-file', 'diff', 'for-each-ref', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'merge-base', 'rev-list',
+    'rev-parse', 'show', 'show-ref', 'status'))
+READ_FORMS = {'branch': ('--show-current', '--list'), 'remote': ('get-url', '-v'), 'bundle': ('verify', 'list-heads'),
+              'config': ('--get', '--list')}
+OPTIONS_WITH_VALUE = ('-c', '-C', '--git-dir', '--work-tree')
 INCOMPLETE_MARKERS = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer')
+
+
+def read_only(args):
+    """True if ``git *args`` certainly changes nothing in the repository."""
+    args = [str(a) for a in args]
+    while args and args[0].startswith('-'):
+        args = args[2 if args[0] in OPTIONS_WITH_VALUE else 1:]
+    if not args:
+        return False
+    return args[0] in READ_COMMANDS or any(form in args[1:] for form in READ_FORMS.get(args[0], ()))
 
 
 class Perimeter:
@@ -87,8 +105,9 @@ def fingerprint(cwd, paths):
 
 class Git:
     def __init__(self, log_dir, env, network_delays=(), timeout=120, stop_check=None, sleeper=None, hooks_dir=None,
-                 discard_dir=None):
+                 discard_dir=None, logs=None):
         self.log_dir = Path(log_dir)
+        self.logs = logs  # diskspace.GitLogs: keeps the folder of the logs within its limits
         # Nessun hook del repository viene mai eseguito dall'orchestratore: un agente che scrive in
         # .git/hooks non deve poter eseguire codice con i privilegi del motore (review rc1, C1).
         # core.longpaths (V31): without it Git for Windows refuses files whose path is over 260 characters.
@@ -113,6 +132,30 @@ class Git:
                 raise StopRequested('STOP o PAUSA durante attesa di rete')
             (self.sleeper or time.sleep)(min(5, max(0, end - time.monotonic())))
 
+    def _process(self, cwd, pre, args, timeout=None, answers=(0,)):
+        """Run one command. Its two log files stay only if it writes or fails (V43): the engine asks Git
+        something many times a minute. The output of a question is in the result, and in the error message
+        when it is not the expected one. ``answers``: exit codes that are an answer, not a failure."""
+        with self.logs.command() if self.logs else nullcontext():
+            r = run_process(['git', *self.safe, *pre, *args], cwd, self.log_dir, 'git',
+                            timeout=timeout or self.timeout, env=self.env)
+        good = r.returncode in answers and not r.timed_out and not r.cancelled
+        if good and read_only(args):
+            for path in (r.stdout_path, r.stderr_path):
+                try:
+                    Path(path).unlink()
+                except OSError:
+                    pass  # held by another program (Windows): the limit of the folder removes it later
+        else:
+            self.log_kept(r, good)
+        return r
+
+    def log_kept(self, r, good):
+        if self.logs:
+            if not good:
+                self.logs.failed(r.stdout_path)
+            self.logs.prune(self.log_dir)
+
     def run(self, cwd, *args, check=True, identity=None, timeout=None):
         return self._run_result(cwd, *args, check=check, identity=identity, timeout=timeout).stdout.strip()
 
@@ -124,7 +167,7 @@ class Git:
         network = bool(args) and args[0] in NET_COMMANDS
         delays = self.delays if network else ()
         for attempt in range(len(delays) + 1):
-            r = run_process(['git', *self.safe, *pre, *args], cwd, self.log_dir, 'git', timeout=timeout or self.timeout, env=self.env)
+            r = self._process(cwd, pre, args, timeout)
             if r.cancelled:
                 raise StopRequested('STOP durante Git; verificare il journal al riavvio')
             transient = network and r.returncode != 0 and (r.timed_out or bool(NET.search(r.stderr)))
@@ -142,7 +185,8 @@ class Git:
             return r
 
     def rc(self, cwd, *args):
-        r = run_process(['git', *self.safe, *args], cwd, self.log_dir, 'git', timeout=self.timeout, env=self.env)
+        # Exit code 1 of a question means "no" (merge-base --is-ancestor, diff --quiet).
+        r = self._process(cwd, (), args, answers=(0, 1) if read_only(args) else (0,))
         if r.cancelled:
             raise StopRequested('STOP durante Git')
         return -1 if r.timed_out else r.returncode
@@ -159,8 +203,11 @@ class Git:
 
     @staticmethod
     def _evidence(result):
-        return (f'exit={result.returncode}, timeout={result.timed_out}, stdout={result.stdout[-300:]!r}, '
-                f'stderr={result.stderr[-300:]!r}, log={result.stdout_path} / {result.stderr_path}')
+        text = (f'exit={result.returncode}, timeout={result.timed_out}, stdout={result.stdout[-300:]!r}, '
+                f'stderr={result.stderr[-300:]!r}')
+        if Path(result.stdout_path).exists():  # a question that succeeded has no log
+            text += f', log={result.stdout_path} / {result.stderr_path}'
+        return text
 
     def require_branch(self, cwd, branch):
         result = self._run_result(cwd, 'branch', '--show-current', check=False)

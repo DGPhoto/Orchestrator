@@ -178,6 +178,8 @@ def describe(record, tz=None):
             'PAUSED': 'Work is paused.',
             'STOPPED': 'All work has ended. Orchestrator is closing.',
         }.get(data['status'], phrase)
+        if data['status'] == 'PAUSED' and data.get('disk'):
+            phrase += f' {data["disk"]}'
     elif event == 'agent_error':
         kind = re.search(r'non riuscito \((\w+)\)', str(record.get('message') or ''))
         cause = AGENT_FAILURES.get(kind.group(1)) if kind else None

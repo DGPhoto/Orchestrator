@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 
 from ..adapters.protocol import ProtocolError, check_recovered_code
+from .diskspace import DiskFull, GitLogs, full_text, git_limits
 from .gitops import Git, IntegrityError, NetworkUnavailable, Perimeter, fingerprint, git_config_fingerprint
 from .procs import build_env, unique_dir
 from .state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, STEP_DEVELOP, STEP_INTEGRATE,
@@ -135,6 +136,7 @@ class Pipeline:
         self.root = ctx.instance
         self._locks = {}
         self._locks_guard = threading.Lock()
+        self.git_logs = GitLogs(self.root, lambda: git_limits(self.cfg.data))
 
     def clone_lock(self, path):
         # Un clone condiviso (integrazione, report) non è mai usato da due thread insieme (review rc1, H3).
@@ -161,7 +163,7 @@ class Pipeline:
         net = self.cfg.data['network']
         g = Git(self.log_dir(tid, 'git'), build_env(self.cfg.data['env']), net['retry_delays_seconds'],
                 net.get('git_timeout_seconds', 120), stop_check=self.ctx.stop_requested, hooks_dir=self.root / '.nohooks',
-                discard_dir=self.root / 'discarded' / safe_name(tid))
+                discard_dir=self.root / 'discarded' / safe_name(tid), logs=self.git_logs)
 
         def on_retry(cmd, n, total, delay):
             self.ctx.log.warn('GIT', f'Rete non disponibile per git {cmd} (tentativo {n}/{total}); riprovo tra {delay} s',
@@ -1106,13 +1108,17 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             from .procs import run_process
             t['refresh_journal'] = {'prev_head': t['expected_head'], 'merge_with': current, 'started': iso(self.ctx.clock.now())}
             self.ctx.save_task(t)
-            r = run_process(['git', *g.safe, *pre, 'merge', '--no-edit', '--no-ff', current], repo, self.log_dir(tid, 'git'), 'refresh-merge',
-                            env=build_env(self.cfg.data['env']))
+            with self.git_logs.command():
+                r = run_process(['git', *g.safe, *pre, 'merge', '--no-edit', '--no-ff', current], repo, self.log_dir(tid, 'git'), 'refresh-merge',
+                                env=build_env(self.cfg.data['env']))
+            g.log_kept(r, r.returncode == 0)
             if r.cancelled or r.timed_out:
                 raise Interrupted('Refresh interrotto: journal conservato')
             if r.returncode:
                 g.run(repo, 'merge', '--abort', check=False)
                 t.pop('refresh_journal', None)
+                if full_text(r.stderr + r.stdout):
+                    raise DiskFull(f'git merge: disk full; log {r.stderr_path}')
                 raise TaskBlocked('technical', f'Conflitto di integrazione con {ib} ({current[:12]}): log {r.stdout_path}',
                                   {'kind': 'integration_conflict', 'recommendation': 'Risolvere il conflitto con un task dedicato o a mano, poi rispondere alla domanda.'})
             new = g.sha(repo)
