@@ -152,8 +152,57 @@ def task_conflicts(t, u):
     return reasons
 
 
-def validate_plan(plan, config=None, workers=1):
-    """Restituisce (errori, avvisi). Nessuna eccezione: chi chiama decide."""
+def _some(items, limit=3):
+    items = list(dict.fromkeys(items))
+    text = ', '.join(items[:limit])
+    return text + (f' and {len(items) - limit} more' if len(items) > limit else '')
+
+
+def _narrower(a, b):
+    """Of two overlapping patterns, the one that says more precisely where they meet."""
+    pa, pb = _literal_prefix(a), _literal_prefix(b)
+    if (pa == a) != (pb == b):
+        return a if pa == a else b
+    return a if len(pa) >= len(pb) else b
+
+
+def conflict_text(t, u):
+    """Why t and u cannot be active together, in plain English for the user ('' if they can)."""
+    if t.get('repository') != u.get('repository'):
+        return ''
+    parts = []
+    files = [_narrower(a, b) for a in t.get('allowed_paths', []) for b in u.get('allowed_paths', [])
+             if patterns_overlap(a, b)]
+    if files:
+        parts.append('both change ' + _some(files))
+    shared = set(t.get('shared_resources', [])) & set(u.get('shared_resources', []))
+    if shared:
+        parts.append('both use ' + _some(sorted(shared)))
+    return ' and '.join(parts)
+
+
+def concurrent_conflicts(plan):
+    """Pairs of approved tasks that no dependency orders and that cannot be active together.
+
+    {frozenset of the two IDs: (first ID, second ID, reasons)}, in plan order. The plan has no cycles."""
+    anc = ancestors(plan)
+    active = [t for t in plan.get('tasks', []) if t.get('status', 'approved') == 'approved']
+    out = {}
+    for i, t in enumerate(active):
+        for u in active[:i]:
+            if u['id'] in anc[t['id']] or t['id'] in anc[u['id']]:
+                continue
+            reasons = task_conflicts(t, u)
+            if reasons:
+                out[frozenset((u['id'], t['id']))] = (u['id'], t['id'], reasons)
+    return out
+
+
+def validate_plan(plan, config=None, workers=1, previous=None):
+    """Restituisce (errori, avvisi). Nessuna eccezione: chi chiama decide.
+
+    `previous` è la revisione installata: gli avvisi sulle coppie in conflitto compaiono solo per
+    quelle che non lo erano già (senza `previous`, tutte)."""
     errors, warnings = [], []
     if not isinstance(plan, dict):
         return ['il piano deve essere un oggetto JSON'], []
@@ -243,17 +292,11 @@ def validate_plan(plan, config=None, workers=1):
     if errors:
         return errors, warnings
     # conflitti fra task che possono essere attivi insieme
-    anc = ancestors(plan)
-    active = [t for t in tasks if t.get('status', 'approved') == 'approved']
-    for i, t in enumerate(active):
-        for u in active[:i]:
-            if u['id'] in anc[t['id']] or t['id'] in anc[u['id']]:
-                continue
-            reasons = task_conflicts(t, u)
-            if reasons:
-                msg = f"{u['id']} e {t['id']} possono essere attivi insieme: {'; '.join(reasons)}"
-                # Lo scheduler non li avvia mai insieme (controllo dinamico): con un solo worker è un avviso.
-                warnings.append(msg)
+    # Lo scheduler non li avvia mai insieme (controllo dinamico): con un solo worker è un avviso.
+    known = concurrent_conflicts(previous) if previous else {}
+    for pair, (first, second, reasons) in concurrent_conflicts(plan).items():
+        if pair not in known:
+            warnings.append(f"{first} e {second} possono essere attivi insieme: {'; '.join(reasons)}")
     return errors, warnings
 
 
