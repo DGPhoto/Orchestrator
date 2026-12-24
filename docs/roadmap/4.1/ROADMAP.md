@@ -42,10 +42,27 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   nessuna promozione su un nuovo tentativo verde e nessuna quarantena implicita (R05); R17, R13, R14, R16 e una riserva
   statica per le review (R21) anticipati; classificazione C59–C75 della tabella in `02__claude__response.md`.
 
+## Decisioni dell'operatore su R24 e R25 (24/12/2026, su 03/04__claude__proposal e 05__chatgpt__response)
+
+- **D9.** Approvati **R24** (Python incluso) e **R25** (controllo di memoria, CPU e disco) con tutte le modifiche di
+  `05__chatgpt__response.md`:
+  - R24 pilota e R25 minimo (prenotazioni sotto un unico lock, limiti statici, misure, attese visibili) in
+    **tranche A**, insieme a R19, R17, R11 e R18; R19 resta primo anche se firma o build ritardano la distribuzione
+    generale;
+  - motore e interprete aggiornati come **coppia unica** con un puntatore atomico; il ritorno indietro funziona anche
+    con il nuovo interprete guasto; mai ripiego silenzioso sul Python di sistema;
+  - prenotazioni estese alle parti parallele della suite (R04) con riserva statica per review e recuperi (R21);
+    modalità prudente con RAM sconosciuta; registro comune delle prenotazioni separato da V14B;
+  - build esterne verificate (build propria solo dove non bastano), firma Windows e firma/notarizzazione macOS per
+    il rilascio pubblico, Git scaricato alla prima necessità con consenso (R06); supportate solo le combinazioni
+    provate con R17;
+  - stesse misure riusate per la dashboard (R08), la diagnosi dello spazio e le notifiche (R10).
+
 ### Sequenza 4.1 aggiornata
 
 - **A — aggiornamento sicuro e misura:** R19 con le garanzie di D6, R17 (prove native, necessarie per R19), R05,
-  telemetria di R04, limite di spazio R18, checkpoint minimo di R11 come base per il ritorno indietro di R19.
+  telemetria di R04, limite di spazio R18, checkpoint minimo di R11 come base per il ritorno indietro di R19,
+  R24 pilota (Python incluso) e R25 minimo (controllo delle risorse), come da D9.
 - **B — integrazione più rapida:** R04 a gruppi, R13, R14, R16, riserva statica di R21; C61, C62, C64.
 - **C — configurazione sicura:** R06, R07, R03 (contratto delle capacità, anche per il planner esterno).
 - **D — operatività:** R08, R10, R12, R15, R09, resto di R11 e voci C59–C75 classificate 4.1.
