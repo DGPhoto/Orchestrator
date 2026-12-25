@@ -26,7 +26,7 @@ if [ -f "$engine/launchers/python-path" ]; then
 fi
 python=
 old=
-for candidate in "$saved" python3.13 python3.12 python3.11 python3.10 python3 python; do
+for candidate in "$saved" python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 python3 python; do
     [ -n "$candidate" ] || continue
     found=$(command -v "$candidate" 2>/dev/null) || continue
     # On macOS without Apple's developer tools, /usr/bin/python3 only opens an installation window.

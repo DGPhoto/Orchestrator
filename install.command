@@ -23,7 +23,7 @@ export PATH
 
 python=
 old=
-for candidate in python3.13 python3.12 python3.11 python3.10 python3; do
+for candidate in python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
     found=$(command -v "$candidate" 2>/dev/null) || continue
     # On macOS without Apple's developer tools, /usr/bin/python3 only opens an installation window.
     # Only macOS has xcode-select (V31): on Linux /usr/bin/python3 is a normal Python.

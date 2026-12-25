@@ -20,6 +20,8 @@ if not defined PYEXE goto nopython
 %PYEXE% -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
 if errorlevel 1 goto oldpython
 set "PYTHONPATH=%ENGINE%;%PYTHONPATH%"
+rem Output sent to a file or to another program: a character it cannot hold becomes "?" (V47).
+if not defined PYTHONIOENCODING set "PYTHONIOENCODING=:replace"
 %PYEXE% -m orchestrator ork %*
 exit /b %ERRORLEVEL%
 

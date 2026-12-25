@@ -24,8 +24,11 @@ This file must stay readable by old Python versions, so that they can explain th
 a newer Python is needed: no syntax newer than Python 3.7 here.
 """
 import argparse
+import errno
 import hashlib
 import json
+import locale
+import ntpath
 import os
 import re
 import shutil
@@ -47,9 +50,12 @@ PYTHON_FILE = 'launchers/python-path'            # the Python checked by the ins
 # What the installation copies into the engine folder. Anything else there is left alone.
 ENGINE_ITEMS = ('orchestrator', 'supervisor_runtime', 'schemas', 'launchers', 'examples', 'docs',
                 'README.md', 'CHANGELOG.md', 'LICENSE', 'install.py', 'install.cmd', 'install.command')
+# Of docs/, only what helps the person who uses Orchestrator: development documents stay in the release (V47).
+USER_DOCS = ('guide', 'ADAPTERS.md', 'OPERATIONS.md')
 # Copies of launchers/ in the engine folder. A POSIX launcher named "orchestrator" cannot be copied
 # there: the engine package folder has that name. orchestrator.cmd can (see docs/V4-V16.md).
 ROOT_LAUNCHERS = ('ork', 'ork.cmd', 'orchestrator.cmd')
+POSIX_LAUNCHERS = ('ork',)                       # not copied on Windows, where that folder is in PATH (V47)
 EXECUTABLES = ('ork', 'launchers/ork', 'launchers/orchestrator', 'launchers/Orchestrator.command',
                'install.command')
 PROTECTED = ('instances', KEPT)                  # never replaced nor removed
@@ -72,6 +78,15 @@ CLAUDE_DOCS = 'https://docs.claude.com/en/docs/claude-code/setup'
 CODEX_DOCS = 'https://github.com/openai/codex'
 
 
+def decode_output(raw):
+    """Text printed by a program: UTF-8, or the encoding of this computer. Never an error (V47)."""
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        text = raw.decode(locale.getpreferredencoding(False) or 'ascii', 'replace')
+    return text.replace('\r\n', '\n')
+
+
 class Executor:
     """Runs programs on the computer and changes files in the user folders (shell profiles, icons,
     settings). Tests replace it with a recorder."""
@@ -86,9 +101,9 @@ class Executor:
     def capture(self, argv):
         """Run a short check without input. Returns (exit code, output)."""
         try:
-            done = subprocess.run(list(argv), capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                                  timeout=60)
-            return done.returncode, done.stdout
+            done = subprocess.run(list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  stdin=subprocess.DEVNULL, timeout=60)
+            return done.returncode, decode_output(done.stdout)
         except (OSError, subprocess.SubprocessError):
             return 127, ''
 
@@ -138,8 +153,15 @@ class Executor:
             fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755 if executable else 0o644)
         except FileExistsError:
             return False
-        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
-            f.write(text)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+                f.write(text)
+        except OSError:
+            try:
+                os.unlink(str(path))                    # half written by us a moment ago
+            except OSError:
+                pass
+            raise
         return True
 
     def remove_file(self, path):
@@ -252,10 +274,67 @@ class Session:
 
 # --- folders ---------------------------------------------------------------------------------
 
+def _full_folder(value):
+    return bool(value) and (os.path.isabs(value) or re.match(r'^[A-Za-z]:[\\/]', value) is not None)
+
+
+def store_python(c):
+    """Python from the Microsoft Store. Windows keeps what it writes in AppData in a private folder of that
+    Python: other programs (cmd.exe, the icons) never see those files (V47)."""
+    return c.windows and '\\windowsapps\\' in str(c.python or '').replace('/', '\\').lower()
+
+
 def default_target(c):
-    if c.windows:
-        return (c.env.get('SystemDrive') or 'C:') + '\\Orchestrator'
-    return str(c.home / 'Orchestrator')
+    """Windows (V47): a folder of the person. A new folder in C:\\ can be changed by every user of the
+    computer, so it is only the last resort, when Windows does not tell the folders of the person."""
+    if not c.windows:
+        return str(c.home / 'Orchestrator')
+    local, profile = c.env.get('LOCALAPPDATA'), c.env.get('USERPROFILE')
+    if _full_folder(local) and not store_python(c):
+        return str(Path(local) / 'Programs' / 'Orkestrator')
+    if _full_folder(profile):
+        return str(Path(profile) / 'Orkestrator')
+    return legacy_windows_target(c)
+
+
+def legacy_windows_target(c):
+    """The default folder on Windows before V47."""
+    return (c.env.get('SystemDrive') or 'C:') + '\\Orchestrator'
+
+
+def installed_target(c):
+    """The folder of the installation recorded in the settings of this person, if it is still there. Only the
+    settings are trusted: a folder that merely exists in C:\\ may have been made by someone else."""
+    saved = _load_settings(c).get('engine_dir')
+    if isinstance(saved, str) and saved.strip() and read_manifest(_resolve(saved)) is not None:
+        return saved
+    return None
+
+
+def _windows_inside(path, folder):
+    path, folder = (ntpath.normcase(ntpath.normpath(str(p))) for p in (path, folder))
+    return path == folder or path.startswith(folder.rstrip('\\') + '\\')
+
+
+def check_store_python(c, target):
+    if store_python(c) and any(_windows_inside(target, c.env[v]) for v in ('LOCALAPPDATA', 'APPDATA')
+                               if _full_folder(c.env.get(v))):
+        raise Refused('This Python comes from the Microsoft Store. Windows hides the files that it writes in {}, so '
+                      'Orchestrator would not start. Choose a folder outside AppData with --target, for example {}, '
+                      'or install Python from {}. Nothing was changed.'
+                      .format(target, default_target(c), PYTHON_URL))
+
+
+def warn_shared_folder(s, target):
+    """Windows (V47): folders outside the personal ones can usually be changed by the other users."""
+    c = s.c
+    private = [c.env[v] for v in ('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'ProgramFiles', 'ProgramW6432')
+               if _full_folder(c.env.get(v))]
+    if not c.windows or not private or any(_windows_inside(target, p) for p in private):
+        return
+    s.say('Other people who use this computer may be able to change the files in {}. Orchestrator works there, '
+          'but if you share this computer a folder of your own is safer, for example {}.'
+          .format(target, default_target(c)), 'WARN')
 
 
 def _settings_file(c):
@@ -330,9 +409,10 @@ def target_kind(c, target):
     return 'new' if not any(p.name != INSTALL_LOCK for p in target.iterdir()) else 'foreign'
 
 
-def project_folders(c, target):
-    """The projects this installation can know: those in <engine>/instances, the default project of the
-    settings and the project chosen with ORCH_INSTANCE (the variable that ``ork`` also reads)."""
+def project_places(c, target):
+    """Every path of the projects this installation can know: those in <engine>/instances, the default project
+    of the settings and the project chosen with ORCH_INSTANCE (the variable that ``ork`` also reads). The same
+    project can be there twice, through a link and with its real path: ``check_overlap`` needs both."""
     found = []
     instances = target / 'instances'
     if instances.is_dir():
@@ -344,16 +424,32 @@ def project_folders(c, target):
     chosen = c.env.get('ORCH_INSTANCE')
     if chosen and _resolve(chosen).is_dir():
         found.append(_resolve(chosen))
+    return found
+
+
+def project_folders(c, target):
+    """The projects of ``project_places``, each one once."""
     unique = []
-    for folder in found:
-        if folder not in unique:
+    for folder in project_places(c, target):
+        if not any(_same_folder(folder, other) for other in unique):
             unique.append(folder)
     return unique
 
 
+def _same_folder(one, other):
+    """Also through a link, or with capital letters that the disk does not tell apart (V47)."""
+    try:
+        return one == other or os.path.samefile(str(one), str(other))
+    except OSError:
+        return False
+
+
 def project_paths(project):
-    """The project folder and the folder of its files (storage.project_dir), read tolerantly."""
+    """The project folder, as written and without links, and the folder of its files (storage.project_dir),
+    read tolerantly."""
     paths = [project]
+    if _resolve(project) != project:
+        paths.append(_resolve(project))
     try:
         data = json.loads((project / 'project.json').read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
@@ -687,6 +783,20 @@ def python_path_text(c):
     return path
 
 
+def _ignore_in(root):
+    """copytree filter: IGNORE everywhere and, directly in docs/, everything but USER_DOCS (V47)."""
+    def ignore(folder, names):
+        skip = set(IGNORE(folder, names))
+        if root.name == 'docs' and Path(folder) == root:
+            skip |= {n for n in names if n not in USER_DOCS}
+        return skip
+    return ignore
+
+
+def root_launchers(c):
+    return [n for n in ROOT_LAUNCHERS if not (c.windows and n in POSIX_LAUNCHERS)]
+
+
 def stage_engine(c, stage):
     """Copy the engine into the temporary folder ``stage``. Returns the item names."""
     source = c.source
@@ -694,13 +804,13 @@ def stage_engine(c, stage):
     for name in ENGINE_ITEMS:
         src = source / name
         if src.is_dir():
-            shutil.copytree(str(src), str(stage / name), ignore=IGNORE)
+            shutil.copytree(str(src), str(stage / name), ignore=_ignore_in(src))
         elif src.is_file():
             shutil.copy2(str(src), str(stage / name))
         else:
             continue
         items.append(name)
-    for name in ROOT_LAUNCHERS:
+    for name in root_launchers(c):
         src = source / 'launchers' / name
         if src.is_file():
             shutil.copy2(str(src), str(stage / name))
@@ -809,7 +919,16 @@ def refresh_root_launchers(c, target, files, kept):
     """Used when the downloaded folder itself is the engine folder. A file with the name of a launcher that
     the installation did not make (or that was changed) is moved to kept-files first."""
     items = []
-    for name in ROOT_LAUNCHERS:
+    if c.windows:                                       # copied there before V47: removed only if unchanged
+        for name in POSIX_LAUNCHERS:
+            if name in files and _sha256(target / name) == files[name]:
+                (target / name).unlink()
+                del files[name]
+    else:                                               # some programs lose the file mode in a zip (V47)
+        for name in EXECUTABLES:
+            if (target / name).is_file():
+                _make_executable(target / name)
+    for name in root_launchers(c):
         src = target / 'launchers' / name
         if not src.is_file():
             continue
@@ -961,19 +1080,28 @@ def create_shortcuts(s, target, previous):
     fs = c.files
     text = shortcut_text(c, target)
     recorded = shortcut_hashes(previous)
-    made, hashes = [], {}
+    made, earlier, hashes = [], [], {}
     for path in posix_shortcut_paths(c):
-        if path.name == 'orchestrator.desktop' and path.parent.name == 'applications':
-            fs.make_dirs(path.parent)
-        elif not path.parent.is_dir():
-            continue                                  # no Desktop folder: nothing to add there
-        if fs.create_text(path, text, executable=True):
-            pass
-        elif _our_shortcut(c, path, target, recorded.get(str(path))):
-            fs.write_text(path, text, executable=True)
-        else:
-            s.say('{} already exists and was not made by this installation: it was left as it is, '
-                  'so no icon was added there.'.format(path), 'WARN')
+        try:
+            if path.name == 'orchestrator.desktop' and path.parent.name == 'applications':
+                fs.make_dirs(path.parent)
+            elif not path.parent.is_dir():
+                continue                              # no Desktop folder: nothing to add there
+            if fs.create_text(path, text, executable=True):
+                pass
+            elif _our_shortcut(c, path, target, recorded.get(str(path))):
+                fs.write_text(path, text, executable=True)
+            elif str(path) in recorded and _unreadable(path):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            else:
+                s.say('{} already exists and was not made by this installation: it was left as it is, '
+                      'so no icon was added there.'.format(path), 'WARN')
+                continue
+        except OSError as ex:
+            explain_no_icon(s, target, path, ex)
+            if str(path) in recorded:                 # an earlier icon may be there: a removal must find it
+                earlier.append(str(path))
+                hashes[str(path)] = recorded[str(path)]
             continue
         made.append(str(path))
         hashes[str(path)] = _sha256_text(text)
@@ -981,7 +1109,35 @@ def create_shortcuts(s, target, previous):
         s.say('Added an Orchestrator icon: ' + ', '.join(made), 'OK')
         if c.platform == 'linux' and any(p.endswith('orchestrator.desktop') and 'applications' not in p for p in made):
             s.say('If the Desktop icon does not open, right-click it and choose "Allow Launching".')
-    return made, hashes
+    return made + earlier, hashes
+
+
+def _unreadable(path):
+    """A plain file that exists but cannot be opened by this program."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with open(str(path), 'rb'):
+            return False
+    except OSError:
+        return True
+
+
+def reason_of(ex):
+    if isinstance(ex, PermissionError):
+        return 'this program is not allowed to write there'
+    return ex.strerror or str(ex)
+
+
+def explain_no_icon(s, target, path, ex):
+    """An icon that cannot be written never stops the installation (V47): say what is missing and why."""
+    s.say('The Orchestrator icon could not be created in {}: {}.'.format(path.parent, reason_of(ex)), 'WARN')
+    if s.c.platform == 'darwin' and isinstance(ex, PermissionError):
+        s.say('macOS did not let this window use your Desktop. To add the icon later: open System Settings, '
+              'Privacy & Security, Files and Folders, turn on "Desktop Folder" for Terminal, then run the '
+              'installation again.')
+    s.say('Orchestrator works without the icon and the installation goes on. You can always use: '
+          + str(target / launcher_name(s.c)))
 
 
 def remove_shortcuts(s, target, manifest):
@@ -998,8 +1154,15 @@ def remove_shortcuts(s, target, manifest):
         if path.name not in SHORTCUT_NAMES or not c.files.exists(path):
             continue
         if _our_shortcut(c, path, target, hashes.get(value)):
-            c.files.remove_file(path)
+            try:
+                c.files.remove_file(path)
+            except OSError as ex:
+                s.say('The icon {} could not be removed: {}. Delete it yourself.'.format(value, reason_of(ex)), 'WARN')
+                continue
             s.say('Removed the icon ' + value)
+        elif _unreadable(path):
+            s.say('The icon {} was left there: this program is not allowed to read it. If it opens Orchestrator, '
+                  'delete it yourself.'.format(value), 'WARN')
         else:
             s.say('{} was changed after the installation: it was left as it is.'.format(value), 'WARN')
 
@@ -1023,9 +1186,16 @@ def profile_files(c, create=True):
         names = ['.zprofile', '.bash_profile']
         always = '.zprofile'
     else:
-        names = ['.profile', '.bashrc', '.zshrc']
+        names = ['.profile', '.bash_profile', '.bash_login', '.bashrc', '.zshrc']
         always = '.profile'
-    return [c.home / n for n in names if (create and n == always) or c.files.exists(c.home / n)]
+    # Linux (V47): a new terminal window reads only the file of its shell, not ~/.profile. If that file is
+    # missing it is created, otherwise "ork" would be found only after the next sign-in, or never.
+    own = {'bash': '.bashrc', 'zsh': '.zshrc'}.get(shell_name(c)) if c.platform != 'darwin' else None
+    return [c.home / n for n in names if (create and n in (always, own)) or c.files.exists(c.home / n)]
+
+
+def shell_name(c):
+    return (c.env.get('SHELL') or '').rstrip('/').rsplit('/', 1)[-1]
 
 
 def _without_block(text):
@@ -1062,9 +1232,24 @@ def add_to_path(s, target):
             text += '\n'
         new = text + profile_block(target)
         if new != old:
-            c.files.write_text(path, new)
+            try:
+                c.files.write_text(path, new)
+            except OSError as ex:                     # one protected file does not stop the installation
+                s.say('{} could not be changed: {}.'.format(path, reason_of(ex)), 'WARN')
+                if PROFILE_BEGIN not in old:
+                    continue
         files.append(str(path))
     return files
+
+
+def explain_new_window(s, target):
+    """When "ork" can be typed, where it is not obvious (V47)."""
+    c = s.c
+    if c.windows:
+        s.say('Close every open terminal window first: a new tab of an open window may not find "ork" yet.')
+    elif shell_name(c) in ('fish', 'csh', 'tcsh', 'nu', 'elvish', 'xonsh', 'pwsh'):
+        s.say('Your terminal uses "{}", which has its own settings. If it does not find "ork", use: {}'
+              .format(shell_name(c), target / launcher_name(c)))
 
 
 def remove_from_path(s, target, manifest):
@@ -1078,7 +1263,12 @@ def remove_from_path(s, target, manifest):
         path = Path(value)
         old = c.files.read_text(path)
         if old is not None and PROFILE_BEGIN in old:
-            c.files.write_text(path, _without_block(old))
+            try:
+                c.files.write_text(path, _without_block(old))
+            except OSError as ex:
+                s.say('{} could not be changed: {}. Delete the Orchestrator lines from it yourself.'
+                      .format(path, reason_of(ex)), 'WARN')
+                continue
             s.say('Removed Orchestrator from the command list in ' + value)
 
 
@@ -1277,7 +1467,8 @@ def _engine_version(c):
 def choose_target(s):
     if s.opts.target:
         return _resolve(s.opts.target)
-    return _resolve(s.text('Install Orchestrator in this folder (press Enter to accept):', default_target(s.c)))
+    default = (installed_target(s.c) if s.c.windows else None) or default_target(s.c)
+    return _resolve(s.text('Install Orchestrator in this folder (press Enter to accept):', default))
 
 
 def install(s):
@@ -1285,6 +1476,7 @@ def install(s):
     version = _engine_version(c)
     s.say('Orchestrator {} installation'.format(version))
     target = choose_target(s)
+    check_store_python(c, target)
     check_target(c, target_kind(c, target), target)     # a first look, before creating anything
     # V25 (V4RC13-X02): the state is read, checked and changed under the installation lock, from the first
     # creation of the folder to the last write of the manifest; only the later steps that start other
@@ -1297,7 +1489,7 @@ def install(s):
             previous = read_manifest(target) or {}
             names = managed_names(kind, previous)
             with ProjectsHeld(c, target, 'installation', check=kind != 'new'):
-                check_overlap(target, names, project_folders(c, target), 'installation')
+                check_overlap(target, names, project_places(c, target), 'installation')
                 if kind == 'update':
                     confirm_replacing(s, target, names, previous)
                 manifest = install_files(s, target, kind, previous, version)
@@ -1344,7 +1536,8 @@ def install_files(s, target, kind, previous, version):
     if kind == 'same':
         files = read_inventory(previous) or {}
         kept = Kept(c, target)
-        items = sorted(set(_names(previous.get('items'))) | set(refresh_root_launchers(c, target, files, kept))
+        items = sorted((set(_names(previous.get('items'))) - set(ROOT_LAUNCHERS))
+                       | set(refresh_root_launchers(c, target, files, kept))
                        | {n for n in ENGINE_ITEMS if (target / n).exists()})
         s.say('Using the files already in {}.'.format(target), 'OK')
     else:
@@ -1355,6 +1548,7 @@ def install_files(s, target, kind, previous, version):
         else:
             s.say('Copied Orchestrator to {}.'.format(target), 'OK')
     kept.report(s)
+    warn_shared_folder(s, target)
     # "In place": the downloaded folder became the engine folder. An installed copy that runs its
     # own install.py again keeps what it was.
     in_place = kind == 'same' and (previous.get('in_place') is True if previous else True)
@@ -1399,8 +1593,13 @@ def finish_install(s, target, manifest, previous):
 
     s.step('Typing "ork" or "orchestrator" in any terminal window')
     if manifest['path'] and not s.opts.no_path:
-        manifest['path'] = add_to_path(s, target)
-        s.say('Orchestrator is already in your command list (PATH).', 'OK')
+        done = add_to_path(s, target)
+        if done:
+            manifest['path'] = done
+            s.say('Orchestrator is already in your command list (PATH).', 'OK')
+        else:                                         # the earlier record stays: a removal still needs it
+            s.say('The command list (PATH) could not be checked or changed. If "ork" is not found, use: '
+                  + str(target / launcher_name(c)), 'WARN')
     elif s.opts.no_path:
         s.say('Skipped (--no-path). You can always use: ' + str(target / launcher_name(c)))
     elif s.confirm('Add {} to your command list (PATH), so you can type "ork" in any new terminal window?'
@@ -1408,6 +1607,7 @@ def finish_install(s, target, manifest, previous):
         manifest['path'] = add_to_path(s, target)
         if manifest['path']:
             s.say('Done. Open a new terminal window to use "ork".', 'OK')
+            explain_new_window(s, target)
         else:
             s.say('The command list could not be changed. You can always use: '
                   + str(target / launcher_name(c)), 'WARN')
@@ -1495,8 +1695,10 @@ def warn_long_paths(s, target):
         return
     s.say('Windows on this computer allows only file paths up to {} characters. Projects with many '
           'folders inside folders may fail.'.format(WINDOWS_PATH_LIMIT), 'WARN')
-    if len(str(target)) > len('C:\\Orchestrator'):
-        s.say('A short folder for Orchestrator, such as C:\\Orchestrator, helps.')
+    profile = c.env.get('USERPROFILE')
+    short = str(Path(profile) / 'Orkestrator') if _full_folder(profile) else ''
+    if short and len(str(target)) > len(short):
+        s.say('A shorter folder for Orchestrator, such as {}, helps.'.format(short))
     s.say('To remove the limit, ask the administrator of this computer to turn on '
           '"Enable Win32 long paths" (Windows setting LongPathsEnabled).')
 
@@ -1520,7 +1722,11 @@ def uninstall(s):
         target = _resolve(s.opts.target)
     else:
         saved = _load_settings(c).get('engine_dir')
-        target = _resolve(saved if isinstance(saved, str) and saved.strip() else default_target(c))
+        known = isinstance(saved, str) and bool(saved.strip())
+        target = _resolve(saved if known else default_target(c))
+        if c.windows and not known and read_manifest(target) is None:
+            legacy = _resolve(legacy_windows_target(c))         # installed before V47, settings lost
+            target = legacy if read_manifest(legacy) is not None else target
     if read_manifest(target) is None:                   # a first look, the real one is under the lock
         raise Refused('No Orchestrator installation was found in {}. Give its folder with --target FOLDER.'
                       .format(target))
@@ -1568,7 +1774,7 @@ def remove_installation(s, target, manifest):
     inventory = read_inventory(manifest)
     kept = None
     with ProjectsHeld(c, target, 'removal'):
-        check_overlap(target, names, projects, 'removal')
+        check_overlap(target, names, project_places(c, target), 'removal')
         s.say('This removes Orchestrator from {}, its icons and its entry in your command list (PATH).'
               .format(target))
         s.say('Your projects are kept.')
@@ -1598,7 +1804,7 @@ def remove_installation(s, target, manifest):
 
 def parser():
     p = argparse.ArgumentParser(prog='install.py', description='Install, update or remove Orchestrator.')
-    p.add_argument('--target', help='engine folder (default: C:\\Orchestrator on Windows, ~/Orchestrator elsewhere)')
+    p.add_argument('--target', help='engine folder (default: a folder in your user profile)')
     p.add_argument('--yes', action='store_true', help='answer yes to every question (for scripts)')
     p.add_argument('--uninstall', action='store_true', help='remove Orchestrator; projects are kept')
     p.add_argument('--no-path', action='store_true', help='do not change the command list (PATH)')
@@ -1619,7 +1825,20 @@ def python_too_old(c):
     return text
 
 
+def tolerant_output(streams):
+    """A character that the window or the file cannot show becomes "?" instead of an error (V47). Needed on
+    Windows, where output sent to a file or to another program uses an old character set."""
+    for stream in streams:
+        if hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(errors='replace')
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None, computer=None):
+    if computer is None:
+        tolerant_output((sys.stdout, sys.stderr))
     c = computer or Computer()
     opts = parser().parse_args(argv)
     problem = python_too_old(c)
