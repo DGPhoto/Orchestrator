@@ -23,9 +23,13 @@ PAUSE = 'pause'      # as RETRY, but all work is paused until `ork resume`
 LIFT = 'lift'        # quarantined branch: check it again
 ACCEPT = 'accept'    # quarantined branch: its present content is right
 CHECK = 'check'      # earlier process: look again now
+HOLD = 'hold'        # only this task stops, until its new question is answered (V23)
+RESTART = 'restart'  # start the task again from the present project; the old work stays as a reference (V23)
 
 PAUSE_ALL = ('Pause all work. This is tried again when you continue with: ork resume', PAUSE)
 AGAIN = ('Try again.', RETRY)
+START_AGAIN = ('Discard this work and do the task again, from the present version of the project. '
+               'The AI can still read the old work.', RESTART)
 DO_AGAIN = ('Send the task back to the AI, then check and review it again.', REWORK)
 ON_HOLD = 'This task is on hold until you answer. Its work so far is saved, and other tasks continue.'
 
@@ -173,10 +177,17 @@ TOPICS = {
         (('I have checked the project history: try again.', RETRY), PAUSE_ALL),
         'Ask someone who knows git to look at the Details, then choose 1.'),
     'integration_conflict': Topic(
-        'This task and work merged in the meantime changed the same parts of the project ({branch}).',
-        'Orchestrator cannot tell which version is right. ' + ON_HOLD,
-        (('The conflict is solved: try to merge again.', RETRY), PAUSE_ALL),
-        'Solve the conflict, or ask someone who knows git, then choose 1.'),
+        'This task and work merged in the meantime changed the same parts of the project ({branch}), '
+        'and the AI could not combine the two changes.',
+        'If the AI asked something, its question is in the Details. ' + ON_HOLD,
+        (('Let the AI try again.', RETRY),
+         ('Put only this task on hold. Other tasks continue.', HOLD), START_AGAIN),
+        'Choose 1, or write in your own words what the result must be. If it fails again, choose 3.'),
+    'task_on_hold': Topic(
+        'This task is on hold, as you asked.',
+        'Its work so far is saved, and other tasks continue. It waits until you choose, without a time limit.',
+        (('Continue the task: let the AI try again.', RETRY), START_AGAIN),
+        'Choose 1 when you want to continue.'),
     # --- programs and services
     'missing_program': Topic(
         'A program needed for this task was not found on this computer: {program}',

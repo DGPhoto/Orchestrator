@@ -16,7 +16,8 @@ import threading
 from pathlib import Path
 
 from ..adapters.protocol import ProtocolError, check_recovered_code
-from .gitops import Git, IntegrityError, NetworkUnavailable, Perimeter, fingerprint, git_config_fingerprint
+from .gitops import (Git, GitError, IntegrityError, NetworkUnavailable, Perimeter, conflict_marks, fingerprint,
+                     git_config_fingerprint)
 from .procs import CommandNotFound, build_env, unique_dir
 from .questions import assistant
 from .state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, STEP_DEVELOP, STEP_INTEGRATE,
@@ -349,6 +350,7 @@ class Pipeline:
             g.require_branch(repo, br)
             if g.remote_url(repo) != self.repo_cfg(task)['url']:
                 raise IntegrityError('Remote del task inatteso')
+            self.recover_merge(t, repo, g)
             op = g.incomplete_operation(repo)
             if op:
                 raise IntegrityError(f'Operazione Git incompleta: {op}')
@@ -360,9 +362,7 @@ class Pipeline:
                 parents = g.run(repo, 'rev-list', '--parents', '-n', '1', head).split()[1:]
                 if parents == [rj['prev_head'], rj['merge_with']]:
                     # merge di aggiornamento eseguito prima dell'interruzione: si adotta e si rivalida
-                    t.update(base=rj['merge_with'], expected_head=head, step=STEP_PUBLISH, regate=True, verdict=None,
-                             validation=[], validation_ok=False)
-                    t.pop('refresh_journal', None)
+                    self.adopt_merge(t, rj['merge_with'], head)
                     self.ctx.log.info('INTEGRATOR', f"{task['id']}: merge di aggiornamento {head[:12]} recuperato dopo l'interruzione", task=task['id'], event='refresh_recovered')
                 else:
                     raise IntegrityError('HEAD del task diverso dal journal del merge di aggiornamento')
@@ -373,6 +373,249 @@ class Pipeline:
         except IntegrityError as ex:
             raise TaskBlocked('technical', str(ex), topic='working_copy')
         return repo, g, br
+
+    # --- base update with conflicts (V23)
+    def adopt_merge(self, t, base, head):
+        """The task now contains the new base: complete checks and a new review of the resulting commit. If the
+        task was sent back to the coder in the meantime, the coder goes first."""
+        t.update(base=base, expected_head=head, step=STEP_DEVELOP if t.get('mandate_changed') else STEP_PUBLISH,
+                 regate=True, verdict=None, validation=[], validation_ok=False)
+        for key in ('refresh_journal', 'refresh_needed', 'conflict_journal'):
+            t.pop(key, None)
+        t['counters'].pop('conflict_rounds', None)
+
+    def recover_merge(self, t, repo, g):
+        """Interrupted base update. Before the conflict is recorded nobody has worked on the merged files: the
+        clone goes back to the commit of the task and the update is repeated. Afterwards the work of the coder is
+        kept; a merge commit that was already created is adopted."""
+        cj, rj = t.get('conflict_journal'), t.get('refresh_journal')
+        if not cj and not rj:
+            return
+        head = g.sha(repo)
+        if cj:
+            g.unlock(repo)
+            commit = cj.get('commit')
+            if commit and head in (cj['prev_head'], commit):
+                if head != commit:
+                    g.run(repo, 'update-ref', 'HEAD', commit, cj['prev_head'])
+                self.finish_conflict(t, cj, commit)
+        elif head == rj['prev_head'] and g.incomplete_operation(repo) in (None, 'MERGE_HEAD'):
+            g.unlock(repo)
+            if not g.clean(repo) or g.incomplete_operation(repo):
+                g.restore(repo)
+                self.ctx.log.info('INTEGRATOR', f"{t['id']}: merge di aggiornamento interrotto annullato; verrà ripetuto",
+                                  task=t['id'], event='refresh_recovered')
+
+    def changes(self, task, t, repo, g, prune=False):
+        """Files changed by the coder. During a conflict: compared with the merged files, not with the commit,
+        so the work of the other tasks is neither attributed to the coder nor discarded."""
+        cj = t.get('conflict_journal')
+        if not cj:
+            return g.changed(repo, self.perimeter(task), prune=prune)
+        g.run(repo, 'read-tree', cj['tree'])  # the index is ours, whatever the agent did with it
+        return g.changed(repo, self.perimeter(task), prune=prune, ref=cj['tree'], extra=cj['files'])
+
+    def fetch_base(self, repo, g, d, ib, rc, current):
+        if rc.get('push', True):
+            g.fetch(repo)
+            fetched = g.remote_ref(repo, ib)
+        else:
+            g.run(repo, 'fetch', str(d), ib)
+            fetched = g.sha(repo, 'FETCH_HEAD')
+        if fetched != current:
+            raise OrchestratorError('Integrazione avanzata durante il refresh; riprovo')
+
+    def merge_base(self, task, t, repo, g, d, current):
+        """Merge the new base into the branch of the task, never a rebase or a force push.
+        False if there is a conflict: the coder combines the two changes in the next step."""
+        tid, ib = task['id'], task['integration_branch']
+        self.fetch_base(repo, g, d, ib, self.repo_cfg(task), current)
+        ident = self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity')
+        pre = ['-c', f"user.name={ident['name']}", '-c', f"user.email={ident['email']}"] if ident else []
+        # The settings of the computer must not change the form of the markers or reuse an old solution.
+        pre += ['-c', 'merge.conflictStyle=merge', '-c', 'rerere.enabled=false']
+        from .procs import run_process
+        t['refresh_journal'] = {'prev_head': t['expected_head'], 'merge_with': current, 'started': iso(self.ctx.clock.now())}
+        self.ctx.save_task(t)
+        r = run_process(['git', *g.safe, *pre, 'merge', '--no-edit', '--no-ff', current], repo, self.log_dir(tid, 'git'), 'refresh-merge',
+                        env=build_env(self.cfg.data['env']))
+        if r.cancelled or r.timed_out:
+            raise Interrupted('Refresh interrotto: journal conservato')
+        if not r.returncode:
+            self.adopt_merge(t, current, g.sha(repo))
+            return True
+        found = g.store_conflict(repo, current)
+        if found is None:
+            g.restore(repo)
+            t.pop('refresh_journal', None)
+            raise GitError(f'Merge di aggiornamento con {ib} ({current[:12]}) non riuscito, senza conflitti: '
+                           f'log {r.stdout_path} / {r.stderr_path}\n{r.stderr[-800:]}')
+        tree, files = found
+        others = self.merged_tasks(task, t, repo, g, current, files)
+        t['conflict_journal'] = {**t.pop('refresh_journal'), 'branch': ib, 'tree': tree, 'files': files, 'others': others,
+                                 'best': sum(marks[3] * 3 for marks in files.values())}
+        t.pop('refresh_needed', None)
+        t['counters']['conflict_rounds'] = 0
+        t.update(step=STEP_DEVELOP, regate=False, verdict=None, validation=[], validation_ok=False)
+        self.ctx.save_task(t)
+        self.note(t, f'conflitto con {ib} {current[:12]}: ' + ', '.join(files))
+        self.ctx.log.warn('INTEGRATOR', f"{tid}: conflitto con {ib} ({current[:12]}) in {', '.join(files)[:1000]}; risoluzione affidata al coder. Log {r.stdout_path}",
+                          task=tid, event='conflict_resolving', others=[o['id'] for o in others], files=list(files))
+        return False
+
+    def merged_tasks(self, task, t, repo, g, current, files):
+        """Tasks merged since the base of this one that changed the files in conflict."""
+        new = set(g.run(repo, 'rev-list', f"{t['base']}..{current}").split())
+        found = []
+        for other in self.ctx.store.tasks().values():
+            sha = other.get('integrated_sha')
+            if other['id'] == task['id'] or sha not in new or not other.get('base'):
+                continue
+            try:
+                shared = sorted(set(g.diff_paths(repo, other['base'], sha)) & set(files))
+            except GitError:
+                continue  # state of an earlier version without a usable base: only the explanation is shorter
+            if shared:
+                found.append({'id': other['id'], 'files': shared})
+        return found
+
+    def conflict_prompt(self, t):
+        cj = t['conflict_journal']
+        lines = ['', 'CONFLITTO DI INTEGRAZIONE DA RISOLVERE (priorità di questo giro):',
+                 f"Il lavoro del task (commit {cj['prev_head']}) era approvato, ma nel frattempo il branch {cj['branch']} è avanzato alla nuova base "
+                 f"{cj['merge_with']} e le due modifiche toccano gli stessi punti. L'orchestratore ha già unito i file nella "
+                 'working tree; restano i conflitti elencati qui sotto.', 'File in conflitto:']
+        for name, marks in cj['files'].items():
+            lines.append(f'- {name}: ' + (f"{marks[3]} punti con i marcatori <<<<<<< ======= >>>>>>>" if marks[3] else
+                                          'nessun marcatore (file eliminato, rinominato o binario): Git ha lasciato una delle versioni, decidi tu il risultato'))
+        lines.append('Task già integrati che hanno modificato questi file:')
+        for other in cj['others']:
+            u = self.ctx.task(other['id']) or {}
+            brief = ' '.join((u.get('objective') or '').split())[:300]
+            text = ' '.join(self.task_description(u).split())[:900] if u else 'non più nel piano'
+            lines.append(f"- {other['id']} {u.get('title', '')} ({', '.join(other['files'])}): {brief} {text}")
+        if not cj['others']:
+            lines.append('- non individuati: ricava lo scopo dalla storia dei file')
+        lines += ['Istruzioni:',
+                  '- Preserva ENTRAMBE le modifiche: il risultato deve soddisfare il mandato di questo task e quello dei task già integrati. '
+                  'Non scegliere semplicemente una delle due versioni.',
+                  '- Togli tutti i marcatori di conflitto dai file elencati e controlla che codice, test e documenti restino coerenti.',
+                  f"- Per confrontare (sola lettura): git diff {t['base']} {cj['merge_with']} -- FILE (lavoro degli altri), "
+                  f"git diff {t['base']} {cj['prev_head']} -- FILE (lavoro di questo task).",
+                  '- Non eseguire commit, merge, rebase, reset o checkout: il commit di merge lo crea l\'orchestratore.',
+                  '- Gli altri file arrivati con la nuova base sono già uniti: non modificarli.',
+                  '- Rispondi DONE solo quando il conflitto è risolto per intero. Se le due modifiche sono incompatibili e serve una scelta, rispondi STOP con una domanda precisa.']
+        if cj.get('left'):
+            lines.append('GIRO PRECEDENTE NON ACCETTATO: restano marcatori (anche una riga di soli sette = conta) in: '
+                         + ', '.join(cj['left'])[:2000])
+        return '\n'.join(lines)
+
+    def conflict_left(self, repo, cj, paths):
+        """{file: marker lines still there}. Lines that already looked like markers before the merge do not count."""
+        left = {}
+        for name in sorted(set(cj['files']) | set(paths)):
+            now = conflict_marks(repo / name, cj['merge_with'])
+            start = cj['files'].get(name)
+            # Each conflict has one line of each kind, so what exceeds the conflicts was in the files themselves.
+            count = sum(max(0, n - (was - start[3])) for n, was in zip(now, start[:3])) if start else 0
+            if count or now[3]:
+                left[name] = max(count, now[3])
+        return left
+
+    def conflict_failed(self, cj, reason, n=None, report='', kind='technical', category='technical'):
+        """The coder cannot go on alone: a question with simple choices."""
+        return TaskBlocked(kind, f"Conflitto di integrazione con {cj['branch']} ({cj['merge_with'][:12]}): {reason}",
+                           {'kind': 'integration_conflict',
+                            'context': 'File: ' + ', '.join(cj['files'])[:800] + (f'\n{report[-2500:]}' if report else '')},
+                           category, branch=cj['branch'], n=n)
+
+    def conflict_round(self, task, t, repo, g, data, paths):
+        """Outcome of a round on a conflict: the merge commit, another round, or a question without progress."""
+        tid, cj = task['id'], t['conflict_journal']
+        left = self.conflict_left(repo, cj, paths)
+        if data['status'] == 'DONE' and not left:
+            return self.commit_conflict(task, t, repo, g, data, paths)
+        total = sum(left.values())
+        # Progress: fewer marker lines than ever before. It cannot go on for ever.
+        rounds = 0 if total < cj['best'] else t['counters'].get('conflict_rounds', 0) + 1
+        t['counters']['conflict_rounds'] = rounds
+        cj.update(best=min(total, cj['best']), left=list(left))
+        limit = self.cfg.data['develop']['no_change_limit']
+        self.ctx.log.warn('INTEGRATOR', f"{tid}: conflitto non ancora risolto (STATUS {data['status']}, righe di marcatori {total}); giri senza progresso {rounds}/{limit}",
+                          task=tid, event='conflict_unresolved', left=list(left))
+        if rounds >= limit:
+            raise self.conflict_failed(cj, f'{rounds} giri senza progresso', n=rounds, report=data['report'])
+
+    def commit_conflict(self, task, t, repo, g, data, paths):
+        tid, cj = task['id'], t['conflict_journal']
+        if paths:
+            g.run(repo, 'add', '-A', '--', *paths)
+        tree = g.run(repo, 'write-tree')
+        if sorted(g.diff_paths(repo, cj['tree'], tree)) != sorted(paths):
+            raise TaskBlocked('technical', 'Commit di merge diverso dai file verificati', topic='working_copy')
+        trailer = self.repo_cfg(task).get('commit_trailer')
+        message = [f"merge: {cj['branch']} in {tid}, both changes kept"] + ([trailer] if trailer else [])
+        cj['commit'] = g.commit_merge(repo, message, (cj['prev_head'], cj['merge_with']),
+                                      self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity'))
+        window = self.cfg.data['develop']['report_window_chars']
+        t['pending_coder_report'] = data['report'][-window:] if window > 0 else ''
+        t.update(agent_status='DONE', mandate_changed=False)
+        t.pop('feedback', None)
+        t['counters'].update(no_change=0, stalls=0)
+        self.ctx.save_task(t)  # before the branch moves: after a stop the same commit is adopted
+        g.run(repo, 'update-ref', 'HEAD', cj['commit'], cj['prev_head'])
+        self.finish_conflict(t, cj, cj['commit'])
+
+    def finish_conflict(self, t, cj, commit):
+        self.adopt_merge(t, cj['merge_with'], commit)
+        self.note(t, f"conflitto risolto, merge {commit[:12]} su {cj['merge_with'][:12]}")
+        self.ctx.log.info('INTEGRATOR', f"{t['id']}: conflitto risolto, commit di merge {commit[:12]}; nuova validazione e nuovo gate",
+                          task=t['id'], event='conflict_resolved', sha=commit)
+
+    def refresh_before_develop(self, task, t, repo, g):
+        """A task sent back while a conflict held it: the new base comes first, then the coder. True if the step
+        ends here."""
+        rid, ib = task['repository'], task['integration_branch']
+        if not g.clean(repo):
+            t.pop('refresh_needed')
+            return False
+        with self.clone_lock(self.integration_dir(rid, ib)):
+            current = self._integration_head(rid, ib)
+            if current == t['base']:
+                t.pop('refresh_needed')
+                return False
+            self.merge_base(task, t, repo, g, self.integration_dir(rid, ib), current)
+        return True
+
+    def restart(self, task, t):
+        """Start again from the present base, on a new branch of the same clone. The old branch is not touched."""
+        tid, rid, ib = task['id'], task['repository'], task['integration_branch']
+        plan = t['restart_pending']
+        if not plan.get('branch'):
+            repo, g, old = self.check_repo(task, t)
+            for name in sorted({x for part in g.working_changes(repo, (t.get('conflict_journal') or {}).get('tree', 'HEAD')) for x in part}):
+                g.keep_copy(repo, name)
+            with self.clone_lock(self.integration_dir(rid, ib)):
+                head = self._integration_head(rid, ib)
+                self.fetch_base(repo, g, self.integration_dir(rid, ib), ib, self.repo_cfg(task), head)
+            n = 1
+            while (g.run(repo, 'branch', '--list', f'{self.dev_branch(task)}-restart{n}')
+                   or g.remote_ref(repo, f'{self.dev_branch(task)}-restart{n}')):
+                n += 1
+            plan.update(branch=f'{self.dev_branch(task)}-restart{n}', base=head, old_branch=old, old_head=t['expected_head'])
+            self.ctx.save_task(t)
+        repo, g = self.repo_dir(tid), self.git(tid)
+        g.restart_branch(repo, plan['old_branch'], plan['branch'], plan['base'])
+        t['previous_work'] = {'branch': plan['old_branch'], 'head': plan['old_head'], 'base': t['base']}
+        t.update(base=plan['base'], expected_head=plan['base'], branch=plan['branch'], step=STEP_DEVELOP, candidate=None,
+                 agent_status=None, verdict=None, last_review=None, validation=[], validation_ok=False, report='',
+                 regate=False, mandate_changed=False)
+        for key in ('restart_pending', 'conflict_journal', 'refresh_journal', 'refresh_needed', 'coder_report', 'pending_coder_report'):
+            t.pop(key, None)
+        self.note(t, f"ricominciato da {plan['base'][:12]} su {plan['branch']}; lavoro precedente in {plan['old_branch']}")
+        self.ctx.save_task(t)
+        self.ctx.log.info('TASK', f"{tid}: ricominciato dalla base {plan['base'][:12]} sul branch {plan['branch']}; {plan['old_branch']} conservato ({plan['old_head'][:12]})",
+                          task=tid, event='task_restarted')
 
     def run_agent(self, agent_id, mode, prompt, workdir, job_dir, tid, cancel):
         """One AI step. A program that is not installed needs a person: no retry, no waiting (V29)."""
@@ -488,7 +731,7 @@ class Pipeline:
         g.require_branch(repo, t['branch'])
         if g.sha(repo) != t['expected_head']:
             raise TaskBlocked('technical', 'HEAD cambiato durante il recupero del protocollo', topic='agent_changed_copy')
-        after, _ = g.changed(repo, self.perimeter(task), prune=False)
+        after, _ = self.changes(task, t, repo, g)
         if fingerprint(repo, after) != pending['files']:
             raise TaskBlocked('technical', 'Il recupero del protocollo ha alterato il lavoro: nessuna promozione', topic='protocol_integrity')
         if res.kind == 'cancelled':
@@ -579,18 +822,25 @@ class Pipeline:
                 raise TaskBlocked('technical', 'Clone del task mancante: il lavoro registrato non è sul disco', topic='copy_missing')
             self.initialize(task, t)
             self.ctx.save_task(t)
+        if t.get('restart_pending'):
+            self.restart(task, t)
+        conflict = t.get('conflict_journal')
         repo, g, br = self.check_repo(task, t)
-        perim = self.perimeter(task)
+        if conflict and not t.get('conflict_journal') and t['step'] != STEP_DEVELOP:
+            return  # the merge commit made before an interruption was adopted
+        if t.get('refresh_needed') and self.refresh_before_develop(task, t, repo, g):
+            return
+        conflict = t.get('conflict_journal')
         agent_id = self.cfg.role_agent('coder')
         recovering = t.get('protocol_recovery') is not None
         if recovering:
-            partial, _ = g.changed(repo, perim, prune=False)
+            partial, _ = self.changes(task, t, repo, g)
             before = fingerprint(repo, partial)
             res, job_dir = self.recover_protocol(task, t, 'code', repo, g, partial, cancel)
             if res is None:
                 return
         else:
-            partial, bad = g.changed(repo, perim, prune=True)
+            partial, bad = self.changes(task, t, repo, g, prune=True)
             notices = []
             if bad:
                 t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
@@ -602,13 +852,21 @@ class Pipeline:
                 notices.append('RIPRESA: nella working tree ci sono modifiche non committate di un giro precedente: '
                                + ', '.join(partial)[:3000] + '. Leggile e riprendi da dove eri, senza ricominciare da capo.')
             if t.get('feedback'):
-                notices.append(t.pop('feedback'))
+                # During a conflict a round may be refused: the request stays until the merge is done.
+                notices.append(t['feedback'] if conflict else t.pop('feedback'))
             agent_cfg = self.cfg.agents[agent_id]
             prompt = render(self.template(agent_cfg, 'code', DEFAULT_CODER_TEMPLATE),
                             self.values(task, t, {'notices': '\n'.join(notices)}))
             progress = t.get('validation_progress') or {}
             if progress.get('diagnosis') and progress['context'] == [self.mandate(task), t.get('base')]:
                 prompt += '\nDIAGNOSI DEL REVIEWER:\n' + progress['diagnosis']
+            if t.get('previous_work'):
+                old = t['previous_work']
+                prompt += (f"\nLAVORO PRECEDENTE (solo riferimento): il task è stato ricominciato sulla base attuale. La versione scartata è nel branch {old['branch']}, "
+                           f"commit {old['head']}. Leggila con: git diff {old['base']} {old['head']}. Riusa ciò che serve adattandolo ai file attuali; "
+                           'non eseguire merge, checkout o cherry-pick.')
+            if conflict:
+                prompt += '\n' + self.conflict_prompt(t)
             before = fingerprint(repo, partial)
             job_dir = self.agent_job_dir(tid, 'develop')
             self.ctx.log.info('TASK', f'{tid}: sviluppo avviato ({agent_id}, {len(partial)} file parziali)', task=tid, agent=agent_id, event='develop_start')
@@ -618,10 +876,12 @@ class Pipeline:
             t['counters']['interrupted'] += 1
             raise Interrupted(f'{tid}: giro di sviluppo interrotto da STOP; lavoro parziale conservato')
         if res.kind == 'timeout':
-            now, _ = g.changed(repo, perim, prune=True)
+            now, _ = self.changes(task, t, repo, g, prune=True)
             progress = now != partial or fingerprint(repo, now) != before
             t['counters']['stalls'] = 0 if progress else t['counters']['stalls'] + 1
             limit = self.cfg.data['develop']['stall_limit']
+            if t['counters']['stalls'] >= limit and conflict:
+                raise self.conflict_failed(conflict, f'agente interrotto {limit} volte di fila senza modificare file; log {res.log_path}', n=limit)
             if t['counters']['stalls'] >= limit:
                 raise TaskBlocked('technical', f'Agente interrotto {limit} volte di fila senza modificare file; log {res.log_path}',
                                   topic='stalled', who=self.who(agent_id), n=limit)
@@ -636,7 +896,7 @@ class Pipeline:
             raise TaskBlocked('technical', 'L\'agente ha modificato la configurazione Git del clone: nessun comando Git eseguito su quel clone', topic='agent_changed_copy')
         if g.sha(repo) != t['expected_head']:
             raise TaskBlocked('technical', 'L\'agente ha modificato HEAD (commit o checkout non autorizzati)', topic='agent_changed_copy')
-        paths, bad = g.changed(repo, perim, prune=True)
+        paths, bad = self.changes(task, t, repo, g, prune=True)
         if bad:
             t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
             self.ctx.log.warn('TASK', f'{tid}: scartati {len(bad)} file fuori perimetro: {bad[:10]}', task=tid, event='discarded')
@@ -650,12 +910,16 @@ class Pipeline:
             raise OrchestratorError('Contratto interno adapter violato: risultato ok senza stato normalizzato')
         self.clear_protocol(t)
         status = data['status']
+        if status == 'STOP' and conflict:
+            raise self.conflict_failed(conflict, data['question'], report=data['report'], kind='human', category=data['category'])
         if status == 'STOP':
             raise TaskBlocked('human', data['question'],
                               {'context': data['report'][-3000:], 'alternatives': data['options'],
                                'recommendation': data['recommendation'], 'kind': 'agent_stop',
                                'consequences': f'{tid} resta fermo; il lavoro parziale ({len(paths)} file) è conservato.'},
                               data['category'])
+        if conflict:
+            return self.conflict_round(task, t, repo, g, data, paths)
         window = self.cfg.data['develop']['report_window_chars']
         t['pending_coder_report'] = data['report'][-window:] if window > 0 else ''
         t['agent_status'] = status
@@ -1137,31 +1401,8 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             raise BranchQuarantine(rid, ib, f'{ib} cambiato esternamente')
         if not journal and current != base:
             # La base è avanzata: merge della nuova base nel branch del task, mai rebase o force push.
-            if rc.get('push', True):
-                g.fetch(repo)
-                fetched = g.remote_ref(repo, ib)
-            else:
-                g.run(repo, 'fetch', str(d), ib)
-                fetched = g.sha(repo, 'FETCH_HEAD')
-            if fetched != current:
-                raise OrchestratorError('Integrazione avanzata durante il refresh; riprovo')
-            ident = self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity')
-            pre = ['-c', f"user.name={ident['name']}", '-c', f"user.email={ident['email']}"] if ident else []
-            from .procs import run_process
-            t['refresh_journal'] = {'prev_head': t['expected_head'], 'merge_with': current, 'started': iso(self.ctx.clock.now())}
-            self.ctx.save_task(t)
-            r = run_process(['git', *g.safe, *pre, 'merge', '--no-edit', '--no-ff', current], repo, self.log_dir(tid, 'git'), 'refresh-merge',
-                            env=build_env(self.cfg.data['env']))
-            if r.cancelled or r.timed_out:
-                raise Interrupted('Refresh interrotto: journal conservato')
-            if r.returncode:
-                g.run(repo, 'merge', '--abort', check=False)
-                t.pop('refresh_journal', None)
-                raise TaskBlocked('technical', f'Conflitto di integrazione con {ib} ({current[:12]}): log {r.stdout_path}',
-                                  {'kind': 'integration_conflict', 'recommendation': 'Risolvere il conflitto con un task dedicato o a mano, poi rispondere alla domanda.'}, branch=ib)
-            new = g.sha(repo)
-            t.update(base=current, expected_head=new, step=STEP_PUBLISH, regate=True, verdict=None, validation=[], validation_ok=False)
-            t.pop('refresh_journal', None)
+            if not self.merge_base(task, t, repo, g, d, current):
+                return
             self.audit_candidate(task, t)
             self.ctx.log.info('INTEGRATOR', f'{tid}: base aggiornata a {current[:12]} con merge; nuova validazione e nuovo gate sullo SHA effettivo',
                               task=tid, event='refresh')
@@ -1211,6 +1452,10 @@ def resume_checks(pipeline, task, t, keep_partial=True):
     repo, g, br = pipeline.check_repo(task, t)
     if not g.ancestor(repo, t['base'], t['expected_head']):
         raise TaskBlocked('technical', 'Base non antenata del lavoro registrato', topic='working_copy')
+    if t.get('conflict_journal'):
+        # The index holds the merged files on purpose (V23): only what the coder changed is checked.
+        pipeline.changes(task, t, repo, g)
+        return
     perim = pipeline.perimeter(task)
     if any(not perim.allowed(x) or (repo / x).is_symlink() for x in g.diff_paths(repo, t['base'], t['expected_head'])):
         raise TaskBlocked('technical', 'Commit del task fuori perimetro', topic='out_of_scope')

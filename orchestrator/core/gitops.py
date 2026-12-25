@@ -85,6 +85,25 @@ def fingerprint(cwd, paths):
     return {n: hashlib.sha256((cwd / n).read_bytes()).hexdigest() if (cwd / n).is_file() else None for n in paths}
 
 
+def conflict_marks(path, label):
+    """Lines of a file that look like conflict markers: [start, middle, end, ends written by this merge].
+
+    ``label``: the commit merged in, which git writes after the closing marker. A symbolic link or a file that
+    does not exist has none."""
+    path = Path(path)
+    found = [0, 0, 0, 0]
+    if path.is_symlink() or not path.is_file():
+        return found
+    ours = re.compile(rb'>{7,} ' + re.escape(label.encode('ascii')))
+    for line in path.read_bytes().split(b'\n'):
+        line = line.rstrip(b'\r')
+        found[0] += line.startswith(b'<<<<<<< ')
+        found[1] += line == b'======='
+        found[2] += line.startswith(b'>>>>>>> ')
+        found[3] += bool(ours.match(line))
+    return found
+
+
 class Git:
     def __init__(self, log_dir, env, network_delays=(), timeout=120, stop_check=None, sleeper=None, hooks_dir=None,
                  discard_dir=None):
@@ -217,25 +236,27 @@ class Git:
                 return marker
         return None
 
-    def working_changes(self, cwd):
-        tracked = [x for x in self.run(cwd, 'diff', '--name-only', '-z', '--no-renames', 'HEAD', '--').split('\0') if x]
+    def working_changes(self, cwd, ref='HEAD'):
+        tracked = [x for x in self.run(cwd, 'diff', '--name-only', '-z', '--no-renames', ref, '--').split('\0') if x]
         untracked = [x for x in self.run(cwd, 'ls-files', '-z', '--others', '--exclude-standard').split('\0') if x]
         return tracked, untracked
 
-    def changed(self, cwd, perimeter, prune=False):
-        """File modificati. Con prune, i file fuori perimetro si annullano (v1 2026-12-08)."""
-        tracked, untracked = self.working_changes(cwd)
+    def changed(self, cwd, perimeter, prune=False, ref='HEAD', extra=()):
+        """File modificati. Con prune, i file fuori perimetro si annullano (v1 2026-12-08).
+
+        ``ref``: what the files are compared with. ``extra``: files allowed besides the perimeter (V23)."""
+        tracked, untracked = self.working_changes(cwd, ref)
         paths = sorted(set(tracked + untracked))
-        bad = [x for x in paths if not inside_root(cwd, x) or not perimeter.allowed(x) or (Path(cwd) / x).is_symlink()]
+        bad = [x for x in paths if not inside_root(cwd, x) or not (perimeter.allowed(x) or x in extra)
+               or (Path(cwd) / x).is_symlink()]
         if bad and not prune:
             raise IntegrityError(f'File fuori perimetro: {bad}')
         for x in bad:
-            self.discard(cwd, x, x in tracked)
+            self.discard(cwd, x, x in tracked, ref)
         return [x for x in paths if x not in bad], bad
 
-    def discard(self, cwd, name, tracked):
-        if not inside_root(cwd, name):
-            raise IntegrityError(f'Percorso oltre la radice del repo, non lo tocco: {name!r}')
+    def keep_copy(self, cwd, name):
+        """Copy, outside the clone, of a file that is about to be thrown away."""
         full = Path(cwd) / name
         if self.discard_dir is not None and (full.is_file() or full.is_dir()) and not full.is_symlink():
             # Mai cancellare lavoro: una copia di ciò che si scarta resta fuori dal clone (review rc1, H1).
@@ -246,12 +267,74 @@ class Git:
                 shutil.copytree(full, dest, symlinks=True)
             else:
                 shutil.copy2(full, dest)
+
+    def discard(self, cwd, name, tracked, ref='HEAD'):
+        if not inside_root(cwd, name):
+            raise IntegrityError(f'Percorso oltre la radice del repo, non lo tocco: {name!r}')
+        full = Path(cwd) / name
+        self.keep_copy(cwd, name)
         if tracked:
-            self.run(cwd, 'checkout', 'HEAD', '--', name)
+            self.run(cwd, 'checkout', ref, '--', name)
         elif full.is_symlink() or full.is_file():
             full.unlink()
         elif full.is_dir():
             shutil.rmtree(full)
+
+    # --- merge with conflicts (V23)
+    def unlock(self, cwd):
+        """Remove the index lock left by a git command that was killed. Only for a clone of a task with an open
+        journal: the process registry guarantees that no earlier command of the task is still running."""
+        lock = Path(self.run(cwd, 'rev-parse', '--git-path', 'index.lock'))
+        (lock if lock.is_absolute() else Path(cwd) / lock).unlink(missing_ok=True)
+
+    def restore(self, cwd, keep=None):
+        """Clean working copy at the present commit, also in the middle of a merge. ``keep``: files to copy aside
+        first (default: all the changed ones). Ignored files stay."""
+        tracked, untracked = self.working_changes(cwd)
+        for name in sorted(set(tracked + untracked) if keep is None else set(keep)):
+            if inside_root(cwd, name):
+                self.keep_copy(cwd, name)
+        self.run(cwd, 'reset', '--hard', 'HEAD')
+        for name in self.working_changes(cwd)[1]:
+            full = Path(cwd) / name
+            if inside_root(cwd, name) and (full.is_symlink() or full.is_file()):
+                full.unlink()
+
+    def store_conflict(self, cwd, label):
+        """After a merge that stopped: (tree, {file: marks}) or None if there is no conflict.
+
+        The merged files, with the markers, become a tree and the index. The clone is then no longer in the middle
+        of a merge: the caller keeps the two parents in its journal, and what the coder changes is the difference
+        from the tree."""
+        names = [x for x in self.run(cwd, 'diff', '--name-only', '-z', '--diff-filter=U').split('\0') if x]
+        if not names:
+            return None
+        self.run(cwd, 'add', '-A')
+        tree = self.run(cwd, 'write-tree')
+        self.run(cwd, 'reset', '-q')
+        self.run(cwd, 'read-tree', tree)
+        return tree, {name: conflict_marks(Path(cwd) / name, label) for name in sorted(set(names))}
+
+    def commit_merge(self, cwd, message, parents, identity=None):
+        """Commit of the index with the given parents. No branch moves."""
+        args = [x for parent in parents for x in ('-p', parent)] + [x for text in message for x in ('-m', text)]
+        return self.run(cwd, 'commit-tree', self.run(cwd, 'write-tree'), *args, identity=identity)
+
+    def restart_branch(self, cwd, old, new, base):
+        """Move the clone to the new branch at ``base``; ``old`` stays as it is. Can be repeated after a stop."""
+        self.unlock(cwd)
+        current = self.branch(cwd)
+        if current not in (old, new):
+            raise IntegrityError(f'Branch inatteso in {cwd}: {current}, attesi {old} o {new}')
+        if not self.clean(cwd) or self.incomplete_operation(cwd):
+            self.restore(cwd, keep=())
+        if current != new:
+            if self.run(cwd, 'branch', '--list', new):
+                self.run(cwd, 'switch', new)
+            else:
+                self.switch_verified(cwd, new, base)
+        if self.sha(cwd) != base:
+            raise IntegrityError(f'{new}: commit di partenza inatteso')
 
     # --- scritture
     def clone(self, parent, url, dest):
