@@ -58,6 +58,23 @@ class IdentityError(ConfigError):
         self.roles = roles
 
 
+class RestartRequired(ConfigError):
+    """Valid settings that a running engine cannot adopt (V12). ``restart``: {setting: reason}."""
+
+    def __init__(self, restart):
+        self.restart = restart
+        self.summary = ('These settings change only with a restart: '
+                        + '; '.join(f'{name} ({why})' for name, why in restart.items())
+                        + '. Nothing in the file was applied. Run: ork stop, then: ork start')
+        super().__init__('Modifica a caldo non consentita: ' + ', '.join(restart) + '. ' + self.summary,
+                         [f'{name}: ' for name in restart])
+
+
+class ReloadBlocked(ConfigError):
+    """The settings are refused because of something outside project.json (the plan, an instructions
+    file): they are checked again without a new edit (V12)."""
+
+
 ROLE_NAMES = ('coder', 'reviewer')
 VERDICTS = ('APPROVED', 'CHANGES_REQUIRED', 'VERIFICATION_PENDING', 'STOP')
 
@@ -120,6 +137,63 @@ def _nonnegative(value):
 
 def _positive(value):
     return _nonnegative(value) and value > 0
+
+
+def _strings(value):
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def _count(minimum):
+    return lambda value: type(value) is int and value >= minimum
+
+
+def _delays(value):
+    return isinstance(value, list) and all(map(_nonnegative, value))
+
+
+def _optional(check):
+    return lambda value: value is None or check(value)
+
+
+def _string(value):
+    return isinstance(value, str)
+
+
+def _git_identity(value):
+    return isinstance(value, dict) and all(
+        isinstance(value.get(k), str) and value[k].strip() and not set(value[k]) & set('\r\n\x00')
+        for k in ('name', 'email'))
+
+
+# V12: a wrong value here would stop a running engine or make its steps fail. These checks apply only to
+# what a reload changes, so a file that already works at start is never refused because of them.
+RELOAD_CHECKS = {
+    'monitoring': {'loop_seconds': _nonnegative, 'report_every_seconds': _nonnegative},
+    'develop': {'stall_limit': _count(1), 'no_change_limit': _count(1), 'agent_error_limit': _count(1),
+                'report_window_chars': _count(0), 'evidence_window_chars': _count(0)},
+    'review': {'max_fix_rounds': _count(1)},
+    'network': {'retry_delays_seconds': _delays, 'git_timeout_seconds': _positive,
+                'outage_backoff_seconds': _delays},
+    'scheduling': {'step_order': _strings},
+    'notifications': {'events': _strings, 'command': _optional(_valid_command)},
+    'logging': {'max_bytes': _optional(_count(0)), 'keep_archives': _optional(_count(0)),
+                'level': lambda v: v in ('DEBUG', 'INFO', 'WARN', 'ERROR', 'CRITICAL')},
+    'env': {'remove_prefixes': _strings, 'remove': _strings, 'set': lambda v: isinstance(v, dict),
+            'agent_private': lambda v: isinstance(v, dict) and all(map(_strings, v.values()))},
+    'instructions': {'code': _string, 'review': _string},
+}
+AGENT_RELOAD_CHECKS = {
+    'timeout_seconds': _positive, 'max_sessions': _count(1), 'capabilities': _strings, 'model_args': _strings,
+    'git_identity': _optional(_git_identity), 'model': _optional(_string),
+    'instructions': lambda v: isinstance(v, dict) and all(map(_string, v.values())),
+    'error_patterns': lambda v: isinstance(v, dict) and all(map(_strings, v.values())),
+}
+# storage: these settings are read each time they are used. The others decide where the project is.
+STORAGE_LIVE = ('ignore', 'scan_seconds', 'backup', 'backup_keep', 'backup_days')
+WHY_REPOSITORIES = 'the working copies on this computer belong to these repositories and branches'
+WHY_STORAGE = 'the project folder is prepared when Orchestrator starts'
+WHY_PROJECT_ID = 'it identifies the saved work and the log'
+WHY_PROJECT_NAME = 'it is also the name of the project folder'
 
 
 def _validate_quota(path, quota, errors):
@@ -223,37 +297,117 @@ class ProjectConfig:
         d.get('env', {}).pop('set', None)
         return d
 
+    def instructions_path(self, role, mode):
+        """File with the instructions of the agent of ``role``, or None for the built-in text."""
+        agent = self.agents.get(self.role_agent(role)) or {}
+        rel = (agent.get('instructions') or {}).get(mode) or (self.data.get('instructions') or {}).get(mode)
+        return self.path(rel) if rel else None
+
     def reload_changes(self, candidate):
-        """Confronta i valori effettivi senza registrare gli argomenti dei comandi."""
+        """Differences between the settings in use and ``candidate``, by name (V12).
+
+        ConfigError for values the engine could not work with, RestartRequired for settings that a running
+        engine cannot adopt: the whole edit is then refused. Command arguments never appear in the text."""
         def changed(old, new):
+            old, new = (x if isinstance(x, dict) else {} for x in (old, new))
             return sorted(k for k in old.keys() | new.keys()
                           if k not in old or k not in new or old[k] != new[k])
 
-        changes = []
-        blocked = []
+        def check(prefix, values, fields, checks):
+            errors.extend(f'{prefix}.{f}: valore non valido' for f in fields
+                          if f in values and f in checks and not checks[f](values[f]))
+
+        changes, errors, restart = [], [], {}
         for key in changed(self.data, candidate.data):
             old, new = self.data.get(key), candidate.data.get(key)
+            fields = changed(old, new)
             if key == 'workers':
-                for field in changed(old, new):
+                for field in fields:
                     if field not in DEFAULTS['workers']:
-                        blocked.append('workers.' + field)
+                        errors.append(f'workers.{field}: impostazione sconosciuta')
                     else:
                         changes.append(f'workers.{field}: {old[field]} -> {new[field]}')
-            elif key == 'validation':
-                changes.extend('validation.' + field for field in changed(old, new))
             elif key == 'autonomy':
                 # V06: modificabile a caldo; vale per i task non ancora avviati.
                 changes.append(f'autonomy: {old} -> {new}')
-            elif key == 'agents' and self.agents.keys() == candidate.agents.keys():
-                for aid in sorted(self.agents):
-                    for field in changed(self.agents[aid], candidate.agents[aid]):
-                        target = changes if field in ('command', 'commands') else blocked
-                        target.append(f'agents.{aid}.{field}')
+            elif key == 'agents':
+                self._agent_changes(candidate, changed, check, changes)
+            elif key == 'roles':
+                changes.extend(f'roles.{r}: {old.get(r)} -> {new.get(r)}' for r in fields)
+            elif key == 'governance':
+                changes.extend('governance.' + field for field in fields)
+                errors.extend(candidate.governance_errors())
+            elif key == 'project':
+                for field in fields:
+                    if field == 'id':
+                        restart['project.id'] = WHY_PROJECT_ID
+                    elif field == 'name' and self._folder_from_name():
+                        restart['project.name'] = WHY_PROJECT_NAME
+                    else:
+                        changes.append('project.' + field)
+            elif key == 'repositories':
+                restart['repositories'] = WHY_REPOSITORIES
+            elif key == 'storage':
+                if not old or not new:
+                    restart['storage'] = WHY_STORAGE
+                    continue
+                for field in fields:
+                    if field in STORAGE_LIVE:
+                        changes.append('storage.' + field)
+                    else:
+                        restart['storage.' + field] = WHY_STORAGE
+            elif isinstance(new, dict) or (new is None and isinstance(old, dict)):
+                changes.extend(f'{key}.{field}' for field in fields)
+                if key == 'limits':
+                    errors.extend(f'limits.{f}: numero non negativo o null' for f in fields
+                                  if new.get(f) is not None and not _nonnegative(new[f]))
+                else:
+                    check(key, new or {}, fields, RELOAD_CHECKS.get(key, {}))
+            elif key in RELOAD_CHECKS:
+                errors.append(f'{key}: oggetto richiesto')
             else:
-                blocked.append(key)
-        if blocked:
-            raise ConfigError('Modifica a caldo non consentita: ' + ', '.join(blocked))
+                changes.append(key)  # not a setting of the engine
+        if errors:
+            raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors), errors)
+        if restart:
+            raise RestartRequired(restart)
         return changes
+
+    def _agent_changes(self, candidate, changed, check, changes):
+        for aid in sorted(self.agents.keys() | candidate.agents.keys()):
+            if aid not in candidate.agents:
+                changes.append(f'agents.{aid}: removed')
+                continue
+            before, after = self.agents.get(aid), candidate.agents[aid]
+            fields = changed(before, after)
+            check(f'agents.{aid}', after, fields, AGENT_RELOAD_CHECKS)
+            if before is None:
+                changes.append(f'agents.{aid}: added')
+            else:
+                changes.extend(f'agents.{aid}.{field}' for field in fields)
+
+    def _folder_from_name(self):
+        st = self.data.get('storage') or {}
+        return st.get('mode') == 'gdrive' and not st.get('project_dir')
+
+    def governance_errors(self):
+        """Checks for a governance that changes while the engine runs (V12): nobody may be locked out."""
+        g, errors = self.data['governance'], []
+        for field in ('operator_roles', 'plan_approvers'):
+            if not _strings(g[field]):
+                errors.append(f'governance.{field}: lista di ruoli')
+        for hid, human in g['humans'].items():
+            if not _strings(human.get('roles', [])):
+                errors.append(f'governance.humans.{hid}.roles: lista di ruoli')
+        if not all(isinstance(v, str) and v for v in g['question_routing'].values()):
+            errors.append('governance.question_routing: un ruolo per ogni categoria')
+        if not errors and not any(map(self.is_operator, g['humans'])):
+            errors.append('governance.humans: at least one person needs one of the roles in '
+                          'governance.operator_roles, or nobody could stop or resume the work')
+        who = g.get('default_human')
+        if who is not None and (not isinstance(who, str) or who not in g['humans']):
+            errors.append('governance.default_human: use one of the IDs in governance.humans')
+        return errors
 
     # --- validazione
     def validate(self):

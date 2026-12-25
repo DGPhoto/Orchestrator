@@ -214,6 +214,20 @@ class Pipeline:
     def labels(self):
         return self.cfg.data['review']['verdict_labels']
 
+    def agent_for(self, step, t):
+        """Agent that does this step of the task now (V12), None for a step without an agent.
+
+        Roles can change while a task is under way. The reviewer never judges a change it wrote itself: if the
+        last change was written by the agent that is now the reviewer, the present coder reviews it."""
+        if step == STEP_DEVELOP:
+            return self.cfg.role_agent('coder')
+        if step != STEP_REVIEW:
+            return None
+        coder, reviewer = self.cfg.role_agent('coder'), self.cfg.role_agent('reviewer')
+        if (t or {}).get('developed_by') == reviewer and 'review' in self.cfg.agents[coder]['capabilities']:
+            return coder
+        return reviewer
+
     def canonical_verdict(self, value):
         labels = self.labels()
         if not isinstance(value, str):
@@ -370,6 +384,8 @@ class Pipeline:
                 t.pop('refresh_journal', None)
             if require_head and g.sha(repo) != t['expected_head']:
                 raise IntegrityError('HEAD del task cambiato fuori dall\'orchestratore')
+            if t.get('coder_turn') and g.sha(repo) == t['expected_head']:
+                self.coder_changes(task, t, repo, g)  # a turn that ended early: its files have an author too
         except IntegrityError as ex:
             raise TaskBlocked('technical', str(ex), topic='working_copy')
         return repo, g, br
@@ -414,6 +430,34 @@ class Pipeline:
             return g.changed(repo, self.perimeter(task), prune=prune)
         g.run(repo, 'read-tree', cj['tree'])  # the index is ours, whatever the agent did with it
         return g.changed(repo, self.perimeter(task), prune=prune, ref=cj['tree'], extra=cj['files'])
+
+    def begin_turn(self, t, agent_id, files):
+        """Record, before the coder starts, who is about to write and on which files (V12). The record is durable:
+        a stop, a usage limit, an error or a crash of the engine cannot hide the author of what stays on disk."""
+        if not files:
+            t['head_author'] = t.get('developed_by')  # nothing pending: the last change is the present commit
+        t['coder_turn'] = {'agent': agent_id, 'files': files}
+        self.ctx.save_task(t)
+
+    def coder_changes(self, task, t, repo, g):
+        """Files changed by the coder, without those outside the task. Closes the open turn: if the files are not
+        those of its start, its agent is the author; if nothing is left, the author is that of the present commit.
+
+        Only after the checks of the Git settings and of HEAD: the clone may have been altered by the agent."""
+        paths, bad = self.changes(task, t, repo, g, prune=True)
+        if bad:
+            t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
+            self.ctx.log.warn('TASK', f"{t['id']}: scartati {len(bad)} file fuori perimetro: {bad[:10]}", task=t['id'], event='discarded')
+        turn = t.get('coder_turn')
+        if turn and fingerprint(repo, paths) != turn['files']:
+            t['developed_by'] = turn['agent'] if paths else t.get('head_author') or turn['agent']
+        t.pop('coder_turn', None)
+        return paths
+
+    def author_identity(self, t):
+        """Git identity of who wrote the change: the roles may have changed since the work was done (V12)."""
+        author = t.get('developed_by')
+        return self.cfg.agents[author if author in self.cfg.agents else self.cfg.role_agent('coder')].get('git_identity')
 
     def fetch_base(self, repo, g, d, ib, rc, current):
         if rc.get('push', True):
@@ -555,8 +599,7 @@ class Pipeline:
             raise TaskBlocked('technical', 'Commit di merge diverso dai file verificati', topic='working_copy')
         trailer = self.repo_cfg(task).get('commit_trailer')
         message = [f"merge: {cj['branch']} in {tid}, both changes kept"] + ([trailer] if trailer else [])
-        cj['commit'] = g.commit_merge(repo, message, (cj['prev_head'], cj['merge_with']),
-                                      self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity'))
+        cj['commit'] = g.commit_merge(repo, message, (cj['prev_head'], cj['merge_with']), self.author_identity(t))
         window = self.cfg.data['develop']['report_window_chars']
         t['pending_coder_report'] = data['report'][-window:] if window > 0 else ''
         t.update(agent_status='DONE', mandate_changed=False)
@@ -721,7 +764,7 @@ class Pipeline:
         job_dir = self.agent_job_dir(tid, 'recover-' + mode)
         scratch = unique_dir(self.task_dir(tid) / 'protocol-recovery', lambda ident: ident)
         role = 'coder' if mode == 'code' else 'reviewer'
-        agent_id = self.cfg.role_agent(role)
+        agent_id = self.agent_for(STEP_DEVELOP if mode == 'code' else STEP_REVIEW, t)
         self.ctx.log.info('PROTOCOL', f'{tid}: recupero del formato ({mode}), fuori dal clone', task=tid,
                           agent=agent_id, event='protocol_recovery')
         res = self.run_agent(agent_id, 'recover_' + mode, prompt, scratch, job_dir, tid, cancel)
@@ -835,7 +878,6 @@ class Pipeline:
         recovering = t.get('protocol_recovery') is not None
         if recovering:
             partial, _ = self.changes(task, t, repo, g)
-            before = fingerprint(repo, partial)
             res, job_dir = self.recover_protocol(task, t, 'code', repo, g, partial, cancel)
             if res is None:
                 return
@@ -844,6 +886,8 @@ class Pipeline:
             notices = []
             if bad:
                 t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
+            before = fingerprint(repo, partial)
+            self.begin_turn(t, agent_id, before)  # before the notices are taken: a crash must not lose them
             if t.get('discarded'):
                 notices.append('SCARTATI: l\'orchestratore ha annullato le modifiche a questi file fuori perimetro: '
                                + ', '.join(t['discarded'])[:2000] + '. Non riscriverli; se il contenuto serve, usa un percorso consentito.')
@@ -867,17 +911,25 @@ class Pipeline:
                            'non eseguire merge, checkout o cherry-pick.')
             if conflict:
                 prompt += '\n' + self.conflict_prompt(t)
-            before = fingerprint(repo, partial)
             job_dir = self.agent_job_dir(tid, 'develop')
             self.ctx.log.info('TASK', f'{tid}: sviluppo avviato ({agent_id}, {len(partial)} file parziali)', task=tid, agent=agent_id, event='develop_start')
             res = self.run_agent(agent_id, 'code', prompt, repo, job_dir, tid, cancel)
             self.account(agent_id, 'coder', res)
+        # When the step ends here the turn stays open: after a STOP no Git command can run. The next check_repo closes
+        # it, before anybody else works on the files.
         if res.kind == 'cancelled':
             t['counters']['interrupted'] += 1
             raise Interrupted(f'{tid}: giro di sviluppo interrotto da STOP; lavoro parziale conservato')
+        if not res.ok and res.kind not in ('invalid_output', 'timeout'):
+            self.agent_failure(agent_id, res, t, 'Sviluppo')
+            return
+        if git_config_fingerprint(repo) != t.get('git_config_fp'):
+            raise TaskBlocked('technical', 'L\'agente ha modificato la configurazione Git del clone: nessun comando Git eseguito su quel clone', topic='agent_changed_copy')
+        if g.sha(repo) != t['expected_head']:
+            raise TaskBlocked('technical', 'L\'agente ha modificato HEAD (commit o checkout non autorizzati)', topic='agent_changed_copy')
+        paths = self.coder_changes(task, t, repo, g)
         if res.kind == 'timeout':
-            now, _ = self.changes(task, t, repo, g, prune=True)
-            progress = now != partial or fingerprint(repo, now) != before
+            progress = fingerprint(repo, paths) != before
             t['counters']['stalls'] = 0 if progress else t['counters']['stalls'] + 1
             limit = self.cfg.data['develop']['stall_limit']
             if t['counters']['stalls'] >= limit and conflict:
@@ -885,21 +937,10 @@ class Pipeline:
             if t['counters']['stalls'] >= limit:
                 raise TaskBlocked('technical', f'Agente interrotto {limit} volte di fila senza modificare file; log {res.log_path}',
                                   topic='stalled', who=self.who(agent_id), n=limit)
-            self.ctx.log.info('TASK', f'{tid}: giro oltre il tempo massimo; {len(now)} file in lavorazione conservati, si riprende al prossimo giro',
+            self.ctx.log.info('TASK', f'{tid}: giro oltre il tempo massimo; {len(paths)} file in lavorazione conservati, si riprende al prossimo giro',
                               task=tid, agent=agent_id, event='develop_timeout')
             return
-        if not res.ok and res.kind != 'invalid_output':
-            self.agent_failure(agent_id, res, t, 'Sviluppo')
-            return
         t['counters']['stalls'] = 0
-        if git_config_fingerprint(repo) != t.get('git_config_fp'):
-            raise TaskBlocked('technical', 'L\'agente ha modificato la configurazione Git del clone: nessun comando Git eseguito su quel clone', topic='agent_changed_copy')
-        if g.sha(repo) != t['expected_head']:
-            raise TaskBlocked('technical', 'L\'agente ha modificato HEAD (commit o checkout non autorizzati)', topic='agent_changed_copy')
-        paths, bad = self.changes(task, t, repo, g, prune=True)
-        if bad:
-            t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
-            self.ctx.log.warn('TASK', f'{tid}: scartati {len(bad)} file fuori perimetro: {bad[:10]}', task=tid, event='discarded')
         if res.kind == 'invalid_output':
             self.protocol_failure(task, t, 'code', repo, paths, res, job_dir)
             return
@@ -1077,7 +1118,7 @@ class Pipeline:
             t['publish_journal'] = {'prev': t['expected_head'], 'paths': sorted(paths)}
             self.ctx.save_task(t)
             g.run(repo, 'add', '--', *paths)
-            ident = self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity')
+            ident = self.author_identity(t)
             msg = t.pop('summary', None) or f"{task.get('commit_prefix', 'feat')}: {task['id']} {task['title']}"[:200]
             trailer = self.repo_cfg(task).get('commit_trailer')
             g.run(repo, 'commit', '-m', msg, *(['-m', trailer] if trailer else []), identity=ident)
@@ -1164,7 +1205,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         perim = self.perimeter(task)
         paths, _ = g.changed(repo, perim)
         before = fingerprint(repo, paths)
-        agent = self.cfg.role_agent('reviewer')
+        agent = self.agent_for(STEP_REVIEW, t)
         if t.get('protocol_recovery'):
             res, job_dir = self.recover_protocol(task, t, 'review', repo, g, paths, cancel)
             if res is None:
@@ -1216,14 +1257,22 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         rc = self.repo_cfg(task)
         if g.sha(repo) != candidate or not g.clean(repo) or (rc.get('push', True) and g.remote_ref(repo, br) != candidate):
             raise TaskBlocked('technical', 'Candidato modificato: review interrotta', topic='changed_during_review')
-        agent_id = self.cfg.role_agent('reviewer')
+        agent_id = self.agent_for(STEP_REVIEW, t)
+        if t.get('developed_by') == agent_id:
+            # The author is now the reviewer, and the new coder cannot review: it looks at the work as coder first.
+            t.pop('developed_by')
+            self.clear_protocol(t)
+            t.update(step=STEP_DEVELOP, mandate_changed=True, validation_ok=False, verdict=None, last_review=None, agent_status=None,
+                     feedback='I ruoli sono cambiati: il lavoro esistente è di un altro agente. Controllalo rispetto al mandato, '
+                              'correggi ciò che serve e rispondi DONE solo se è completo.')
+            return
         if t.get('protocol_recovery') is not None:
             res, job_dir = self.recover_protocol(task, t, 'review', repo, g, [], cancel)
             if res is None:
                 return
         else:
-            agent_cfg = self.cfg.agents[agent_id]
-            prompt = self.review_prompt(task, t, agent_cfg)
+            # Always the instructions of the reviewer role: they are part of the mandate of the gate.
+            prompt = self.review_prompt(task, t, self.cfg.agents[self.cfg.role_agent('reviewer')])
             job_dir = self.agent_job_dir(tid, 'review')
             self.ctx.log.info('TASK', f'{tid}: review avviata ({agent_id}) sul candidato {candidate[:12]}', task=tid, agent=agent_id, event='review_start')
             res = self.run_agent(agent_id, 'review', prompt, repo, job_dir, tid, cancel)
