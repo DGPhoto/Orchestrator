@@ -409,9 +409,10 @@ def target_kind(c, target):
     return 'new' if not any(p.name != INSTALL_LOCK for p in target.iterdir()) else 'foreign'
 
 
-def project_folders(c, target):
-    """The projects this installation can know: those in <engine>/instances, the default project of the
-    settings and the project chosen with ORCH_INSTANCE (the variable that ``ork`` also reads)."""
+def project_places(c, target):
+    """Every path of the projects this installation can know: those in <engine>/instances, the default project
+    of the settings and the project chosen with ORCH_INSTANCE (the variable that ``ork`` also reads). The same
+    project can be there twice, through a link and with its real path: ``check_overlap`` needs both."""
     found = []
     instances = target / 'instances'
     if instances.is_dir():
@@ -423,8 +424,13 @@ def project_folders(c, target):
     chosen = c.env.get('ORCH_INSTANCE')
     if chosen and _resolve(chosen).is_dir():
         found.append(_resolve(chosen))
+    return found
+
+
+def project_folders(c, target):
+    """The projects of ``project_places``, each one once."""
     unique = []
-    for folder in found:
+    for folder in project_places(c, target):
         if not any(_same_folder(folder, other) for other in unique):
             unique.append(folder)
     return unique
@@ -439,8 +445,11 @@ def _same_folder(one, other):
 
 
 def project_paths(project):
-    """The project folder and the folder of its files (storage.project_dir), read tolerantly."""
+    """The project folder, as written and without links, and the folder of its files (storage.project_dir),
+    read tolerantly."""
     paths = [project]
+    if _resolve(project) != project:
+        paths.append(_resolve(project))
     try:
         data = json.loads((project / 'project.json').read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
@@ -1151,6 +1160,9 @@ def remove_shortcuts(s, target, manifest):
                 s.say('The icon {} could not be removed: {}. Delete it yourself.'.format(value, reason_of(ex)), 'WARN')
                 continue
             s.say('Removed the icon ' + value)
+        elif _unreadable(path):
+            s.say('The icon {} was left there: this program is not allowed to read it. If it opens Orchestrator, '
+                  'delete it yourself.'.format(value), 'WARN')
         else:
             s.say('{} was changed after the installation: it was left as it is.'.format(value), 'WARN')
 
@@ -1477,7 +1489,7 @@ def install(s):
             previous = read_manifest(target) or {}
             names = managed_names(kind, previous)
             with ProjectsHeld(c, target, 'installation', check=kind != 'new'):
-                check_overlap(target, names, project_folders(c, target), 'installation')
+                check_overlap(target, names, project_places(c, target), 'installation')
                 if kind == 'update':
                     confirm_replacing(s, target, names, previous)
                 manifest = install_files(s, target, kind, previous, version)
@@ -1581,8 +1593,13 @@ def finish_install(s, target, manifest, previous):
 
     s.step('Typing "ork" or "orchestrator" in any terminal window')
     if manifest['path'] and not s.opts.no_path:
-        manifest['path'] = add_to_path(s, target)
-        s.say('Orchestrator is already in your command list (PATH).', 'OK')
+        done = add_to_path(s, target)
+        if done:
+            manifest['path'] = done
+            s.say('Orchestrator is already in your command list (PATH).', 'OK')
+        else:                                         # the earlier record stays: a removal still needs it
+            s.say('The command list (PATH) could not be checked or changed. If "ork" is not found, use: '
+                  + str(target / launcher_name(c)), 'WARN')
     elif s.opts.no_path:
         s.say('Skipped (--no-path). You can always use: ' + str(target / launcher_name(c)))
     elif s.confirm('Add {} to your command list (PATH), so you can type "ork" in any new terminal window?'
@@ -1757,7 +1774,7 @@ def remove_installation(s, target, manifest):
     inventory = read_inventory(manifest)
     kept = None
     with ProjectsHeld(c, target, 'removal'):
-        check_overlap(target, names, projects, 'removal')
+        check_overlap(target, names, project_places(c, target), 'removal')
         s.say('This removes Orchestrator from {}, its icons and its entry in your command list (PATH).'
               .format(target))
         s.say('Your projects are kept.')

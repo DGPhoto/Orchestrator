@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from test_v07_support import ROOT, FakeExecutor, V07Case, installer  # noqa: I001
 from orchestrator.ui import home
@@ -86,6 +87,35 @@ class DesktopDenied(V07Case):
         self.assertIn(f'The icon {icon} could not be removed', self.text)
         self.assertFalse((self.target / 'orchestrator').exists())
 
+    def test_icon_that_cannot_be_read_is_not_called_changed(self):
+        self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
+        icon = self.desktop / 'Orchestrator.command'
+
+        def denied(path, *args, **kwargs):
+            if str(path) == str(icon):
+                raise PermissionError(1, 'Operation not permitted', str(path))
+            return open(path, *args, **kwargs)
+
+        self.ex = DeniedFiles(self.desktop)
+        with patch.object(installer, 'open', denied, create=True):
+            self.assertEqual(self.install('--uninstall', '--yes', '--target', str(self.target)), 0, self.text)
+        self.assertIn(f'The icon {icon} was left there: this program is not allowed to read it', self.text)
+        self.assertNotIn('was changed after the installation', self.text)
+        self.assertTrue(icon.is_file())
+
+    def test_update_never_claims_a_command_list_it_could_not_write(self):
+        self.platform = 'linux'
+        self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
+        recorded = self.manifest()['path']
+        for name in recorded:                         # the lines were deleted, then the files were protected
+            Path(name).write_text('mine\n', encoding='utf-8')
+        self.ex = DeniedFiles(*recorded)
+        self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
+        self.assertNotIn('already in your command list', self.text)
+        self.assertIn('The command list (PATH) could not be checked or changed', self.text)
+        self.assertIn(f'If "ork" is not found, use: {self.target / "ork"}', self.text)
+        self.assertEqual(self.manifest()['path'], recorded)
+
     def test_protected_profile_does_not_stop_the_installation(self):
         self.platform = 'linux'
         bashrc = self.home / '.bashrc'
@@ -151,7 +181,6 @@ class WindowsFolder(V07Case):
         self.assertIsNone(installer.installed_target(self.computer()))
 
     def test_removal_still_finds_the_old_default_without_settings(self):
-        from unittest.mock import patch
         old = self.root / 'drive' / 'Orchestrator'
         self.assertEqual(self.install('--yes', '--target', str(old)), 0, self.text)
         home.save_settings(self.settings_file(), {})
@@ -289,6 +318,35 @@ class ProjectsListedOnce(V07Case):
         home.set_default_instance(self.settings_file(), project)
         self.assertEqual(installer.project_folders(self.computer(), self.target),
                          [self.target / 'instances' / 'demo'])
+
+    def linked_project_in_engine_files(self):
+        """<engine>/instances/demo is a link to a project in <engine>/examples, which an update replaces."""
+        self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
+        project = self.make_project(self.target / 'examples' / 'demo')
+        (self.target / 'instances').mkdir()
+        try:
+            (self.target / 'instances' / 'demo').symlink_to(project, target_is_directory=True)
+        except OSError:
+            self.skipTest('links need a privilege on this system')
+        return project
+
+    def check_refused(self, project):
+        for args in (('--yes',), ('--uninstall', '--yes')):
+            with self.subTest(args=args):
+                self.assertEqual(self.install(*args, '--target', str(self.target)), 1, self.text)
+                self.assertIn(f'The project folder {project} is inside {self.target / "examples"}', self.text)
+                self.assertEqual((project / 'state' / 'notes.json').read_text(), '{"keep": true}')
+                self.assertTrue((self.target / 'instances' / 'demo' / 'project.json').is_file())
+                self.assertTrue((self.target / 'orchestrator').is_dir())
+                self.assertFalse((self.target / installer.KEPT).exists())
+
+    def test_linked_default_project_in_engine_files_is_refused(self):
+        project = self.linked_project_in_engine_files()
+        home.set_default_instance(self.settings_file(), project)
+        self.check_refused(project)
+
+    def test_link_alone_to_engine_files_is_refused(self):
+        self.check_refused(self.linked_project_in_engine_files())
 
     def test_different_projects_are_all_listed(self):
         one = self.make_project(self.target / 'instances' / 'one')
