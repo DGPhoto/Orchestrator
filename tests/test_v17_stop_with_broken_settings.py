@@ -157,10 +157,10 @@ class EngineKeepsCheckingRoles(Env):
         self.assertFalse(self.svc.svc.get('paused'))
 
     def test_published_identity_is_the_one_in_use(self):
-        # Identities cannot change while running: an edited default is rejected and not published.
+        # Identities change while running (V12): an edited default is applied and published.
         project = self.project()
         project['governance']['default_human'] = 'po'
         write_json(self.instance / 'project.json', project)
         self.svc._reload_config()
         self.svc.save_svc()
-        self.assertEqual(read_json(self.instance / 'state' / 'service.json')['default_human'], 'op')
+        self.assertEqual(read_json(self.instance / 'state' / 'service.json')['default_human'], 'po')

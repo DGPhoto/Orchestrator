@@ -104,8 +104,6 @@ class ReloadTests(Env):
                 ('repositories', lambda d: d['repositories']['app'].update(url='another')),
                 ('repositories', lambda d: d['repositories']['app']['integration_branches'].update(other={})),
                 ('project', lambda d: d['project'].update(id='other')),
-                ('agents.alpha.git_identity', lambda d: d['agents']['alpha']['git_identity'].update(name='X')),
-                ('roles', lambda d: d['roles'].update(coder='beta', reviewer='alpha')),
             ):
                 data = self.project(workers={'development': 2})
                 mutate(data)

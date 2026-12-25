@@ -18,7 +18,7 @@ CATALOG = {
     'budget_reached': ('WARN', 'The budget limit was reached.'),
     'budget_set': ('INFO', 'The budget limit was updated.'),
     'budget_window': ('INFO', 'A new budget period started.'),
-    'config_reload_pending': ('INFO', 'New settings are waiting to take effect.'),
+    'config_reload_pending': ('INFO', 'Settings changed, they will apply after the current task.'),
     'config_reload_rejected': ('ERROR', 'Invalid settings. The previous settings remain in use.'),
     'config_reload_warning': ('WARN', 'Please check the new settings.'),
     'config_reloaded': ('OK', 'The new settings took effect.'),
@@ -222,6 +222,8 @@ def describe(record, tz=None):
             n = int(count.group(1))
             phrase = (f'The files in the project folder ({n}) were saved as the first version.' if n
                       else 'The project folder is empty: the project starts from zero.')
+    elif event == 'config_reload_rejected':
+        phrase = str(data.get('summary') or phrase)
     elif event == 'step_start':
         phrase = {
             'develop': 'Starting work on changes.',

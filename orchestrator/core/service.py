@@ -18,8 +18,8 @@ from typing import NamedTuple
 
 from ..adapters import make_adapter
 from ..adapters.provider_limits import describe
-from .config import ConfigError, load_config
-from .eventlog import EventLog, read_events
+from .config import ConfigError, ReloadBlocked, load_config
+from .eventlog import LEVELS, EventLog, read_events
 from .gitops import StopRequested
 from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
@@ -124,6 +124,7 @@ class Service:
         plan = store.get('plan/current.json', None)
         # Everything was readable: replace the old values all together.
         self.config, self._checked_source, self._read_error = config, config.source, None
+        self._rejected = None  # last refusal written in the log: (content of project.json, reason)
         self.log, self.store, self.services, self.questions = log, store, services, questions
         self.svc, self.plan, self._adapters = svc, plan, {}
         self.pipeline = Pipeline(self)
@@ -594,6 +595,7 @@ class Service:
                 sid: (agent.get('quota') or {}).get('backoff_seconds')
                 for sid, agent in self.config.agents.items()
             })
+            self.release_agents()
             if managed_token:
                 from .managed import probation
                 if not probation(self, managed_token):
@@ -604,14 +606,13 @@ class Service:
 
     # ------------------------------------------------------------------ ciclo principale
     def run_forever(self):
-        loop = float(self.config.data['monitoring']['loop_seconds'])
         interrupted = False
         try:
             while True:
                 self.tick()
                 if self.stopping and not self.jobs:
                     break
-                self.clock.sleep(loop)
+                self.clock.sleep(float(self.config.data['monitoring']['loop_seconds']))
         except KeyboardInterrupt:
             # An OS/console interrupt is not an authenticated operator STOP.
             # Cancel safely and preserve work; allow the supervisor to recover.
@@ -668,13 +669,18 @@ class Service:
         try:
             candidate = load_config(self.instance, source)
             changes = self.config.reload_changes(candidate)
-            if changes and self.plan is not None:
-                errors, _ = validate_plan(self.plan, candidate, candidate.data['workers']['development'])
-                if errors:
-                    raise ConfigError('Piano installato incompatibile: ' + '; '.join(errors))
+            if changes:
+                self.check_reload(candidate)
         except (ConfigError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError) as ex:
-            self._checked_source = source
-            self.log.error('CONFIG', f'project.json rifiutato: {ex}', event='config_reload_rejected')
+            if not isinstance(ex, ReloadBlocked):
+                self._checked_source = source
+            if self._rejected != (source, str(ex)):
+                self._rejected = (source, str(ex))
+                self.log.error('CONFIG', f'project.json rifiutato: {ex}', event='config_reload_rejected',
+                               restart=sorted(getattr(ex, 'restart', ())),
+                               summary=getattr(ex, 'summary', 'The new settings have a problem and were not applied. '
+                                               'The previous settings remain in use. The reason is in '
+                                               'logs/orchestrator.log'))
             return True
         if changes and self.jobs:
             digest = hashlib.sha256(source).hexdigest()
@@ -695,15 +701,110 @@ class Service:
             previous.update(jobs=jobs, message=message)
             self.svc['config_reload_pending'] = previous
             return False
-        self._checked_source = source
+        self._checked_source, self._rejected = source, None
         if changes:
-            self.config = candidate
-            self.pipeline.cfg = candidate
-            self.publish_identity()
-            self._adapters.clear()
+            self.apply_config(candidate)
             self.log.info('CONFIG', 'project.json aggiornato: ' + ', '.join(changes),
                           event='config_reloaded', changes=changes)
         return True
+
+    def check_reload(self, candidate):
+        """Checks that need more than project.json: the installed plan, the adapters, the instructions files."""
+        if self.plan is not None:
+            errors, _ = validate_plan(self.plan, candidate, candidate.data['workers']['development'])
+            if errors:
+                raise ReloadBlocked('Piano installato incompatibile: ' + '; '.join(errors))
+        for aid, agent in candidate.agents.items():
+            if agent != self.config.agents.get(aid):
+                make_adapter(aid, agent, candidate.data['env'], self.clock)
+        for role, mode in (('coder', 'code'), ('reviewer', 'review')):
+            path = candidate.instructions_path(role, mode)
+            if path is None or path == self.config.instructions_path(role, mode):
+                continue
+            try:
+                path.read_text(encoding='utf-8')
+            except (OSError, ValueError) as ex:
+                raise ReloadBlocked(f'File di istruzioni non leggibile per roles.{role}: {path} ({type(ex).__name__})') from ex
+
+    def apply_config(self, candidate):
+        """Adopt valid settings while no step is running; the waiting work goes to the agents now in charge (V12)."""
+        old = self.config
+        roles_changed = old.data['roles'] != candidate.data['roles']
+        replaced = {aid for aid, agent in old.agents.items()
+                    if aid in candidate.agents and agent['adapter'] != candidate.agents[aid]['adapter']}
+        if roles_changed:
+            for t in self.store.tasks().values():
+                # Work of an earlier version has no author recorded: until now it was of the coder.
+                if t.get('started') and t.get('status') != DONE and not t.get('developed_by'):
+                    t['developed_by'] = old.role_agent('coder')
+                    self.store.save_task(t)
+        self.config = candidate
+        self.pipeline.cfg = candidate
+        self._adapters.clear()
+        self.publish_identity()
+        self.svc['project_name'] = candidate.project_name
+        if old.data['limits'] != candidate.data['limits']:
+            self.svc['budget_notified'] = None
+        lc = candidate.data['logging']
+        if old.data['logging'] != lc:
+            self.log.max_bytes, self.log.keep_archives = lc.get('max_bytes'), lc.get('keep_archives')
+            self.log.min_level = LEVELS.get(lc.get('level'), LEVELS['INFO'])
+        self.release_agents(replaced)
+        self._requeue_waiting(roles_changed or bool(replaced))
+        self._reroute_questions()
+        self.save_svc()
+
+    def release_agents(self, replaced=()):
+        """Forget what was waiting for an agent that is no longer in charge. Also at start: the settings may have
+        changed while Orchestrator was stopped. The usage limit of an agent still listed is kept: it is still true."""
+        active = set(self.config.data['roles'].values()) - set(replaced)
+        for q in self.questions.items(OPEN):
+            sid = q.get('service')
+            if sid and not sid.startswith('network:') and sid not in active:
+                self.questions.withdraw(q['id'], f'{sid} no longer has to do this work')
+        gone = [sid for sid, s in self.services.data.items() if not sid.startswith('network:') and (
+            sid not in self.config.agents
+            or (sid in replaced and s['status'] != DISABLED)
+            or (sid not in active and s['status'] == REQUIRES_HUMAN))]
+        for sid in gone:
+            del self.services.data[sid]
+        if gone:
+            self.services.save()
+
+    def _requeue_waiting(self, agents_changed):
+        """The scheduler decides again, with the new settings, for the tasks that were waiting."""
+        for t in self.store.tasks().values():
+            if t.get('status') == DONE:
+                continue
+            before = copy.deepcopy(t)
+            if t.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
+                t['status'] = READY
+                t.pop('waiting_reason', None)
+                t.pop('development_wait', None)
+            if agents_changed:
+                t['counters'].update(agent_errors=0, protocol_errors=0)  # they were about the agents before
+            pending, task = t.get('protocol_recovery'), self.task(t['id'])
+            if pending and task:
+                try:
+                    same = pending.get('mandate') == self.pipeline.mandate(task)
+                except TaskBlocked:
+                    same = True  # instructions already missing before this edit: the step itself reports it
+                if not same:
+                    # A reply given for other instructions is not repaired: the step is done again on the same work.
+                    self.pipeline.clear_protocol(t)
+            if t != before:
+                self.store.save_task(t)
+
+    def _reroute_questions(self):
+        """An open question for a role that nobody has any more goes to the role now in charge of its category."""
+        humans, moved = self.config.data['governance']['humans'], False
+        for q in self.questions.items(OPEN):
+            if q['recipient'] not in humans and not self.config.humans_with_role(q['recipient']):
+                to = self.config.route_question(q.get('category'))
+                moved = moved or to != q['recipient']
+                q['recipient'] = to
+        if moved:
+            self.questions.save()
 
     def tick(self):
         with process_scope(self.process_registry, '_coordinator', self.cancel_all):
@@ -1034,7 +1135,7 @@ class Service:
             return Hold(WAITING_SERVICE, f'branch {ib} in quarantena',
                         f'waits: branch {ib} must be checked first, see the open questions')
         role = AGENT_STEPS.get(step)
-        agent = self.config.role_agent(role) if role else None
+        agent = self.pipeline.agent_for(step, s)
         step_lane = self._step_lane(task, step, running_steps, workers)
         agent_lane = self._agent_lane(agent)
         unverified = None
@@ -1108,8 +1209,7 @@ class Service:
     # ------------------------------------------------------------------ esecuzione
     def launch(self, task, s, step):
         tid = task['id']
-        role = AGENT_STEPS.get(step)
-        agent = self.config.role_agent(role) if role else None
+        agent = self.pipeline.agent_for(step, s)
         if agent:
             self.services.note_attempt(agent)
         if not s.get('started') and 'autonomy' not in s:
@@ -1301,7 +1401,8 @@ class Service:
     # ------------------------------------------------------------------ stato generale
     def update_status(self):
         prev = self.svc.get('status')
-        degraded = bool(self._process_holds) or any(s['status'] in (REQUIRES_HUMAN, DISABLED) for s in self.services.data.values()) or bool(self.svc.get('quarantined'))
+        services = self.used_services()
+        degraded = bool(self._process_holds) or any(s['status'] in (REQUIRES_HUMAN, DISABLED) for s in services) or bool(self.svc.get('quarantined'))
         reason = ''
         if self.svc.get('safe_mode'):
             st, reason = SVC_SAFE_MODE, self.svc['safe_mode'].get('reason', '')
@@ -1327,11 +1428,11 @@ class Service:
                 st_list = [(states.get(t['id']) or {}).get('status') for t in remaining]
                 if any(x == WAITING_BUDGET for x in st_list):
                     st, reason = SVC_WAITING_BUDGET, self.svc.get('budget_notified') or 'limite raggiunto'
-                elif (any(s['status'] == REQUIRES_HUMAN for s in self.services.data.values())
+                elif (any(s['status'] == REQUIRES_HUMAN for s in services)
                       and (WAITING_SERVICE in st_list or self.questions.items(OPEN))):
                     # V29: a sign-in, a missing program or an ended subscription never end by waiting.
                     st, reason = SVC_WAITING_HUMAN, 'an AI assistant needs your attention'
-                elif any(x == WAITING_SERVICE for x in st_list) or any(s['status'] in WAITING for s in self.services.data.values()):
+                elif any(x == WAITING_SERVICE for x in st_list) or any(s['status'] in WAITING for s in services):
                     st, reason = self.service_wait(states, remaining)
                 elif self.questions.items(OPEN) or any(self.missing_approvals(t, 'start') or ((states.get(t['id']) or {}).get('step') == STEP_INTEGRATE and self.missing_approvals(t, 'integrate')) for t in remaining):
                     st, reason = SVC_WAITING_HUMAN, f'{len(self.questions.items(OPEN))} domande aperte o approvazioni mancanti'
@@ -1363,9 +1464,14 @@ class Service:
                 self.services.save()
                 self.notify('service_requires_human', f"wait:{sid}:{s.get('since')}", f'{sid} has been waiting for more than {alarm_h} hours. Check it with: ork status')
 
+    def used_services(self):
+        """State of the agents that have a role, and of the network. The others hold nothing back."""
+        idle = self.config.agents.keys() - set(self.config.data['roles'].values())
+        return [s for sid, s in self.services.data.items() if sid not in idle]
+
     def service_wait(self, states, remaining):
         """(status, reason) while tasks wait for a service: a usage limit, or something that is not a limit."""
-        waits = {s['status'] for s in self.services.data.values() if s['status'] in WAITING}
+        waits = {s['status'] for s in self.used_services() if s['status'] in WAITING}
         limited = waits & {WAITING_QUOTA, WAITING_RATE_LIMIT}
         if limited or any((states.get(t['id']) or {}).get('development_wait') for t in remaining):
             return SVC_WAITING_QUOTA, 'waiting for the usage limit of an AI service to end'

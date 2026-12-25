@@ -394,7 +394,8 @@ class Menu:
                  + (f'{level}. {AUTONOMY_TEXT[level]}' if level in AUTONOMY_TEXT
                     else 'not set: only the approvals written in the plan.'))
         self.say(f'Default project file: {self.ctx.settings}')
-        self.say(f"To change the other settings, edit {instance / 'project.json'} and restart Orchestrator.")
+        self.say(f"To change the other settings, edit {instance / 'project.json'}. They apply after the current task; "
+                 'the activity log says if one needs a restart.')
         if self.read('Type 1 to change how much Orchestrator asks you, or press Enter to go back: ') == '1':
             return self.change_autonomy(instance, level)
         return 0
