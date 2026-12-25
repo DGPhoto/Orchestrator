@@ -6,7 +6,8 @@ La cartella di progetto contiene sempre l'ultima versione approvata come file no
 - `local` / `gdrive`: il remoto `origin` è un repository nudo dentro l'istanza
   (`storage/<repo>.git`), creato dal motore; i file già presenti nella cartella di progetto
   diventano il primo commit. In `gdrive` dopo ogni aggiornamento si salva anche un `git bundle`
-  in `<cartella>/.orchestrator-backup/` (ultimi N).
+  in `<cartella>/.orchestrator-backup/` (ultimi N, al più `backup_days` giorni). V30 (docs/V4-V30.md): il
+  bundle non contiene i file esclusi né quelli cancellati dal progetto da più di `backup_days` giorni.
 
 Ogni aggiornamento della cartella passa da una copia completa in una cartella univoca
 `.orchestrator-update-<codice>/` creata in esclusiva e registrata nello stato prima di crearla (V19),
@@ -40,13 +41,17 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import string
 import sys
 import tarfile
+import threading
 import time
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+from .procs import resolve_command, run_process
 from .util import OrchestratorError, iso, safe_name, stamp
 
 MODES = ('github', 'gdrive', 'local')
@@ -63,6 +68,13 @@ PREVIOUS_DIR = 'previous'
 # un programma che la tiene aperta può salvarci anche molto dopo. Poi resta comunque in PREVIOUS_DIR.
 PREVIOUS_WATCH_SECONDS = 7 * 24 * 3600
 DEFAULT_KEEP = 5
+# V30 (V4UX-28): giorni dopo i quali un file cancellato dal progetto esce dai backup e un vecchio bundle si toglie.
+DEFAULT_BACKUP_DAYS = 30
+DAY_SECONDS = 24 * 3600
+_BUNDLE_TIME = re.compile(r'history-(\d{8}T\d{12}Z)-')
+# `git fast-import` legge solo da stdin e `run_process` vi scrive solo testo: qui servono i byte di un file.
+_STDIN_RUNNER = ('import subprocess,sys\n'
+                 'with open(sys.argv[1],"rb") as f: sys.exit(subprocess.call(sys.argv[2:],stdin=f))')
 DEFAULT_SCAN_SECONDS = 300
 DEFAULT_BRANCH = 'main'
 # V22 (X15): metadati tecnici Git, mai mostrati all'utente. Un solo indirizzo impersonale per tutti i
@@ -73,6 +85,8 @@ ENGINE_IDENTITY = {'name': 'Orchestrator', 'email': GIT_EMAIL}
 GIT_OPTS = ('-c', 'core.autocrlf=false', '-c', 'core.quotepath=false', '-c', 'core.longpaths=true',
             '-c', 'core.precomposeunicode=true', '-c', 'commit.gpgsign=false')
 DRIVE_NAMES = ('My Drive', 'Il mio Drive')
+DRIVE_FIXED = 3  # Windows, GetDriveTypeW: disco locale (così si presenta anche Google Drive per desktop)
+DETECT_SECONDS = 5  # attesa massima complessiva della ricerca di Google Drive (V30, V4UX-25)
 CHOICES = {
     'import': ('1', 'import', 'importa'),
     'discard': ('2', 'discard', 'scarta'),
@@ -440,6 +454,11 @@ def apply_defaults(data, root):
     keep = st.get('backup_keep', DEFAULT_KEEP)
     if type(keep) is not int or keep < 1:
         errors.append('storage.backup_keep: use a whole number, 1 or more (default 5)')
+    days = st.get('backup_days', DEFAULT_BACKUP_DAYS)
+    if type(days) not in (int, float) or not 0 <= days < float('inf'):
+        errors.append('storage.backup_days: use a number of days, 0 or more (default 30)')
+    if type(st.get('backup', True)) is not bool:
+        errors.append('storage.backup: use true or false (default true; false deletes the history backups)')
     scan = st.get('scan_seconds', DEFAULT_SCAN_SECONDS)
     if type(scan) not in (int, float) or not 0 <= scan < float('inf'):
         errors.append('storage.scan_seconds: use a number of seconds, 0 or more (default 300)')
@@ -480,44 +499,89 @@ def git_identity(who):
 
 
 # ------------------------------------------------------------------ Google Drive per desktop
-def detect_google_drive(system=None, env=None, home=None, drive_letters=None, is_dir=None, listdir=None):
+def _present_letters():
+    """Lettere di unità presenti, dall'elenco di Windows: nessun disco viene toccato."""
+    if os.name != 'nt':
+        return ''
+    import ctypes
+    mask = ctypes.windll.kernel32.GetLogicalDrives()
+    return ''.join(c for i, c in enumerate(string.ascii_uppercase) if mask >> i & 1)
+
+
+def _drive_type(letter):
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(f'{letter}:\\')
+
+
+def _finished(thread, seconds):
+    """Attende la ricerca in un posto al più `seconds` (i test simulano qui un disco che non risponde)."""
+    thread.join(seconds)
+    return not thread.is_alive()
+
+
+def _probe_all(probes, timeout):
+    """Esegue insieme le ricerche `(nome, funzione)`; restituisce i risultati, nello stesso ordine, di quelle
+    finite entro `timeout` secondi in tutto. Un disco che non risponde non ferma né nasconde gli altri."""
+    def run(fn, out):
+        try:
+            out.append(fn())
+        except Exception:
+            pass  # posto illeggibile: come se Google Drive non ci fosse
+    started = []
+    for name, fn in probes:
+        out = []
+        t = threading.Thread(target=run, args=(fn, out), name=f'find-drive {name}', daemon=True)
+        t.start()
+        started.append((t, out))
+    end = time.monotonic() + timeout
+    return [out[0] for t, out in started if _finished(t, max(0.0, end - time.monotonic())) and out]
+
+
+def detect_google_drive(system=None, env=None, home=None, drive_letters=None, is_dir=None, listdir=None,
+                        drive_type=None, timeout=DETECT_SECONDS):
     """Cartelle «My Drive» di Google Drive per desktop. Tutto iniettabile per i test.
 
     Windows: lettere di unità (`G:\\My Drive`, `G:\\Il mio Drive`) e cartelle in %USERPROFILE%;
     macOS: `~/Library/CloudStorage/GoogleDrive-*/My Drive`; Linux: nessun client ufficiale.
+    V30 (V4UX-25): solo lettere presenti e dischi locali; mai unità rimovibili, ottiche o di rete, che
+    possono essere lente o chiedere un disco. Tutta la ricerca dura al più `timeout` secondi.
     """
     system = system or platform.system()
     env = os.environ if env is None else env
     is_dir = is_dir or os.path.isdir
     listdir = listdir or os.listdir
-    found = []
     if system == 'Windows':
-        letters = string.ascii_uppercase if drive_letters is None else drive_letters
-        for letter in letters:
-            for name in DRIVE_NAMES:
-                candidate = f'{letter}:\\{name}'
-                if is_dir(candidate):
-                    found.append(candidate)
-        profile = env.get('USERPROFILE')
-        if profile:
-            for parts in [('Google Drive', n) for n in DRIVE_NAMES] + [(n,) for n in DRIVE_NAMES] + [('Google Drive',)]:
-                candidate = ntpath.join(profile, *parts)
-                if is_dir(candidate) and not any(candidate.lower().startswith(f.lower()) for f in found):
-                    found.append(candidate)
+        if drive_type is None:
+            drive_type = _drive_type if drive_letters is None else (lambda letter: DRIVE_FIXED)
+
+        def on_letter(letter):
+            if drive_type(letter) != DRIVE_FIXED:
+                return []
+            return [c for c in (f'{letter}:\\{name}' for name in DRIVE_NAMES) if is_dir(c)]
+
+        def in_profile():
+            parts = [('Google Drive', n) for n in DRIVE_NAMES] + [(n,) for n in DRIVE_NAMES] + [('Google Drive',)]
+            return [c for c in (ntpath.join(env['USERPROFILE'], *p) for p in parts) if is_dir(c)]
+        probes = [(letter, lambda letter=letter: on_letter(letter))
+                  for letter in (_present_letters() if drive_letters is None else drive_letters)]
+        if env.get('USERPROFILE'):
+            probes.append(('profile', in_profile))
     elif system == 'Darwin':
-        home = str(home) if home is not None else str(Path.home())
-        cloud = os.path.join(home, 'Library', 'CloudStorage')
-        if is_dir(cloud):
-            try:
-                entries = sorted(listdir(cloud))
-            except OSError:
-                entries = []
-            for entry in entries:
-                if entry.startswith('GoogleDrive-'):
-                    for name in DRIVE_NAMES:
-                        candidate = os.path.join(cloud, entry, name)
-                        if is_dir(candidate):
-                            found.append(candidate)
+        cloud = os.path.join(str(home) if home is not None else str(Path.home()), 'Library', 'CloudStorage')
+
+        def in_cloud():
+            if not is_dir(cloud):
+                return []
+            return [c for entry in sorted(listdir(cloud)) if entry.startswith('GoogleDrive-')
+                    for c in (os.path.join(cloud, entry, name) for name in DRIVE_NAMES) if is_dir(c)]
+        probes = [('cloud', in_cloud)]
+    else:
+        return []
+    found = []
+    for candidates in _probe_all(probes, timeout):
+        for c in candidates:
+            if not any(c.lower().startswith(f.lower()) for f in found):
+                found.append(c)
     return found
 
 
@@ -843,6 +907,10 @@ def _rmtree(path):
     """Solo per cartelle dell'istanza (`tmp/storage`), mai nella cartella di progetto (V19)."""
     p = _fs(path)
     if os.path.lexists(p):
+        if os.name == 'nt':  # Git crea i suoi file in sola lettura: Windows non li cancella così
+            for dirpath, _, names in os.walk(p):
+                for name in names:
+                    os.chmod(os.path.join(dirpath, name), stat.S_IWRITE)
         shutil.rmtree(p, ignore_errors=False)
 
 
@@ -880,6 +948,40 @@ def list_paths(paths, limit, most=20, sep=', ', path_chars=SHOWN_PATH_CHARS):
     return text
 
 
+# ------------------------------------------------------------------ storia senza alcuni file (V30)
+_C_ESCAPES = {b'a': b'\a', b'b': b'\b', b't': b'\t', b'n': b'\n', b'v': b'\v', b'f': b'\f', b'r': b'\r'}
+
+
+def _unquote(raw):
+    """Percorso come scritto da `git fast-export`: tra virgolette, con sequenze C, se ha caratteri speciali."""
+    if not raw.startswith(b'"'):
+        return raw
+    return re.sub(rb'\\([0-7]{3}|.)', lambda m: bytes([int(m[1], 8)]) if len(m[1]) == 3
+                  else _C_ESCAPES.get(m[1], m[1]), raw[1:-1], flags=re.S)
+
+
+def _filter_stream(src, dst, dropped):
+    """Copia un flusso di `git fast-export` senza le righe dei file per cui `dropped(commit, percorso)`."""
+    commit = None
+    for line in iter(src.readline, b''):
+        if line.startswith(b'original-oid '):
+            commit = line.split()[1].decode('ascii')
+            continue
+        if line.startswith((b'M ', b'D ')):
+            raw = line.rstrip(b'\n').split(b' ', 3 if line.startswith(b'M ') else 1)[-1]
+            if dropped(commit, _unquote(raw).decode('utf-8', 'replace')):
+                continue
+        dst.write(line)
+        if line.startswith(b'data '):  # contenuto (messaggio): mai interpretato
+            left = int(line[5:])
+            while left:
+                chunk = src.read(min(left, 1 << 20))
+                if not chunk:
+                    raise StorageError('the project history could not be read completely')
+                dst.write(chunk)
+                left -= len(chunk)
+
+
 # ------------------------------------------------------------------ gestione
 class Storage:
     """Cartella di progetto e origine locale di un'istanza. `ctx` è il servizio."""
@@ -897,6 +999,8 @@ class Storage:
         self._snap = {}  # impronte dei percorsi cambiati trovati dall'ultimo `changes` (None = assente)
         self._backup_retry_at = None  # dopo un errore del backup: prossimo tentativo (orologio del servizio)
         self._backup_error = None
+        self._last_retention = None  # V30: ultimo controllo di ciò che i backup non devono contenere
+        self._origin_ignore = (None, ())  # (commit, `.gitignore` della storia letti dall'origine)
         self._unsettled = None  # parziale creato da questo processo e fallito prima di registrarne l'impronta
         self._last_previous = None  # ultimo controllo delle versioni precedenti
         self._previous_hashes = {}  # stesso prefiltro di `_hashes`, per le versioni precedenti
@@ -991,22 +1095,25 @@ class Storage:
     def _repo_gitignore(self, commit):
         if commit not in self._repo_ignore:
             d = self.ctx.pipeline.integration_dir(self.rid, self.branch)
-            out = []
-            if d.exists():
-                gi = self.ctx.pipeline.git('_integration')
-                r = gi._run_result(d, 'ls-tree', '-r', '-z', '--name-only', commit, check=False)
-                if r.returncode == 0 and not r.timed_out:
-                    for name in r.stdout.split('\0'):
-                        if name != '.gitignore' and not name.endswith('/.gitignore'):
-                            continue
-                        folder = name[:-len('.gitignore')]
-                        if folder and _DEFAULT_EXCLUSIONS.fixed(folder.rstrip('/')):
-                            continue
-                        s = gi._run_result(d, 'show', f'{commit}:{name}', check=False)
-                        if s.returncode == 0 and not s.timed_out:
-                            out.append((_key(folder), s.stdout.splitlines()))
+            out = self._gitignore_at(self.ctx.pipeline.git('_integration'), d, commit) if d.exists() else []
             self._repo_ignore = {commit: out}  # solo l'ultimo: la testa cambia raramente
         return self._repo_ignore[commit]
+
+    @staticmethod
+    def _gitignore_at(g, d, commit, *opts, check=False):
+        out = []
+        r = g._run_result(d, *opts, 'ls-tree', '-r', '-z', '--name-only', commit, check=check)
+        if r.returncode == 0 and not r.timed_out:
+            for name in r.stdout.split('\0'):
+                if name != '.gitignore' and not name.endswith('/.gitignore'):
+                    continue
+                folder = name[:-len('.gitignore')]
+                if folder and _DEFAULT_EXCLUSIONS.fixed(folder.rstrip('/')):
+                    continue
+                s = g._run_result(d, *opts, 'show', f'{commit}:{name}', check=check)
+                if s.returncode == 0 and not s.timed_out:
+                    out.append((_key(folder), s.stdout.splitlines()))
+        return out
 
     def scan(self, ex, by_content=None):
         return scan(self.project_dir, ex, self._hashes, by_content, self._pulse)
@@ -1853,21 +1960,177 @@ class Storage:
                 self._cleanup_stage(st, name)
 
     # --- backup (solo gdrive)
+    def _backup_wanted(self):
+        return self.mode == 'gdrive' and self.cfg.get('backup', True)
+
+    def _backup_failed(self, ex):
+        self._backup_retry_at = self.ctx.clock.now() + self.cfg.get('scan_seconds', DEFAULT_SCAN_SECONDS)
+        if str(ex) != self._backup_error:
+            self._backup_error = str(ex)
+            self.ctx.log.warn('STORAGE', f'History backup failed: {ex}', event='storage_backup_failed')
+
     def _backup_if_due(self):
         """Backup della storia finché l'ultima versione non è in un bundle verificato (V19): dopo un
         aggiornamento, un'importazione, un recupero o un errore precedente. Dopo un errore si riprova
-        a ogni controllo della cartella (`scan_seconds`)."""
-        if self.mode != 'gdrive' or self.ctx.stopping or not self.available():
+        a ogni controllo della cartella (`scan_seconds`).
+        V30: anche senza versioni nuove si tolgono i bundle scaduti e, se un file va escluso dai backup o è
+        stato cancellato da più di `backup_days` giorni, il backup si rifà senza."""
+        if self.ctx.stopping or not self.available():
             return  # durante un arresto il backup si rimanda al prossimo avvio
-        want = (self.ctx.store.integration(self.rid, self.branch) or {}).get('head')
-        if not want or (self.load().get('backup') or {}).get('head') == want:
-            return
         if self._backup_retry_at is not None and self.ctx.clock.now() < self._backup_retry_at:
             return
+        try:
+            st = self.load()
+            b = st.get('backup') or {}
+            if b.get('bundles'):
+                self._rotate(st)
+            if not self._backup_wanted():
+                if b.get('head') or b.get('partial'):
+                    self._drop_partial(st)
+                    b['head'] = None  # se i backup si riattivano se ne fa subito uno
+                    self.save(st)
+                return
+            want = (self.ctx.store.integration(self.rid, self.branch) or {}).get('head')
+            if not want or (b.get('head') == want and not self._outdated(st, want)):
+                return
+        except (OrchestratorError, OSError) as ex:
+            return self._backup_failed(ex)
         self._backup()
 
+    def _outdated(self, st, head):
+        """L'ultimo bundle contiene file che ora non deve più contenere (o il contrario)? A ogni
+        `scan_seconds`; la storia si rilegge solo se cambiano le regole o scade un file cancellato."""
+        now = self.ctx.clock.now()
+        if (self._last_retention is not None
+                and now - self._last_retention < self.cfg.get('scan_seconds', DEFAULT_SCAN_SECONDS)):
+            return False
+        b = st['backup']
+        out = set(b.get('left_out') or ())
+        g, gd = self.git(), ('--git-dir', str(self.origin))
+        ex = self._backup_exclusions(g, gd, head)
+        rules = self._rules(ex)
+        if b.get('rules') != rules or any(
+                p not in out and self._over(since, now) for p, since in (b.get('gone') or {}).items()):
+            drop, _ = self._review_history(b, g, gd, head, ex)
+            # `rules` = regole applicate all'ultimo bundle. Finché il backup non è rifatto restano da applicare
+            # (None, persistito): dopo un errore o un arresto il controllo successivo lo ritenta.
+            b['rules'] = rules if drop == out else None
+            self.save(st)
+            if drop != out:
+                return True  # `_last_retention` resta com'è: se il backup fallisce si ricontrolla
+        self._last_retention = now
+        return False
+
+    def _over(self, since, now):
+        return now - since >= self.cfg.get('backup_days', DEFAULT_BACKUP_DAYS) * DAY_SECONDS
+
+    def _backup_exclusions(self, g, gd, head):
+        """Stesso insieme della cartella; i `.gitignore` della storia si leggono dall'origine (alla prima
+        importazione la copia di integrazione non esiste ancora). Un errore di lettura ferma il backup."""
+        if self._origin_ignore[0] != head:
+            self._origin_ignore = (head, self._gitignore_at(g, self.origin, head, *gd, check=True))
+        sources = list(self._origin_ignore[1])
+        patterns, extra = list(self.cfg.get('ignore') or []), self.extra_excluded()
+        return Exclusions(patterns, extra, sources + self._folder_gitignore(sources, patterns, extra))
+
+    def _rules(self, ex):
+        """Impronta di ciò che decide il contenuto del backup, oltre alla storia."""
+        return _hash_bytes(json.dumps([DEFAULT_IGNORE, ex.patterns, ex.extra, ex.sources,
+                                       self.cfg.get('backup_days', DEFAULT_BACKUP_DAYS)]).encode('utf-8'))
+
+    def _git_stdin(self, g, *args, commits):
+        """Git con un elenco di commit su stdin: molti rami non stanno in una riga di comando di Windows."""
+        r = run_process(['git', *g.safe, *args, '--stdin'], self.origin, g.log_dir, 'git', timeout=g.timeout,
+                        env=g.env, stdin_text='\n'.join(commits) + '\n')
+        return r.stdout if r.returncode == 0 and not r.timed_out and not r.cancelled else None
+
+    def _paths_ever(self, g, gd, commits):
+        """Tutti i percorsi mai esistiti nella storia dei commit dati; None se la storia non si legge."""
+        out = self._git_stdin(g, '-c', 'log.showRoot=true', '-c', 'log.showSignature=false', *gd, 'log', '-z', '-m',
+                              '--no-renames', '--diff-filter=A', '--name-only', '--format=', commits=commits)
+        return None if out is None else {p for p in (x.lstrip('\n') for x in out.split('\0')) if p}
+
+    def _review_history(self, b, g, gd, head, ex):
+        """(percorsi da lasciare fuori dal backup, teste di tutti i rami). Restano fuori i percorsi esclusi
+        ora e quelli assenti dal progetto da `backup_days` giorni.
+
+        `gone` = {percorso: da quando manca}: conta l'orologio del motore, non le date dei commit. Un file
+        ricreato dopo la scadenza è un file nuovo: `past` ricorda fino a quali commit il vecchio contenuto
+        resta fuori. Solo i rami di integrazione dicono che cosa è nel progetto; un file esistito solo nel
+        ramo di un task non è stato cancellato da nessuno."""
+        now = self.ctx.clock.now()
+        refs = (x.split(' ', 1) for x in g.run(
+            self.origin, *gd, 'for-each-ref', '--format=%(objectname) %(refname)').splitlines())
+        refs = {name: sha for sha, name in refs}
+        names = {self.branch, *self.ctx.config.repo(self.rid)['integration_branches']}
+        main = sorted({head, *(refs[r] for r in (f'refs/heads/{n}' for n in names) if r in refs)})
+        tips = sorted(set(refs.values()))
+        ever, ours = self._paths_ever(g, gd, tips), self._paths_ever(g, gd, main)
+        if ever is None or ours is None:
+            raise StorageError('the project history could not be read')
+        live = set()
+        for c in main:
+            live.update(g._run_result(self.origin, *gd, 'ls-tree', '-r', '-z', '--name-only', c).stdout.split('\0'))
+        gone, past = b.setdefault('gone', {}), b.setdefault('past', {})
+        for p in [p for p in gone if p in live]:
+            if self._over(gone.pop(p), now) and b.get('seen'):
+                past[p] = b['seen']
+        for p in sorted(ours - live):
+            gone.setdefault(p, now)
+        b['seen'] = main
+        return ({p for p in ever if ex.excluded(_key(p))} | {p for p, t in gone.items() if self._over(t, now)}), tips
+
+    def _without(self, g, gd, drop, past, head):
+        """Copia della storia senza i percorsi `drop` (e senza i vecchi contenuti di `past`), in un repository
+        dell'istanza. Date, autori e messaggi restano; la storia dell'origine non cambia mai.
+        Restituisce (opzioni di Git per la copia, commit corrispondente a `head`)."""
+        before = {}
+        for commits in {tuple(c) for c in past.values()}:
+            out = self._git_stdin(g, *gd, 'rev-list', '--ignore-missing', commits=commits)
+            if out is None:
+                raise StorageError('the project history could not be read')
+            before[commits] = set(out.split())
+
+        def dropped(commit, path):
+            return path in drop or (path in past and commit in before[tuple(past[path])])
+        repo, area = self.work / 'backup.git', self.work / 'backup'
+        for x in (repo, area):
+            _rmtree(x)  # residui di un tentativo fallito
+        g.run(self.work, 'init', '-q', '--bare', str(repo))
+        new = ('--git-dir', str(repo))
+        g.run(self.work, *new, 'symbolic-ref', 'HEAD', f'refs/heads/{self.branch}')
+        # I contenuti si leggono dall'origine, senza copiarli.
+        (repo / 'objects' / 'info' / 'alternates').write_bytes(
+            os.fsencode((self.origin / 'objects').as_posix()) + b'\n')
+        # Con `past` una differenza rispetto al commit precedente non basta: si elenca ogni versione intera.
+        r = run_process(['git', *g.safe, '-c', 'core.quotepath=false', *gd, 'fast-export', '--all', '--no-data',
+                         '--show-original-ids', '--reencode=no', '--signed-tags=strip',
+                         '--tag-of-filtered-object=rewrite', *(['--full-tree'] if past else [])],
+                        self.origin, area, 'export', timeout=g.timeout, env=g.env, keep_output=False)
+        if r.returncode or r.timed_out or r.cancelled:
+            raise StorageError('the project history could not be read')
+        stream = area / 'stream'
+        with open(r.stdout_path, 'rb') as src, open(stream, 'wb') as dst:
+            _filter_stream(src, dst, dropped)
+        # Su Windows e macOS `git init` scrive `core.ignorecase=true`: `fast-import` confonderebbe i nomi che
+        # differiscono solo per le maiuscole e perderebbe un file rinominato così.
+        r = run_process([sys.executable, '-c', _STDIN_RUNNER, str(stream),
+                         *resolve_command(['git', *g.safe, '-c', 'core.ignorecase=false', *new, 'fast-import',
+                                           '--quiet', '--force'])],
+                        self.work, area, 'import', timeout=g.timeout, env=g.env)
+        if r.returncode or r.timed_out or r.cancelled:
+            raise StorageError(f'the history for the backup could not be prepared: {r.stderr[-300:]}')
+        tip = g.run(self.work, *new, 'rev-parse', f'refs/heads/{self.branch}')
+
+        def rows(opts, commit):
+            text = g._run_result(self.work, *opts, 'ls-tree', '-r', '-z', commit).stdout
+            return [x for x in text.split('\0') if x]
+        if rows(new, tip) != [x for x in rows(gd, head) if not dropped(head, x.partition('\t')[2])]:
+            raise StorageError('the history prepared for the backup does not match the latest version')
+        return new, tip
+
     def _backup(self):
-        if self.mode != 'gdrive' or not self.available():
+        if not self._backup_wanted() or not self.available():
             return False
         now = self.ctx.clock.now()
         st = self.load()
@@ -1883,10 +2146,20 @@ class Storage:
                 self._settle_partial(st, tmp)  # prima di rifare `tmp`, con cui si confronta
             if tmp.exists():
                 tmp.unlink()  # cartella dell'istanza
-            g.run(self.origin, *gd, 'bundle', 'create', '-q', str(tmp), '--all')
+            ex = self._backup_exclusions(g, gd, head)
+            rules = self._rules(ex)
+            drop, tips = self._review_history(b, g, gd, head, ex)
+            stale = self._older_contain(b, g, gd, drop)
+            past = {p: c for p, c in b['past'].items() if p not in drop}
+            src, tip = gd, head  # `tip`: `head`, o il suo corrispondente nella storia senza alcuni file
+            if drop or past:
+                src, tip = self._without(g, gd, drop, past, head)
+            g.run(self.origin, *src, 'bundle', 'create', '-q', str(tmp), '--all')
+            for x in ('backup.git', 'backup'):
+                _rmtree(self.work / x)
             g.run(self.origin, *gd, 'bundle', 'verify', '-q', str(tmp))
             heads = g.run(self.origin, *gd, 'bundle', 'list-heads', str(tmp), f'refs/heads/{self.branch}')
-            if head not in heads.split():
+            if tip not in heads.split():
                 raise StorageError('the backup does not contain the latest version')
             _mkdirs(self.backup_dir)
             self._drop_partial(st)
@@ -1927,19 +2200,21 @@ class Storage:
                 self._keep(left, partial.name)  # arrivato al posto del parziale dopo la copia: conservato
             # V37 (X04): conta solo il file pubblicato davvero. Un file cambiato in transito (sincronizzazione,
             # altro programma) non è un backup: si conserva in `recovered/` e si riprova.
-            self._check_bundle(g, gd, self.backup_dir / name, sha, head)
-            b['bundles'].append({'name': name, 'sha256': sha})
-            b.update(head=head, at=iso(now))
+            self._check_bundle(g, gd, self.backup_dir / name, sha, tip)
+            if stale:
+                # Contengono file che ora non devono più esserci: si tolgono, ora che ce n'è uno verificato.
+                for old in b['bundles']:
+                    old['stale'] = True
+            b['bundles'].append({'name': name, 'sha256': sha, 'at': now})
+            b.update(head=head, at=iso(now), left_out=sorted(drop), tips=tips, rules=rules)
             self.save(st)
             tmp.unlink()
             self._rotate(st)
         except (OrchestratorError, OSError) as ex:
-            self._backup_retry_at = now + self.cfg.get('scan_seconds', DEFAULT_SCAN_SECONDS)
-            if str(ex) != self._backup_error:
-                self._backup_error = str(ex)
-                self.ctx.log.warn('STORAGE', f'History backup failed: {ex}', event='storage_backup_failed')
+            self._backup_failed(ex)
             return False
         self._backup_retry_at = self._backup_error = None
+        self._last_retention = now
         self.ctx.log.info('STORAGE', f'History backup {name}', event='storage_backup')
         return True
 
@@ -1990,20 +2265,44 @@ class Storage:
             b.update(partial=None, partial_owned=None, partial_sha256=None)
             self.save(st)
 
+    def _older_contain(self, b, g, gd, drop):
+        """I bundle già salvati contengono percorsi che ora si lasciano fuori? Nel dubbio sì."""
+        newly = drop - set(b.get('left_out') or ())
+        if not newly or not b['bundles']:
+            return False
+        before = self._paths_ever(g, gd, b['tips']) if b.get('tips') else None
+        return before is None or bool(newly & before)
+
+    def _expired(self, b, now):
+        """Bundle da togliere: oltre `backup_keep`, più vecchi di `backup_days`, o con file da lasciare fuori.
+        Finché i backup sono attivi il più recente resta sempre; con `backup` falso si tolgono tutti."""
+        items = b['bundles']
+        extra = len(items) - self.cfg.get('backup_keep', DEFAULT_KEEP)
+        last = len(items) - 1 if self._backup_wanted() else None
+        return [x for i, x in enumerate(items) if not self.cfg.get('backup', True) or (
+            i != last and (x.get('stale') or i < extra or self._over(_bundle_time(x, now), now)))]
+
     def _rotate(self, st):
-        """Restano gli ultimi `backup_keep` bundle creati dal motore; si cancella un bundle solo se è
+        """Toglie i bundle scaduti (`_expired`, V30); si cancella un bundle solo se è
         nell'inventario e ha ancora l'impronta registrata, controllata dopo lo spostamento in un nome privato
-        (`_drop_name`, V37). Gli altri file non si toccano."""
+        (`_drop_name`, V37). Gli altri file non si toccano. Se il più recente non c'è più o è cambiato non si
+        toglie nulla: prima se ne fa uno nuovo."""
         b = st['backup']
-        keep = self.cfg.get('backup_keep', DEFAULT_KEEP)
-        while len(b['bundles']) > keep:
-            old = b['bundles'].pop(0)
+        expired = self._expired(b, self.ctx.clock.now())
+        if expired and self._backup_wanted():
+            newest = b['bundles'][-1]
+            if file_hash(self.backup_dir / newest['name']) != newest.get('sha256'):
+                b['head'] = None
+                self.save(st)
+                return
+        for old in expired:
             p = self.backup_dir / old['name']
             sha = old.get('sha256')
             if sha and file_hash(p) == sha:
                 left = _drop_name(_fs(p), lambda t, sha=sha: file_hash(t) == sha)
                 if left:
                     self._keep(left, old['name'])  # sostituito proprio ora: conservato
+            b['bundles'].remove(old)
             self.save(st)
 
     def _check_bundle(self, g, gd, path, sha, head):
@@ -2284,12 +2583,23 @@ class Storage:
 
     def resumed(self):
         """Dopo un resume: nuovo controllo immediato della cartella."""
-        self._last_scan = self._last_previous = None
+        self._last_scan = self._last_previous = self._last_retention = None
 
 
 def _token():
     """Codice casuale del nome della cartella di lavoro (i test simulano qui una collisione)."""
     return secrets.token_hex(6)
+
+
+def _bundle_time(item, now):
+    """Quando è stato fatto un bundle; per quelli registrati prima della V30 lo dice il nome."""
+    if type(item.get('at')) in (int, float):
+        return item['at']
+    m = _BUNDLE_TIME.match(item['name'])
+    try:
+        return datetime.strptime(m[1], '%Y%m%dT%H%M%S%fZ').replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return now
 
 
 def _present_hash(path):
