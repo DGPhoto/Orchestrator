@@ -69,6 +69,12 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   via SSH. Heartbeat via Git ogni **5–10 minuti**; il ramo della macchina contiene heartbeat, `logs/`, `tasks/` e
   simili. Proposta di dettaglio in `08__claude__response.md`, da discutere con ChatGPT.
 
+- **D12.** Protocollo semplificato della modalità Git: la macchina libera fa scan frequenti del repository finché
+  non prende un task e lo marca **accepted**; se la presa in carico non arriva in tempi rapidi il motore pubblica
+  **revoked** e passa oltre; dopo l'accettazione heartbeat all'intervallo stabilito (basta un "touch" del file);
+  dopo **3 heartbeat** mancati il motore pubblica **revoked** e riassegna il task. Note di realizzazione in
+  `10__claude__response.md`.
+
 ### Sequenza 4.1 aggiornata
 
 - **A — aggiornamento sicuro e misura:** R19 con le garanzie di D6, R17 (prove native, necessarie per R19), R05,
