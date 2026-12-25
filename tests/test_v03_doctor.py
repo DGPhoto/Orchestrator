@@ -1,6 +1,7 @@
 import json
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from test_v03_support import V03Case  # noqa: I001  (sets up the test environment first)
@@ -105,11 +106,12 @@ class Doctor(V03Case):
         self.assertEqual([argv[1] for argv, _ in self.run_calls], ['--version'])
 
     def test_unwritable_folders(self):
-        real = commands._writable
-        with patch('orchestrator.ui.commands._writable', side_effect=lambda p: 'logs' not in str(p) and real(p)):
+        real, logs = commands._writable, self.instance / 'logs'
+        # Exact folder: the path of the working copy or of the temporary folder may contain the same word.
+        with patch('orchestrator.ui.commands._writable', side_effect=lambda p: Path(p) != logs and real(p)):
             self.assertEqual(self.ork('doctor'), 1)
         [(line, fix)] = self.problems()
-        self.assertIn('logs', line)
+        self.assertIn(f'The folder {logs} cannot be written', line)
         self.assertIn('permissions', fix)
 
     def test_broken_project_settings(self):
