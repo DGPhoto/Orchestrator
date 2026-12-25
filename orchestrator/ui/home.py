@@ -57,8 +57,59 @@ def default_instance(path):
     return Path(value) if isinstance(value, str) and value.strip() else None
 
 
+class UnknownSettings(Exception):
+    """The settings file exists but is not settings this version can read: it is never replaced."""
+
+
 def set_default_instance(path, instance):
-    data = load_settings(path)
+    """Record the default project, never losing what the settings file holds (V39, X08).
+
+    A missing file is created without ever replacing one that appears meanwhile. A file that is not a
+    JSON object (or cannot be read) raises UnknownSettings and stays exactly as it is. The file is
+    replaced only if its bytes are still the ones read and updated here. Settings kept elsewhere through a
+    link are updated where they are: the link itself is never replaced by a file."""
+    path = Path(os.path.realpath(path))
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raw = None
+    except OSError as ex:
+        raise UnknownSettings(str(path)) from ex
+    if raw is None:
+        data = {}
+    else:
+        try:
+            data = json.loads(raw.decode('utf-8-sig'))
+        except (ValueError, RecursionError) as ex:
+            raise UnknownSettings(str(path)) from ex
+        if not isinstance(data, dict):
+            raise UnknownSettings(str(path))
     data['default_instance'] = str(Path(instance).resolve())
-    save_settings(path, data)
+    text = (json.dumps(data, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if raw is None:
+        try:
+            with open(path, 'xb') as f:          # never replaces a file that appeared meanwhile
+                f.write(text)
+        except FileExistsError as ex:
+            raise UnknownSettings(str(path)) from ex
+        return data
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+    with open(tmp, 'wb') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        try:
+            now = path.read_bytes()
+        except OSError as ex:
+            raise UnknownSettings(str(path)) from ex
+        if now != raw:
+            raise UnknownSettings(str(path))      # changed meanwhile by somebody else: left as it is
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     return data

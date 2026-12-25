@@ -501,13 +501,12 @@ class ExistingProject(WizardCase):
             self.assertFalse((instance / gone).exists(), gone)
         self.assertEqual(json.loads((instance / 'plan.json').read_text(encoding='utf-8'))['tasks'], [])
         self.assertEqual(self.project().data['autonomy'], 'supervised')
-        # The older backup stays where it was; the new backup has everything else.
-        self.assertTrue((instance / 'backup-20200101T000000000000Z' / 'project.json').is_file())
-        [backup] = [p for p in instance.glob('backup-*') if p.name != 'backup-20200101T000000000000Z']
+        # The old project moves as a whole (V39): its older backup is inside the new one.
+        [backup] = instance.glob('backup-*')
+        self.assertNotEqual(backup.name, 'backup-20200101T000000000000Z')
         self.assertEqual((backup / 'project.json').read_bytes(), before)
         for rel in old:
-            if not rel.startswith('backup-'):
-                self.assertTrue((backup / rel).is_file(), rel)
+            self.assertTrue((backup / rel).is_file(), rel)
         self.assertIn('settings, tasks and history', self.text)
         # The engine starting on the new project sees no installed plan and no old task.
         from orchestrator.core.service import Service
