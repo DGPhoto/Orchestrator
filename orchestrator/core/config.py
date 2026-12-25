@@ -12,6 +12,11 @@ from pathlib import Path
 from .util import OrchestratorError, safe_name
 from . import storage as _storage
 from .plan import AUTONOMY_LEVELS
+from .procs import secret_like_name
+
+# Marker read by `ork doctor` (V33): the reason a name is refused in env.set.
+SECRET_IN_ENV_SET = ('nome da segreto: env.set arriva anche alla validazione; '
+                     'usare env.agent_private')
 
 
 class ConfigError(OrchestratorError):
@@ -384,6 +389,11 @@ class ProjectConfig:
         for k, v in (d['env'].get('set') or {}).items():
             if not isinstance(v, str) or not v.startswith('$'):
                 errors.append(f'env.set.{k}: solo riferimenti a variabili ($NOME), mai valori in chiaro')
+            # V33 (C59): env.set reaches validation, which runs code written by the agents.
+            if secret_like_name(k):
+                errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET}')
+            elif isinstance(v, str) and v.startswith('$') and secret_like_name(v[1:]):
+                errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET} (riferimento {v})')
         if errors:
             raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors))
 

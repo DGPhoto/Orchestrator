@@ -610,8 +610,51 @@ class ProcResult:
     stderr: str = field(default='', repr=False)
 
 
-def build_env(env_cfg, agent_id=None, extra=None):
-    """Ambiente dei processi figli: rimuove prefissi e nomi configurati, variabili private agli agenti."""
+# --- Secrets never reach validation, git or hooks (V33, C59) -------------------
+# `env.set` applies to every child process, including validation, which runs code written by the
+# agents. Names that look like secrets are refused by validate() (config.py); here, as a second
+# line of defence, they are removed from the environment of every process that is not an agent.
+_SECRET_NAME = re.compile(r'(?:^|_)(?:API_KEY|KEY|TOKEN|SECRET|PASSWORD)$', re.IGNORECASE)
+_env_warned = set()
+_env_warned_lock = threading.Lock()
+
+
+def secret_like_name(name):
+    """True if an environment variable name looks like a secret (``*_KEY``, ``*_TOKEN``, ``*_SECRET``,
+    ``*_PASSWORD``, ``*_API_KEY``; any case)."""
+    return isinstance(name, str) and bool(_SECRET_NAME.search(name))
+
+
+def _env_warning(name, reason, warn=None):
+    """One WARN per name and reason in the engine log; the value is never written."""
+    message = (f'The variable {name} from env.set was not given to a process that must not receive it: '
+               f'{reason}. Secrets go in env.agent_private, never in env.set.')
+    if warn is not None:
+        warn(message)
+        return
+    key = (name.upper(), reason)
+    with _env_warned_lock:
+        if key in _env_warned:
+            return
+        _env_warned.add(key)
+    try:
+        from .eventlog import _LOGS
+        logs = list(_LOGS)
+    except Exception:  # noqa: BLE001 - a warning must never stop a child process
+        logs = []
+    for log in logs:
+        try:
+            # Existing activity event (ui/activity.CATALOG): "Please check the new settings."
+            log.warn('ENV', message, event='config_reload_warning', variable=name)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def build_env(env_cfg, agent_id=None, extra=None, warn=None):
+    """Ambiente dei processi figli: rimuove prefissi e nomi configurati, variabili private agli agenti.
+
+    Senza ``agent_id`` (validazione, git, hook) nessuna variabile di ``env.agent_private`` e nessun
+    nome di ``env.set`` che sembri un segreto (V33): il nome viene tolto dall'ambiente con un WARN."""
     env = os.environ.copy()
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['CI'] = '1'
@@ -628,10 +671,29 @@ def build_env(env_cfg, agent_id=None, extra=None):
             env.pop(key, None)
         elif ku in private and agent_id not in private[ku]:
             env.pop(key, None)
+    def drop(name):
+        for key in [key for key in env if key.upper() == name.upper()]:
+            env.pop(key, None)
+
+    def denied(name):
+        return name.upper() in private and agent_id not in private[name.upper()]
+
     for k, ref in (env_cfg.get('set') or {}).items():
+        source = ref[1:] if isinstance(ref, str) and ref.startswith('$') else None
+        if agent_id is None and isinstance(k, str) and (secret_like_name(k) or secret_like_name(source)):
+            # Defence in depth (V33): even if validate() was bypassed, no secret-like name reaches
+            # validation, git or hooks, not even when it is already in the engine environment.
+            drop(k)
+            _env_warning(k, 'its name looks like a secret', warn)
+            continue
+        if isinstance(k, str) and (denied(k) or (source is not None and denied(source))):
+            # env.set must not hand a variable of env.agent_private to a process not listed for it.
+            drop(k)
+            _env_warning(k, 'it is reserved to some agents in env.agent_private', warn)
+            continue
         # Solo riferimenti: "$NOME" copia il valore di un'altra variabile, mai valori in chiaro.
-        if isinstance(ref, str) and ref.startswith('$') and ref[1:] in os.environ:
-            env[k] = os.environ[ref[1:]]
+        if source is not None and source in os.environ:
+            env[k] = os.environ[source]
     for k, v in (extra or {}).items():
         env[k] = v
     return env
