@@ -27,10 +27,12 @@ valida, applica al primo punto sicuro e registra. Se il servizio è fermo, la ri
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import __version__
@@ -38,17 +40,81 @@ from .core.config import STRUCTURE_ERRORS, ConfigError, IdentityError, load_conf
 from .core.eventlog import format_event, match, read_events
 from .core.plan import plan_hash, validate_plan
 from .core import controlauth
-from .core.util import iso, is_locked, read_json, stamp, write_json
+from .core.util import acquire_stable, iso, is_locked, read_json, stamp, write_json
+from .ui.commands import Stop
 
 ENGINE_ROOT = Path(__file__).resolve().parent.parent   # the installation this code runs from
 
 
+# --- order of the operator requests (V44) -------------------------------------------------------
+#
+# The engine applies the files of control/inbox in the order of their names. The name starts with a
+# sequence number, never with the time: the system clock can go back (WSL after a sleep, NTP). The
+# time that follows the number is only information. The letter sorts after every digit, so the requests
+# queued by previous versions (named by time, "2026...") are applied first, in the order they already had.
+SEQUENCE_FILE = 'sequence'               # no .json suffix: it is not a request
+SEQUENCE_LOCK = 'sequence.lock'
+SEQUENCE_DIGITS = 10
+SEQUENCE_NAME = re.compile(r'r([0-9]{%d})-.*\.json' % SEQUENCE_DIGITS)
+SEQUENCE_WAIT_SECONDS = 30.0             # the lock is held for one small write
+
+
+class RequestNotSent(Stop, ConfigError):
+    """The request was not saved. Both command lines show the text without a traceback."""
+
+
+def _highest_in(folder):
+    """Highest sequence number among the request files of a folder (0 if none)."""
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return 0
+    numbers = [int(m.group(1)) for m in map(SEQUENCE_NAME.fullmatch, names) if m]
+    # A file put there by hand with an absurd number must not use up the sequence.
+    return max((n for n in numbers if n < 10 ** (SEQUENCE_DIGITS - 1)), default=0)
+
+
+def _next_sequence(control):
+    """Next number; call it while holding the lock. The counter can be missing, damaged or older than
+    the queue (files restored from a copy): the requests on disk are then the reference."""
+    try:
+        last = read_json(control / SEQUENCE_FILE)['last']
+        valid = type(last) is int and 0 <= last < 10 ** SEQUENCE_DIGITS - 1
+    except (FileNotFoundError, ValueError, TypeError, KeyError, RecursionError):
+        valid = False
+    if not valid:
+        last = _highest_in(control / 'processed')
+    number = max(last, _highest_in(control / 'inbox')) + 1
+    write_json(control / SEQUENCE_FILE, {'last': number})
+    return number
+
+
+@contextmanager
+def _sequence_lock(control):
+    """One sender at a time, across processes. The system frees the lock if its holder dies."""
+    end = time.monotonic() + SEQUENCE_WAIT_SECONDS
+    while (lock := acquire_stable(control / SEQUENCE_LOCK)) is None:
+        if time.monotonic() >= end:
+            raise RequestNotSent('Your request was not sent: another Orchestrator command is not responding. '
+                                 'Close the other Orchestrator windows, except the log, and try again.')
+        time.sleep(0.01)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def post(instance, cmd, who, args):
-    """Deposit a signed operator request in control/inbox and return its id."""
-    inbox = instance / 'control' / 'inbox'
+    """Deposit a signed operator request in control/inbox and return its id.
+
+    The number is taken and the request published under the same lock, so requests appear in the order
+    of their numbers. The time in the name and in ``ts`` is only information for the reader."""
+    control = instance / 'control'
+    inbox = control / 'inbox'
     inbox.mkdir(parents=True, exist_ok=True)
-    rid = f'{stamp()}-{uuid.uuid4().hex[:8]}'
-    write_json(inbox / f'{rid}.json', controlauth.sign(instance, {'id': rid, 'cmd': cmd, 'by': who, 'args': args, 'ts': iso()}))
+    with _sequence_lock(control):
+        rid = f'r{_next_sequence(control):0{SEQUENCE_DIGITS}d}-{stamp()}-{uuid.uuid4().hex[:8]}'
+        write_json(inbox / f'{rid}.json', controlauth.sign(instance, {'id': rid, 'cmd': cmd, 'by': who, 'args': args, 'ts': iso()}))
     return rid
 
 
