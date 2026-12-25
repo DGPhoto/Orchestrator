@@ -516,9 +516,9 @@ class InstallLock:
             raise
         if users:
             self.__exit__()
-            raise Refused('Orchestrator is running from {} for: {}. Stop it first with: ork stop '
-                          '(then run the {} again).'.format(self.target, describe_users(users), self.action),
-                          EXIT_BUSY)
+            raise Refused('Orchestrator is running from {} for: {}. {}'.format(
+                self.target, describe_users(users),
+                stop_advice(self.target, [user.get('instance') for user in users], self.action)), EXIT_BUSY)
         return self
 
     def __exit__(self, *exc):
@@ -540,6 +540,28 @@ def describe_users(users):
         if text not in seen:
             seen.append(text)
     return ', '.join(seen)
+
+
+def stop_advice(target, projects, action):
+    """The commands that stop these projects (V49). A plain "ork stop" stops only the default project, and
+    "ork" is found in every terminal window only if it was added to the command list (PATH)."""
+    commands = []
+    for project in projects:
+        command = 'ork stop'
+        if project:
+            text = str(project)
+            special = os.name != 'nt' and any(ch in text for ch in '"$`\\')
+            command += ' --instance ' + (_sh_quote(text) if special else '"{}"'.format(text))
+        if command not in commands:
+            commands.append(command)
+    advice = 'Stop it first with: {} (then run the {} again).'.format(' and then: '.join(commands), action)
+    if not (read_manifest(target) or {}).get('path'):
+        folders = (target, target / 'launchers')
+        names = ('ork.cmd',) if os.name == 'nt' else ('ork',)
+        found = [folder / name for folder in folders for name in names if (folder / name).is_file()]
+        if found:
+            advice += ' If "ork" is not found, type the full path instead of ork: {}'.format(found[0])
+    return advice
 
 
 class ProjectsHeld:
@@ -573,9 +595,8 @@ class ProjectsHeld:
             raise
         if busy:
             self.release()
-            raise Refused('Orchestrator is running for: {}. Stop it first with: ork stop '
-                          '(then run the {} again).'.format(', '.join(str(p) for p in busy), self.action),
-                          EXIT_BUSY)
+            raise Refused('Orchestrator is running for: {}. {}'.format(
+                ', '.join(str(p) for p in busy), stop_advice(self.target, busy, self.action)), EXIT_BUSY)
         return self
 
     def release(self):
@@ -1454,11 +1475,11 @@ def orch_env(s, target):
 
 # --- install ---------------------------------------------------------------------------------
 
-def _engine_version(c):
+def _engine_version(folder):
     text = ''
     try:
-        text = (c.source / 'orchestrator' / '__init__.py').read_text(encoding='utf-8')
-    except OSError:
+        text = (folder / 'orchestrator' / '__init__.py').read_text(encoding='utf-8')
+    except (OSError, ValueError):
         pass
     m = re.search(r"__version__\s*=\s*['\"]([^'\"]+)['\"]", text)
     return m.group(1) if m else 'unknown'
@@ -1473,7 +1494,7 @@ def choose_target(s):
 
 def install(s):
     c = s.c
-    version = _engine_version(c)
+    version = _engine_version(c.source)
     s.say('Orchestrator {} installation'.format(version))
     target = choose_target(s)
     check_store_python(c, target)
@@ -1504,8 +1525,35 @@ def install(s):
     return after_install(s, target, manifest)
 
 
+def unmanaged_engine(target):
+    """The Orchestrator in a folder without the record of this installation (V49), for a message: version 3
+    and older were only copied or cloned. None if there is none."""
+    version = _engine_version(target)
+    if version == 'unknown':
+        return None
+    major = re.match(r'\d+', version)
+    if major and int(major.group()) < 4:
+        return 'an older Orchestrator (version {})'.format(version)
+    return 'an Orchestrator (version {}) that was not installed with this program'.format(version)
+
+
+def free_folder(c, target):
+    """A folder for --target that this installation accepts."""
+    first = _resolve(default_target(c))
+    places = [first] + [target.with_name('{}-{}'.format(target.name, n)) for n in range(4, 100)]
+    source = c.source.resolve()
+    return next((p for p in places if target_kind(c, p) in ('new', 'update') and not _inside(p, source)
+                 and not _inside(p, target)), None)
+
+
 def check_target(c, kind, target):
     if kind == 'foreign':
+        engine = unmanaged_engine(target)
+        if engine:
+            free = free_folder(c, target)
+            raise Refused('The folder {} contains {}. It cannot be updated in place. Install in another folder{}. '
+                          'The old folder and its projects stay as they are. Nothing was changed.'.format(
+                              target, engine, ', for example with: --target "{}"'.format(free) if free else ''))
         raise Refused('The folder {} already has other files. Choose a new or empty folder with --target, '
                       'or the folder of an existing Orchestrator installation.'.format(target))
     if kind != 'same' and _inside(target, c.source.resolve()):
@@ -1716,6 +1764,15 @@ def write_manifest(target, data):
 
 # --- uninstall -------------------------------------------------------------------------------
 
+def not_installed(target):
+    engine = unmanaged_engine(target)
+    if engine:
+        return Refused('No Orchestrator installation was found in {}: the folder contains {}, which this program '
+                       'cannot remove. Nothing was changed.'.format(target, engine))
+    return Refused('No Orchestrator installation was found in {}. Give its folder with --target FOLDER.'
+                   .format(target))
+
+
 def uninstall(s):
     c = s.c
     if s.opts.target:
@@ -1728,14 +1785,12 @@ def uninstall(s):
             legacy = _resolve(legacy_windows_target(c))         # installed before V47, settings lost
             target = legacy if read_manifest(legacy) is not None else target
     if read_manifest(target) is None:                   # a first look, the real one is under the lock
-        raise Refused('No Orchestrator installation was found in {}. Give its folder with --target FOLDER.'
-                      .format(target))
+        raise not_installed(target)
     with InstallLock(target, 'removal'):
         # V25 (V4RC13-X02): read, checked and changed under the lock, up to the manifest and the settings.
         manifest = read_manifest(target)
         if manifest is None:
-            raise Refused('No Orchestrator installation was found in {}. Give its folder with --target FOLDER.'
-                          .format(target))
+            raise not_installed(target)
         result = remove_installation(s, target, manifest)
     if result is None:
         return 1

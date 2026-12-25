@@ -19,10 +19,15 @@ if defined PYEXE set "STOREALIAS="
 if not defined PYEXE goto nopython
 %PYEXE% -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
 if errorlevel 1 goto oldpython
-set "PYTHONPATH=%ENGINE%;%PYTHONPATH%"
+rem An empty entry at the end would mean the current folder (V49).
+if defined PYTHONPATH set "PYTHONPATH=%ENGINE%;%PYTHONPATH%"
+if not defined PYTHONPATH set "PYTHONPATH=%ENGINE%"
 rem Output sent to a file or to another program: a character it cannot hold becomes "?" (V47).
 if not defined PYTHONIOENCODING set "PYTHONIOENCODING=:replace"
-%PYEXE% -m orchestrator ork %*
+rem Always the engine of this installation (V49). "python -m" looks in the current folder first, where there
+rem can be another Orchestrator: this does the same as "-m" after removing the current folder (the empty
+rem entry) from the places Python looks in. No PYTHONSAFEPATH: the programs of the projects would inherit it.
+%PYEXE% -c "import sys; sys.path[:] = [p for p in sys.path if p]; del sys.argv[1]; import runpy; runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)" -m orchestrator ork %*
 exit /b %ERRORLEVEL%
 
 :nopython

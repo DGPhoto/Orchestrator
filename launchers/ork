@@ -52,4 +52,23 @@ fi
 
 PYTHONPATH="$engine${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
-exec "$python" -m orchestrator ork "$@"
+
+# Always the engine of this installation (V49). "python -m" looks in the current folder first: another
+# Orchestrator there, or a file named like a Python module (json.py), would be used instead. So "-m" is
+# used only from the engine folder itself or from a folder without anything that Python can import.
+other=
+if [ "$(pwd -P 2>/dev/null)" != "$(CDPATH= cd -- "$engine" && pwd -P)" ]; then
+    for file in ./*.py ./*.pyc ./*.so ./*/__init__.*; do
+        if [ -e "$file" ]; then
+            other=1
+            break
+        fi
+    done
+fi
+if [ -z "$other" ]; then
+    exec "$python" -m orchestrator ork "$@"
+fi
+# The same as "-m", after removing the current folder (the empty entry) from the places Python looks in.
+# No environment variable (PYTHONSAFEPATH) for this: the programs of the projects would inherit it.
+exec "$python" -c "import sys; sys.path[:] = [p for p in sys.path if p]; del sys.argv[1]; import runpy; runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)" \
+    -m orchestrator ork "$@"
