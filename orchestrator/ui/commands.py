@@ -914,10 +914,13 @@ def last_error(instance):
     return None
 
 
-def disk_problem(ctx, instance, svc):
+def disk_problem(ctx, instance, svc, state):
     """Why work is held for lack of disk space, or None. A completely full disk refuses also the state of the
-    engine, so the free space is looked at here too (V43B)."""
-    low = svc.get('disk_low')
+    engine, so the free space is looked at here too (V43B).
+
+    The saved reason counts only while the engine runs: after a crash, or a stop that could not be saved, it
+    stays in the file even when there is space again."""
+    low = svc.get('disk_low') if state == 'running' else None
     if isinstance(low, dict) and low.get('message'):
         return low['message']
     data = _read(instance / 'project.json', {})
@@ -929,7 +932,7 @@ def cmd_status(a, ctx):
     instance = find_instance(a, ctx)
     svc = _read(instance / 'state' / 'service.json', {})
     state = engine_state(instance, ctx)
-    problem = disk_problem(ctx, instance, svc)
+    problem = disk_problem(ctx, instance, svc, state)
     disk = f'. {problem}' if problem else ''
     if state == 'running' and (svc.get('paused') or disk):
         ctx.write('Orchestrator: running, work is paused'

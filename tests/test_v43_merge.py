@@ -162,6 +162,23 @@ class Commands(V03Case):
         self.assertIn('Free some space before you start it.', first)
         self.assertNotIn('by itself', first)
 
+    def test_saved_reason_counts_only_while_the_engine_runs(self):
+        low = {'since': 'x', 'message': 'Disk almost full: 0.3 GB free, 1.1 GB needed.'}
+        first = {'stopped': 'Orchestrator: stopped (start it with: ork start)', 'starting': 'Orchestrator: starting'}
+        for state, expected in first.items():
+            for free in (50 * GB, None):                # crash or stop not saved, then space was freed
+                with self.subTest(state=state, free=free):
+                    lines = self.status(free, state, disk_low=low)
+                    self.assertEqual(lines[0], expected)
+                    self.assertIn('Last error: none', lines)
+            with self.subTest(state=state, free='still low'):
+                line = self.status(GB // 2, state, disk_low=low)[0]
+                self.assertIn('Disk almost full: 0.5 GB free', line)
+                self.assertNotIn('0.3 GB', line)
+        lines = self.status(50 * GB, disk_low=low)
+        self.assertEqual(lines[0], 'Orchestrator: running, work is paused. ' + low['message'])
+        self.assertIn('Last error: not enough free space on the disk, see the first line', lines)
+
     def test_status_with_enough_or_unknown_space(self):
         for free in (50 * GB, None):
             lines = self.status(free)
