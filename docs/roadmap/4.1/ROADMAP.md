@@ -58,6 +58,16 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
     provate con R17;
   - stesse misure riusate per la dashboard (R08), la diagnosi dello spazio e le notifiche (R10).
 
+## Decisioni dell'operatore per la 4.0 rc2 (25/12/2026)
+
+- **D14.** Orkestrator deve servire a **qualunque progetto che richieda coordinazione tra agenti**, non solo al codice
+  (documenti, ricerche, traduzioni, contenuti, dati...): mandati, validazione e review restano, ma i passi e i
+  controlli non devono presupporre un linguaggio di programmazione o una suite di test.
+- **D15.** Modalità **solo validazione e review** ("0 crafter"): Orkestrator non produce il lavoro, lo riceve (per
+  esempio da un ramo Git aggiornato da persone o da altri strumenti) ed esegue validazione, review e integrazione.
+- **D16.** Il ruolo **coder** viene rinominato con un nome generico (proposta dell'operatore: **crafter**; nome
+  definitivo da scegliere), mantenendo `coder` come sinonimo accettato nelle configurazioni esistenti.
+
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
 - **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
