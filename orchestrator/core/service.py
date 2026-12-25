@@ -43,6 +43,7 @@ from .util import (Clock, LockBusy, OrchestratorError, ProcessLock, iso, pid_ali
                    write_json)
 
 EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
+CARRIED_OUT = '.carried-out.json'  # end of the name of a stop carried out that no saved state records (V43)
 AGENT_STEPS = {STEP_DEVELOP: 'coder', STEP_REVIEW: 'reviewer'}
 SECONDS_KEY = {STEP_DEVELOP: 'development_seconds', STEP_PUBLISH: 'validation_seconds',
                STEP_REVIEW: 'review_seconds', STEP_INTEGRATE: 'integration_seconds'}
@@ -553,6 +554,8 @@ class Service:
                             status=SVC_IDLE, shutdown_reason=None)
             self.svc.setdefault('counters', {})
             self.save_svc()
+            if not managed_token:  # a managed start has just obeyed them; an automatic one was refused above
+                self._discard_carried_out()
             self.log.info('ORCHESTRATOR', f'Avvio servizio, progetto {self.config.project_id}, pid {os.getpid()}', event='start',
                           config=self.config.redacted())
             controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
@@ -616,15 +619,12 @@ class Service:
             while True:
                 self.tick()
                 if self.stopping and not self.jobs:
-                    self._forget_stops()
                     break
                 self.clock.sleep(loop)
         except KeyboardInterrupt:
             # An OS/console interrupt is not an authenticated operator STOP.
             # Cancel safely and preserve work; allow the supervisor to recover.
             interrupted = not self.stopping
-            if self.stopping:
-                self._forget_stops()
             self.log.warn('ORCHESTRATOR', 'Interruzione esterna da tastiera, non STOP autorizzato', event='keyboard_interrupt')
         finally:
             self.shutdown()
@@ -646,7 +646,9 @@ class Service:
         self.svc.pop('disk_low', None)
         self.svc['status_reason'] = (self.svc.get('status_reason') or '').split('\n', 1)[0]
         self.svc.update(status=SVC_STOPPED, stopped_by_operator=bool(self.svc.get('stop_requested')), stopped_at=self.clock.now())
-        self._if_space(self.save_svc)
+        saved = self._if_space(self.save_svc)
+        if self.svc.get('stop_requested'):
+            self._settle_stops(saved)
         self.heartbeat()
         self.reports(force=True)
         self.log.info('ORCHESTRATOR', 'Servizio arrestato', event='stopped')
@@ -736,12 +738,15 @@ class Service:
         return is_disk_full(ex, text=words)
 
     def _if_space(self, action):
-        """Do what can be done on a full disk: what is not saved is recovered later, as after a crash."""
+        """Do what can be done on a full disk: what is not saved is recovered later, as after a crash.
+        False if the disk refused it."""
         try:
             action()
         except Exception as ex:
             if not self._disk_error(ex):
                 raise
+            return False
+        return True
 
     def _disk_refused(self):
         """The system refused a write. Every file is replaced only when complete, so the saved state is
@@ -1578,17 +1583,34 @@ class Service:
         self.log.info('ORCHESTRATOR', f'STOP richiesto da {who}' + (' (immediato: i passi in corso vengono interrotti, lavoro parziale conservato)' if now else ' (si attende la fine dei passi in corso)'),
                       event='stop_requested')
 
-    def _forget_stops(self):
-        """The stop is complete. On a full disk its request can still be in the folder, and it must not stop
-        the engine again at the next start. Removing a file needs no space."""
+    def _settle_stops(self, saved):
+        """The engine is ending after a stop. On a full disk its request can still be in the folder: it is
+        removed if the saved state says that the person stopped the engine. If not, the request is the only
+        trace of it: it stays, so nothing restarts the engine by itself (`recovery_denial`), with a name that
+        tells the next explicit start that it is already carried out. Neither needs space on the disk."""
         for name, (req, _, _) in list(self._carried_out.items()):
             if not isinstance(req, dict) or req.get('cmd') != 'stop':
                 continue
+            path = self.instance / 'control' / 'inbox' / name
             try:
-                (self.instance / 'control' / 'inbox' / name).unlink(missing_ok=True)
+                if saved:
+                    path.unlink(missing_ok=True)
+                elif not name.endswith(CARRIED_OUT):
+                    path.replace(path.with_name(path.stem + CARRIED_OUT))
                 del self._carried_out[name]
             except OSError as ex:
-                self.log.warn('OPERATOR', f'Stop request {name} could not be removed: {ex}', event='operator_command')
+                self.log.warn('OPERATOR', f'Stop request {name} could not be updated: {ex}', event='operator_command')
+        if not saved:
+            self.log.warn('ORCHESTRATOR', 'The disk is full: the stop could not be saved. Work continues only after a new start.',
+                          event='stop_not_saved')
+
+    def _discard_carried_out(self):
+        """An explicit start overrides the stops of earlier sessions, not one sent while it was starting."""
+        for path in (self.instance / 'control' / 'inbox').glob('*' + CARRIED_OUT):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as ex:
+                self.log.warn('OPERATOR', f'Stop request {path.name} could not be removed: {ex}', event='operator_command')
 
     def process_control(self, only_stop=False):
         if not only_stop:  # la sola lettura degli arresti non libera i task trattenuti in questo giro

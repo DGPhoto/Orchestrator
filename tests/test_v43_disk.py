@@ -12,9 +12,12 @@ from helpers import Env, read_json, write_json
 from orchestrator.core import controlauth, diskspace, util
 from orchestrator.core.gitops import Git, GitError
 from orchestrator.core.pipeline import BranchQuarantine, Interrupted, Pipeline, TaskBlocked
-from orchestrator.core.service import Service
+from orchestrator import supervisor
+from orchestrator.core.recovery import recovery_denial
+from orchestrator.core.service import Service, StartupRefused
 from test_v03_support import V03Case
 from orchestrator.ui import doctor
+from supervisor_runtime.manager import Manager
 
 GB = 1024 ** 3
 
@@ -337,6 +340,79 @@ class NoSpace(DiskCase):
         self.run_ticks(svc, 8)
         self.assertFalse(svc.stopping)
         self.assertEqual(self.tstate(svc, 'T1')['status'], 'DONE')
+
+    def stopped_on_a_full_disk(self):
+        """The engine has ended after a stop that no state file records; then the person frees some space."""
+        svc = self.service()
+        disk = self.full(lambda p: 'inbox' not in p.parts)
+        disk.on = True
+        self.request('s', 'stop')
+        self.assertEqual(svc.run_forever(), 0)
+        disk.on = False
+        saved = read_json(self.instance / 'state' / 'service.json')
+        self.assertFalse(saved.get('stop_requested') or saved.get('stopped_by_operator'))
+
+    def test_no_automatic_restart_after_a_stop_that_is_not_saved(self):
+        self.stopped_on_a_full_disk()
+        self.assertIn('pending operator request', recovery_denial(self.instance))
+        svc = Service(self.instance, clock=self.clock, inline=True, echo=False)
+        self.addCleanup(svc.release)
+        with self.assertRaises(StartupRefused):
+            svc.start(recover_only=True)
+        self.assertIsNotNone(recovery_denial(self.instance))        # refused every time, not only once
+
+    def test_supervisor_does_not_restart_after_a_stop_that_is_not_saved(self):
+        svc = self.service()
+        disk = self.full(lambda p: 'inbox' not in p.parts)
+        starts = []
+
+        def engine(cmd):
+            starts.append(cmd)
+            if len(starts) > 1:
+                return 3            # ends the supervisor: the test must not wait for ever if it fails
+            disk.on = True
+            self.request('s', 'stop')
+            return svc.run_forever()
+
+        def space_returns(seconds):
+            if seconds >= supervisor.BACKOFF[0]:        # not the short retries of a refused write
+                disk.on = False
+        with patch.object(supervisor.subprocess, 'call', engine), patch('builtins.print'), \
+                patch.object(supervisor.time, 'sleep', space_returns):
+            self.assertEqual(supervisor._supervise(self.instance, None, False), 0)
+        self.assertEqual(len(starts), 1)
+
+    def test_explicit_start_keeps_a_stop_sent_while_it_was_starting(self):
+        self.stopped_on_a_full_disk()
+        self.request('t', 'stop')
+        svc = self.service(approve=False)
+        self.assertEqual([p.name for p in (self.instance / 'control' / 'inbox').iterdir()], ['t.json'])
+        svc.tick()
+        self.assertTrue(svc.stopping)
+
+    def test_managed_restart_records_the_stop_and_does_not_work(self):
+        self.stopped_on_a_full_disk()
+        manager = self.instance / 'manager' / 'state.json'
+        write_json(manager, {'schema': 1, 'desired': 'RUN', 'phase': 'PROBATION', 'nonce': 'n'})
+        svc = Service(self.instance, clock=self.clock, inline=True, echo=False)
+        self.addCleanup(svc.release)
+        with self.assertRaises(StartupRefused):
+            svc.start(managed_token='n')
+        self.assertEqual(self.prompts('code'), [])
+        self.assertEqual(list((self.instance / 'control' / 'inbox').iterdir()), [])
+        parent = Manager(self.instance, None, 'python')
+        with patch('builtins.print'):
+            parent.observe_stop()
+        self.assertEqual(parent.s['desired'], 'STOPPED')
+
+    def test_request_of_a_saved_stop_is_removed(self):
+        svc = self.service()
+        disk = self.full(lambda p: 'processed' in p.parts)          # only the record of the request is refused
+        disk.on = True
+        self.request('s', 'stop')
+        self.assertEqual(svc.run_forever(), 0)
+        self.assertEqual(list((self.instance / 'control' / 'inbox').iterdir()), [])
+        self.assertEqual(recovery_denial(self.instance), 'operator STOP')
 
     def test_stop_now_on_a_full_disk_interrupts_the_running_step(self):
         entered = threading.Event()
