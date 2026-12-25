@@ -22,6 +22,9 @@ CATALOG = {
     'config_reload_rejected': ('ERROR', 'Invalid settings. The previous settings remain in use.'),
     'config_reload_warning': ('WARN', 'Please check the new settings.'),
     'config_reloaded': ('OK', 'The new settings took effect.'),
+    'conflict_resolved': ('OK', 'The two changes were combined. Checks and review come next.'),
+    'conflict_resolving': ('WARN', 'Recent project work changed the same lines; the AI is merging the two changes.'),
+    'conflict_unresolved': ('WARN', 'The two changes are not completely combined yet. The AI will try again.'),
     'develop_done': ('INFO', 'Changes are ready for checks.'),
     'develop_start': ('INFO', 'Work started.'),
     'develop_timeout': ('WARN', 'Time ran out. Saved work will resume later.'),
@@ -107,6 +110,7 @@ CATALOG = {
                                     'or a disk is disconnected). Nothing was changed. Will check again.'),
     'storage_recovered': ('OK', 'An interrupted update of the project folder was completed.'),
     'storage_updated': ('OK', 'The project folder now has the latest approved version.'),
+    'task_restarted': ('INFO', 'The task starts again from the present version of the project. The old work was kept.'),
     'task_initialized': ('INFO', 'The task is ready for work.'),
     'unsigned_request': ('ERROR', 'A request could not be verified.'),
     'validation_diagnosed': ('INFO', 'The failed checks were investigated.'),
@@ -239,7 +243,13 @@ def describe(record, tz=None):
         subject = f'Task {record["task"]}'
         if data.get('title'):
             subject += f' "{data["title"]}"'
-        phrase = subject + (' finished and merged.' if event == 'integrated' else ' — ' + phrase)
+        others = [str(x) for x in data.get('others') or []] if event == 'conflict_resolving' else []
+        if others:
+            names = ', '.join(others[:-1]) + ' and ' + others[-1] if len(others) > 1 else others[0]
+            phrase = (f'{subject} changed the same lines as task{"s" if len(others) > 1 else ""} {names}; '
+                      f'the AI is merging the {"two " if len(others) == 1 else ""}changes')
+        else:
+            phrase = subject + (' finished and merged.' if event == 'integrated' else ' — ' + phrase)
     phrase = _ANSI.sub('', phrase)
     return level, ' '.join(''.join(c if c.isprintable() else ' ' for c in phrase).split())
 

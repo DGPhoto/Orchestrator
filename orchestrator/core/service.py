@@ -25,7 +25,8 @@ from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, Se
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
                    priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
-from .questions import (ACCEPT, CHECK, LIFT, OPEN, PAUSE, REWORK, STEP_WORDS, Questions, asked, assistant, resolve)
+from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, Questions, asked, assistant,
+                        resolve)
 from .procs import (CommandNotFound, ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
 from .reports import dashboard_html, progress_md, write_tolerant
 from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
@@ -1707,12 +1708,18 @@ class Service:
                 continue
             if not any(d.get('id') == q['id'] for d in t.get('decisions', [])):
                 t.setdefault('decisions', []).append({'question': asked(q), 'answer': a['text'][:4000], 'by': who, 'at': q['answered_at'], 'id': q['id']})
-            if t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL) and (t.get('blocked') or {}).get('question') == q['id']:
+            if (t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED)
+                    and (t.get('blocked') or {}).get('question') == q['id']):
                 task = self.task(tid)
+                if action == HOLD:
+                    self.hold_task(t)
+                    continue
                 t['last_block'] = t.get('blocked')
                 t['step'] = (t.get('blocked') or {}).get('resume_step') or t.get('step') or STEP_DEVELOP
                 t['blocked'] = None
-                for k in ('stalls', 'no_change', 'validation_failures', 'agent_errors', 'protocol_errors', 'fix_rounds', 'regates', 'errors'):
+                t.pop('suspended_reason', None)
+                for k in ('stalls', 'no_change', 'validation_failures', 'agent_errors', 'protocol_errors', 'fix_rounds', 'regates', 'errors',
+                          'conflict_rounds'):
                     t['counters'][k] = 0
                 try:
                     if task:
@@ -1722,6 +1729,11 @@ class Service:
                         t['redevelop_pending'] = dict(reason=a['text'], by=who, at=iso(self.clock.now()))
                     elif action == REWORK:
                         self._reset_development(t, a['text'])
+                    elif action == RESTART:
+                        # Done by the engine at the next development step, which can be repeated after a stop.
+                        self._reset_development(t, a['text'])
+                        t.pop('feedback', None)
+                        t['restart_pending'] = dict(by=who, at=iso(self.clock.now()))
                     t['status'] = READY
                     resumed.append(tid)
                 except TaskBlocked as ex:
@@ -1738,6 +1750,19 @@ class Service:
         self.save_svc()
         (self.store.state_dir / 'answer-journal.json').unlink(missing_ok=True)
         return {'ok': True, 'message': f"ripresi: {', '.join(resumed) or 'nessuno'}"}
+
+    def hold_task(self, t):
+        """Only this task waits (V23). Its new question is the way to continue; its files are free for the others."""
+        self.block(t, 'technical', 'Task messo in pausa su richiesta: ' + str((t.get('blocked') or {}).get('reason') or '')[:1500],
+                   {'kind': 'task_on_hold'}, save=False)
+        t.update(status=SUSPENDED, suspended_reason=f"on hold, as you asked: {t['blocked']['question']}")
+        self.store.save_task(t)
+
+    def conflict_question(self, t):
+        """The open question about a merge conflict that holds this task, or None."""
+        q = self.questions.get((t.get('blocked') or {}).get('question'))
+        held = t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL)
+        return q if held and q and q['status'] == OPEN and q.get('kind') == 'integration_conflict' else None
 
     @staticmethod
     def _git_pending(t):
@@ -1757,7 +1782,8 @@ class Service:
         job = self.jobs.get(tid)
         if t.get('status') == DONE or t.get('integrated_sha'):
             return {'ok': False, 'error': f'{tid} già completato'}
-        if ((t.get('step') == STEP_INTEGRATE and not t.get('redevelop_pending')) or t.get('status') == RUNNING_STATUS[STEP_INTEGRATE]
+        conflict = self.conflict_question(t)
+        if ((t.get('step') == STEP_INTEGRATE and not t.get('redevelop_pending') and not conflict) or t.get('status') == RUNNING_STATUS[STEP_INTEGRATE]
                 or t.get('integration_journal') or (job and job.step == STEP_INTEGRATE)):
             return {'ok': False, 'error': f'{tid} in integrazione'}
         pending = t.get('redevelop_pending')
@@ -1775,7 +1801,16 @@ class Service:
             return {'ok': False, 'error': 'operazione Git da riconciliare'}
 
         self._reset_development(t, reason)
+        if conflict:
+            # The request replaces the answer (V23): the task goes on, with the new base first.
+            t['last_block'], t['blocked'] = t['blocked'], None
+            t.update(status=READY)
+            t['counters']['conflict_rounds'] = 0
+            if not t.get('conflict_journal'):
+                t['refresh_needed'] = True
         self.store.save_task(t)
+        if conflict:
+            self.questions.withdraw(conflict['id'], f'Task sent back to the AI: {reason.strip()}'[:300])
         if pending:
             self._redevelop_applied(tid)
         return {'ok': True, 'message': f'{tid} rimesso in sviluppo: {reason.strip()}'}
