@@ -232,6 +232,61 @@ class Engine(Env):
         self.assertTrue(self.control(svc, 'answer', question=q['id'], text='2')['ok'])
         self.assertEqual(self.tstate(svc, 'T1')['decisions'][-1]['answer'], 'Rosso')
 
+    STOP = 'Report\nQUESTION: Which database?\nRECOMMENDATION: Use SQLite, one file\nSTATUS: STOP'
+    THEN_DONE = [{'text': STOP}, {'write': {'src/a.txt': 'A'}, 'status': 'DONE'}]
+
+    def test_suggestion_of_the_ai_reaches_the_ai(self):
+        for answer in ('1', 'Yes, but in a folder of its own'):
+            with self.subTest(answer=answer):
+                self.setUp()
+                svc, q = self.blocked(code=self.THEN_DONE, review=[{'verdict': 'APPROVED'}])
+                self.assertEqual(q['alternatives'][0], 'Follow the suggestion of the AI.')
+                self.assertEqual(q['recommendation'], 'Use SQLite, one file')
+                self.assertNotIn('Use SQLite', self.prompts('code')[0])
+                self.assertTrue(self.control(svc, 'answer', question=q['id'], text=answer)['ok'])
+                self.run_ticks(svc, 8)
+                prompt = self.prompts('code')[1]
+                self.assertIn('Which database?', prompt)
+                self.assertIn('Use SQLite, one file', prompt)
+                self.assertIn('Follow the suggestion of the AI.' if answer == '1' else answer, prompt)
+                self.assertEqual(self.tstate(svc, 'T1')['status'], 'DONE')
+
+    def test_suggestion_in_a_question_of_the_earlier_version_reaches_the_ai(self):
+        svc, q = self.blocked(code=self.THEN_DONE, review=[{'verdict': 'APPROVED'}])
+        path = self.instance / 'questions' / 'questions.json'
+        data = read_json(path)
+        new_fields = ('topic', 'summary', 'actions', 'technical')
+        data['items'] = [{**{k: v for k, v in q.items() if k not in new_fields}, 'problem': 'Which database?',
+                          'context': 'Report', 'alternatives': [], 'recommendation': 'Use SQLite, one file'}]
+        write_json(path, data)
+        svc.questions = Questions(self.instance, self.clock, 'demo')
+        self.assertTrue(svc.questions.upgraded)
+        self.assertTrue(self.control(svc, 'answer', question=q['id'], text='1')['ok'])
+        self.run_ticks(svc, 8)
+        self.assertIn('Use SQLite, one file', self.prompts('code')[1])
+
+    def test_a_number_as_the_answer_to_the_ai_is_explained(self):
+        words = 'A number alone means one of the choices below.'
+        _, q = self.blocked(code=[{'text': 'QUESTION: How many columns?\nSTATUS: STOP'}])
+        self.assertIn(words, q['problem'])
+        self.assertNotIn(words, compose('agent_stop', 'Which?', alternatives=['a', 'b'])['problem'])
+
+    def test_send_back_is_kept_until_the_git_step_is_finished(self):
+        svc = self.service()
+        svc.tick()
+        svc.reap()
+        t = self.tstate(svc, 'T1')
+        t.update(step='publish', publish_journal={'prev': t['expected_head'], 'paths': ['src/a.txt']})
+        svc.block(t, 'technical', 'x', {'topic': 'checks_changed_files'})
+        [q] = svc.questions.items('open')
+        self.assertTrue(self.control(svc, 'answer', question=q['id'], text='2')['ok'])
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((t['step'], t['redevelop_pending']['by']), ('publish', 'op'))
+        self.run_ticks(svc, 10)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((len(self.prompts('code')), t['status']), (2, 'DONE'))
+        self.assertNotIn('redevelop_pending', t)
+
     def test_send_back_to_the_ai(self):
         svc = self.service()
         svc.tick()
@@ -291,6 +346,7 @@ class Engine(Env):
         result = self.control(svc, 'answer', question=q['id'], text='1')
         self.assertFalse(result['ok'])
         self.assertIn('could not be accepted', result['error'])
+        self.assertIn('Try again in a few minutes', result['error'])  # the cause may be temporary
         self.assertIsNone(INTERNAL_WORDS.search(result['error']))
         self.assertEqual(svc.questions.get(q['id'])['status'], 'open')
         self.assertIn('app:dev', svc.svc['quarantined'])
@@ -379,14 +435,49 @@ class Failures(Env):
             def __init__(self, detail, exit_code=1):
                 self.detail, self.exit_code = detail, exit_code
         for detail, code, kind in (
-                ('Your session has expired. Please log in again.', 1, 'auth'),
-                ('getaddrinfo ENOTFOUND api.example.invalid', 1, 'transient'),
+                ('Your access token could not be refreshed because your refresh token was already used. '
+                 'Please log out and sign in again.', 1, 'auth'),
+                ('warning: x\nERROR: unexpected status 401 Unauthorized: Missing bearer, url: x', 1, 'auth'),
+                ('API Error: 401 {"type":"error","error":{"type":"authentication_error"}}', 1, 'auth'),
+                ('Invalid API key \u00b7 Please run /login', 1, 'auth'),
+                ('API Error: Unable to connect to API (ECONNREFUSED)', 1, 'transient'),
+                ('API Error: Connection error.\n', 1, 'transient'),
                 ("sh: 1: node: not found", 127, 'missing'),
                 ("'node' is not recognized as an internal or external command", 9009, 'missing'),
                 ('not found', 1, 'error'), ('boom', 1, 'error'),
                 ('connection error in the tests' + ' x' * 400, 1, 'error')):
             with self.subTest(detail=detail[:40]):
                 self.assertEqual(failure_kind(Result(detail, code)), kind)
+
+    WORK = ('Your session has expired. Please log in again.',
+            'getaddrinfo ENOTFOUND db.example.invalid',
+            'Error: connect ECONNREFUSED 127.0.0.1:5432',
+            'The login page now says "session expired, log in again" and renews the refresh token.',
+            'Test failed: expected 200, got 401 Unauthorized',
+            'Error: OAuth token missing in the request',
+            'Users who are not signed in see: please use the login button',
+            'fetch failed\nconnection error in test_api',
+            'Not logged in users now see the home page.',
+            'I added the text "API Error: Unable to connect to API" to the page.',
+            'API Error: Unable to connect to API (ECONNREFUSED)\nis the message I now handle in client.js')
+
+    def test_work_about_sign_in_and_network_is_an_ordinary_error(self):
+        class Result:
+            kind, exit_code = 'error', 1
+        for text in self.WORK:
+            with self.subTest(text=text):
+                res = Result()
+                res.detail = text
+                self.assertEqual(failure_kind(res), 'error')
+
+    def test_work_about_sign_in_does_not_stop_the_service(self):
+        svc, _ = self.run_with(self.WORK[0])
+        self.run_ticks(svc, 3)
+        svc.log.flush()
+        activity = (self.instance / 'logs' / 'activity.log').read_text(encoding='utf-8')
+        self.assertEqual(svc.questions.items('open')[0]['topic'], 'agent_errors')  # only this task, after its attempts
+        self.assertEqual(svc.services.get('alpha')['status'], 'AVAILABLE')
+        self.assertNotIn('not signed in', activity)
 
     def test_names_of_the_assistants(self):
         self.assertEqual(assistant('dev', {'command': ['C:\\Tools\\claude.cmd', '-p']})['who'], 'Claude')

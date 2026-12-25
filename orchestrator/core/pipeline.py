@@ -29,14 +29,14 @@ OK_KINDS = ('ok',)
 TEMPORARY = ('quota', 'rate_limit', 'transient')
 PERMANENT = ('auth', 'credit', 'missing')
 
-# Failures that the adapter reports only as 'error' (V29). Looked for in the end of the error message, never
-# in the whole output: the work of the agent may contain the same words.
-SIGN_IN_TEXT = re.compile(r'(?i)(please (?:run|use) [`"\']?(?:\w+ )?/?login|authentication_error|'
-                          r'refresh token|oauth token|(?:log|sign) ?in again|session (?:has )?expired|'
-                          r'401 unauthorized|not (?:logged|signed) in)')
-NETWORK_TEXT = re.compile(r'(?i)(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|getaddrinfo|'
-                          r'could not resolve host|network is unreachable|unable to connect to api|connection error|'
-                          r'error sending request|fetch failed|dns error|name resolution)')
+# Failures that the adapter reports only as 'error' (V29). The error message may be the work of the agent, which
+# can be about sign-in or network too: only the last line counts, and only when it starts with a sentence that the
+# program of an assistant writes itself. In doubt it stays an ordinary error, limited to its task.
+LINE_START = r'(?i)^(?:[\dTZ:.+-]+ )?(?:error:? )?'
+SIGN_IN_TEXT = re.compile(LINE_START + r'(?:api error: 401\b|unexpected status 401 unauthorized|please run /login|'
+                          r'not logged in\W*$|(?:not logged in|invalid api key)\W+(?:please )?run /login|'
+                          r'your access token could not be refreshed because you)')
+NETWORK_TEXT = re.compile(LINE_START + r'(?:api error: connection error|(?:api error: )?unable to connect to api\b)')
 NOT_FOUND_TEXT = re.compile(r'(?i)(not found|not recognized|no such file)')
 NOT_FOUND_EXIT = (127, 9009)  # a launcher script whose program is missing (sh, cmd.exe)
 
@@ -48,9 +48,10 @@ def failure_kind(res):
     tail = (res.detail or '')[-600:]
     if res.exit_code in NOT_FOUND_EXIT and NOT_FOUND_TEXT.search(tail):
         return 'missing'
-    if SIGN_IN_TEXT.search(tail):
+    last = ((res.detail or '').strip().splitlines() or [''])[-1].strip()
+    if SIGN_IN_TEXT.search(last):
         return 'auth'
-    return 'transient' if NETWORK_TEXT.search(tail) else 'error'
+    return 'transient' if NETWORK_TEXT.search(last) else 'error'
 
 
 class TaskBlocked(OrchestratorError):

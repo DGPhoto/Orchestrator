@@ -340,12 +340,26 @@ def compose(kind, problem, context='', alternatives=None, recommendation='', con
                        for a in map(str, alternatives) if a.strip()]
         elif recommendation.strip():
             choices[0] = ('Follow the suggestion of the AI.', RETRY)
+        if choices[0][1]:  # the AI gave no options: its question may ask for a number
+            lines.append('A number alone means one of the choices below. If your answer is a number, add a word, '
+                         'for example: 2 items')
         suggestion = without_traceback(recommendation) or suggestion
     details = '\n'.join(x for x in map(without_traceback, details) if x)
     return {'topic': topic, 'summary': what, 'problem': '\n'.join(lines)[:6000],
             'context': f'Details: {details}'[:4000] if details else '',
             'alternatives': [label for label, _ in choices], 'actions': [action for _, action in choices],
             'recommendation': suggestion[:2000], 'consequences': '', 'technical': technical}
+
+
+def asked(q):
+    """What the AI reads as the question of a recorded decision. A new session does not know what the earlier one
+    suggested: an answer such as "Follow the suggestion of the AI." means nothing without the suggestion."""
+    source = q.get('technical') or q
+    text = source['problem'][:500]
+    suggestion = (source.get('recommendation') or '').strip()
+    if q.get('kind') == 'agent_stop' and suggestion:
+        text += f' [Suggestion of the AI: {suggestion}]'
+    return text
 
 
 def upgrade(q):

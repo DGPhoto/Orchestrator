@@ -25,7 +25,7 @@ from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, Se
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
                    priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
-from .questions import (ACCEPT, CHECK, LIFT, OPEN, PAUSE, REWORK, STEP_WORDS, Questions, assistant, resolve)
+from .questions import (ACCEPT, CHECK, LIFT, OPEN, PAUSE, REWORK, STEP_WORDS, Questions, asked, assistant, resolve)
 from .procs import (CommandNotFound, ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
 from .reports import dashboard_html, progress_md, write_tolerant
 from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
@@ -1672,7 +1672,8 @@ class Service:
         if not result['ok']:
             self.log.warn('INTEGRATOR', f"{branch}: accettazione non riuscita ({result['error']})", event='branch_not_accepted')
             return {'ok': False, 'error': f'The branch {branch} could not be accepted, so nothing was changed. '
-                                          'Correct the branch, then choose 2.'}
+                                          'Try again in a few minutes. If it is refused again, correct the branch, '
+                                          'then choose 2.'}
         return result
 
     def retry_service(self, sid):
@@ -1705,7 +1706,7 @@ class Service:
             if not t:
                 continue
             if not any(d.get('id') == q['id'] for d in t.get('decisions', [])):
-                t.setdefault('decisions', []).append({'question': (q.get('technical') or q)['problem'][:500], 'answer': a['text'][:4000], 'by': who, 'at': q['answered_at'], 'id': q['id']})
+                t.setdefault('decisions', []).append({'question': asked(q), 'answer': a['text'][:4000], 'by': who, 'at': q['answered_at'], 'id': q['id']})
             if t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL) and (t.get('blocked') or {}).get('question') == q['id']:
                 task = self.task(tid)
                 t['last_block'] = t.get('blocked')
@@ -1716,7 +1717,10 @@ class Service:
                 try:
                     if task:
                         resume_checks(self.pipeline, task, t)
-                    if action == REWORK and not self._git_pending(t):
+                    if action == REWORK and self._git_pending(t):
+                        # As for a redevelop during a step: the interrupted Git operation is finished first.
+                        t['redevelop_pending'] = dict(reason=a['text'], by=who, at=iso(self.clock.now()))
+                    elif action == REWORK:
                         self._reset_development(t, a['text'])
                     t['status'] = READY
                     resumed.append(tid)
