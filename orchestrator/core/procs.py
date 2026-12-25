@@ -47,6 +47,9 @@ PRESENT, ABSENT, UNKNOWN = 'present', 'absent', 'unknown'
 _UUID = re.compile(r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
 _NIL_UUID = '00000000-0000-0000-0000-000000000000'
 _START_TICKS = re.compile(r'[0-9]+')
+_STAT_NUMBER = re.compile(r'-?[0-9]+')
+_STAT_FIELDS = 21      # up to the field after the start time: a shorter line was cut, maybe inside a number
+_SCAN_ATTEMPTS = 5     # scans in a row while other processes are being born; the callers look again later
 _START_TIME = re.compile(r'[1-9][0-9]*\.[0-9]{6}')
 _PROC = Path('/proc')
 
@@ -79,12 +82,21 @@ def linux_boot_id():
 
 
 def _stat_fields(path):
-    """Fields of a /proc/PID/stat after the process name (state first); [] if malformed.
+    """Fields of a /proc/PID/stat after the process name (state first); [] if malformed or cut (V38).
 
     The name is never decoded: it can hold any byte, also ")" and half of a UTF-8 character (Linux
     cuts it at 15 bytes). Everything after the last ")" is ASCII written by the kernel (V42)."""
     _, sep, tail = _proc_bytes(path).rpartition(b')')
-    return tail.decode('ascii', 'replace').split() if sep else []
+    fields = tail.decode('ascii', 'replace').split() if sep else []
+    if len(fields) < _STAT_FIELDS or len(fields[0]) != 1 or not all(map(_STAT_NUMBER.fullmatch, fields[1:])):
+        return []
+    return fields
+
+
+def _over(stat):
+    """The process has ended. State Z alone is not enough: Linux shows it also when only the first thread
+    has ended and other threads (field num_threads) still work on the files (V38)."""
+    return stat[0] in 'ZXx' and int(stat[17]) <= 1
 
 
 def linux_lookup(pid):
@@ -97,7 +109,7 @@ def linux_lookup(pid):
         return ABSENT, None
     except (OSError, UnicodeError):
         return UNKNOWN, None
-    if len(stat) < 20 or not _START_TICKS.fullmatch(stat[19]):
+    if not stat or not _START_TICKS.fullmatch(stat[19]):
         return UNKNOWN, None
     boot = linux_boot_id()
     if boot is None:
@@ -124,19 +136,78 @@ def _kernel_pgid(pid):
         return None
 
 
-def linux_group_live(pid):
-    """True if a live process is in group ``pid`` (the leader may have exited), False only when no
-    process of the scan can be a member, None (unknown) otherwise.
+def _kernel_group(pgid):
+    """The kernel's answer about a whole group at one instant: signal 0, which delivers nothing (V38).
 
-    Detects descendants even if the group leader has exited. Not members: a process that disappears
+    False: no process is in the group, not even a zombie, and none can enter it any more. True: there is
+    at least one, maybe only zombies. None: no answer."""
+    try:
+        os.kill(-pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return None
+
+
+def _linux_births():
+    """How many processes and threads the kernel has created since boot, None if it cannot be read."""
+    try:
+        for line in _proc_bytes(_PROC / 'stat').splitlines():
+            if line.startswith(b'processes '):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _simulated():
+    """True when the process table is not the one of this kernel (tests): it cannot be asked about it."""
+    if _is_darwin():
+        return sys.platform != 'darwin' or _darwin_sysctl is not _KERNEL_SYSCTL
+    return _PROC != Path('/proc')
+
+
+def linux_group_live(pid):
+    """True if a live process is in group ``pid`` (the leader may have exited), False only with proof
+    that there is none, None (unknown) otherwise.
+
+    A scan of /proc alone is not a proof (V38, V4RC15-X06): it lists the PIDs first and reads them later,
+    and a member can start a child and exit in between. The proof is one of these:
+
+    * the kernel says that the group has no process at all. An empty group stays empty;
+    * only zombies are left, and no process of the computer was born between the start of the listing and
+      the last read. Every live member would descend from one that was listed: without births it was
+      listed itself, and it was read. A zombie stays a zombie.
+    """
+    if not _valid_pid(pid) or not (_PROC / 'self' / 'stat').exists():
+        return None
+    if _simulated():
+        return _linux_scan(pid)
+    for _ in range(_SCAN_ATTEMPTS):
+        if _kernel_group(pid) is False:
+            return False
+        births = _linux_births()
+        live = _linux_scan(pid)
+        if live is not False:
+            return live
+        if births is not None and births == _linux_births():
+            return False
+    return None
+
+
+def _linux_scan(pid):
+    """One look at /proc: True if a live member was read, None if some process could be one, else False.
+
+    Not members: a process that disappears
     during the scan, a zombie or dead one (states Z and X: it owns no files), one that the kernel has
     already taken out of its group (group -1). When a stat cannot be read or is malformed, the kernel
     is asked for the group of that process: an unrelated process does not make the answer unknown
     (V42). If it is in this group, or nobody can tell, it could be the only live member: then there
     is no proof of absence and the answer is None, never False (V26, V4RC13-X03).
     """
-    if not _valid_pid(pid) or not (_PROC / 'self' / 'stat').exists():
-        return None
     unknown = False
     try:
         entries = list(_PROC.iterdir())
@@ -151,8 +222,8 @@ def linux_group_live(pid):
             continue  # exited during the scan: certainly not a live member
         except (OSError, UnicodeError):
             stat = []
-        if len(stat) >= 3 and len(stat[0]) == 1:
-            if stat[0] in 'ZXx' or stat[2] == '-1':
+        if stat:
+            if _over(stat) or stat[2] == '-1':
                 continue
             if _START_TICKS.fullmatch(stat[2]):
                 if int(stat[2]) == pid:
@@ -215,6 +286,9 @@ def _darwin_sysctl(mib):
         return _darwin_call(_darwin_lib().sysctl, arr, ctypes.c_uint(len(mib)))
     except (OSError, AttributeError, ValueError, TypeError):
         return None
+
+
+_KERNEL_SYSCTL = _darwin_sysctl
 
 
 def _darwin_sysctlbyname(name):
@@ -280,13 +354,18 @@ def darwin_identity(pid):
 
 
 def darwin_group_live(pgid):
-    """True if a non-zombie process is in the group (leader may have exited), False if none, None if unknown."""
+    """True if a non-zombie process is in the group (leader may have exited), False if none, None if unknown.
+
+    The kernel collects the members first and copies them later, so a list without live members can miss
+    a child born in between: it counts only if the group does not exist any more (V38)."""
     if not isinstance(pgid, int) or pgid <= 0:
         return None
     recs = _darwin_records(_darwin_sysctl([_CTL_KERN, _KERN_PROC, _KERN_PROC_PGRP, pgid]))
     if recs is None:
         return None
-    return any(stat != _SZOMB for _, stat, _, _ in recs)
+    if any(stat != _SZOMB for _, stat, _, _ in recs):
+        return True
+    return False if _simulated() or _kernel_group(pgid) is False else None
 
 
 def process_lookup(pid):
@@ -299,6 +378,18 @@ def process_identity(pid):
 
 def group_live(pgid):
     return darwin_group_live(pgid) if _is_darwin() else linux_group_live(pgid)
+
+
+def _defunct(pid):
+    """True only if process ``pid`` was read as ended but not yet collected by its parent."""
+    if _is_darwin():
+        recs = _darwin_records(_darwin_sysctl([_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid]))
+        return bool(recs) and len(recs) == 1 and recs[0][:2] == (pid, _SZOMB)
+    try:
+        stat = _stat_fields(_PROC / str(pid) / 'stat')
+    except OSError:
+        return False
+    return bool(stat) and _over(stat)
 
 
 def _recorded_boot(identity):
@@ -425,8 +516,13 @@ def _ended(rec, recover=False):
             return True   # well-formed different boot: the recorded group cannot exist any more
         if group_live(pid) is False:
             # The empty group is proof only if the leader read agrees: an unreadable leader is
-            # never taken for a vanished one (V26, V4RC13-X03).
-            return process_lookup(pid)[0] != UNKNOWN
+            # never taken for a vanished one (V26, V4RC13-X03). Our leader never leaves its group: if
+            # it is there and running, the two readings disagree and nothing is proved (V38).
+            state, current = process_lookup(pid)
+            if state == ABSENT or (state == PRESENT and (current != identity or _defunct(pid))):
+                return True
+            if state == UNKNOWN:
+                return False
         if recover:
             state, current = process_lookup(pid)
             if state == PRESENT and current == identity:

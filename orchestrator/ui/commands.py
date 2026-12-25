@@ -179,6 +179,34 @@ def one_line(error, limit=400):
     return text if len(text) <= limit else text[:limit - 3] + '...'
 
 
+def computer_reason(ex):
+    """An error of the operating system in plain words, never the name of an exception (V38)."""
+    if isinstance(ex, FileNotFoundError):
+        return 'it was not found'
+    if isinstance(ex, PermissionError):
+        return 'there is no permission to use it, or another program is using it'
+    if isinstance(ex, IsADirectoryError):
+        return 'it is a folder, not a file'
+    if ex.errno == errno.ENOSPC:
+        return 'the disk is full'
+    return 'the computer reported an error' + (f' (number {ex.errno})' if ex.errno else '')
+
+
+def unreadable(what, ex):
+    """One English sentence for a JSON file that cannot be read or is not JSON; None for other errors."""
+    if isinstance(ex, json.JSONDecodeError):
+        return (f'{what} file (near line {ex.lineno}, column {ex.colno}). '
+                'Check for a missing quote, comma or bracket.')
+    if isinstance(ex, UnicodeError):
+        return (f'{what} file: it contains characters that are not in UTF-8. Save it again choosing the UTF-8 '
+                'encoding (most editors offer it in "Save as").')
+    if isinstance(ex, RecursionError):
+        return f'{what} file: it has too many brackets, one inside another.'
+    if isinstance(ex, ValueError):
+        return f'{what} file: it contains a number with too many digits.'
+    return None
+
+
 def find_instance(a, ctx):
     if getattr(a, 'instance', None):
         path = Path(a.instance)
@@ -248,15 +276,13 @@ def settings_problem(ex):
     """One English sentence for a project.json problem. The internal diagnosis is not shown here:
     the engine writes it in its technical log (logs/orchestrator.log) when it rejects the file."""
     text = str(ex)
+    name = SETTINGS_FILE[0].upper() + SETTINGS_FILE[1:]
     if isinstance(ex, IdentityError):
         return identity_problem(ex.who, ex.roles)
-    if 'Configurazione non valida' in text:
+    keys = getattr(ex, 'fields', [])
+    if keys or 'Configurazione non valida' in text:
         # Valid JSON of the wrong shape or wrong values (V26): name the settings, never the internal text.
-        keys = []
-        for item in re.findall(r'^- (\S+)', text, re.M):
-            key = item.rstrip(':')
-            if key not in keys:
-                keys.append(key)
+        # The names come from the check itself, not from the words of its message (V38).
         if keys == [ROOT_FIELD] and 'struttura non valida' not in text:
             return (f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} must contain one group of settings '
                     'written between { and }.')
@@ -266,24 +292,12 @@ def settings_problem(ex):
             return f'Some settings in {SETTINGS_FILE} are missing or wrong: {shown}.'
         return (f'Some settings in {SETTINGS_FILE} have the wrong kind of value (for example null or a '
                 'list where a group of settings between { and } is expected).')
-    if isinstance(ex, json.JSONDecodeError) or 'JSON' in text:
-        where = re.search(r'line (\d+) column (\d+)', text)
-        return (f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} is not a valid settings file'
-                + (f' (near line {where.group(1)}, column {where.group(2)})' if where else '')
-                + '. Check for a missing quote, comma or bracket.')
     if isinstance(ex, FileNotFoundError) or 'assente' in text:
-        return f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} is missing.'
-    if isinstance(ex, (OSError, UnicodeError)):
-        return f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} could not be read ({type(ex).__name__}).'
-    keys = []
-    for item in re.findall(r'^- (\S+)', text, re.M):
-        key = item.rstrip(':')
-        if key not in keys:
-            keys.append(key)
-    if keys:
-        shown = ', '.join(keys[:8]) + (f' and {len(keys) - 8} more' if len(keys) > 8 else '')
-        return f'Some settings in {SETTINGS_FILE} are missing or wrong: {shown}.'
-    return f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} have a problem.'
+        return f'{name} is missing.'
+    if isinstance(ex, OSError):
+        return f'{name} could not be read: {computer_reason(ex)}.'
+    return (unreadable(f'{name} is not a valid settings', ex.__cause__ if isinstance(ex, ConfigError) else ex)
+            or f'{name} have a problem.')
 
 
 def identity_problem(who, roles=None):
@@ -321,6 +335,11 @@ INTERNAL_WORDS = re.compile(
     r'riconciliare|process[oi]|piano|comando|richiesta|domanda|revisione|azione|attesa|avviato|completato|'
     r'richiede|ruolo|campo|errori|integrazione|occupato|incoerent[ei]|diverso|duplicat[oi]|lista|oggetto|stringa|vuot[oa]|ciclo|dipendenza)\b')
 
+# A text is shown only if it also looks like a sentence in English (V38).
+ENGLISH_WORDS = re.compile(
+    r'(?i)\b(the|this|that|these|is|are|was|were|has|have|not|cannot|could|to|of|with|your|my|and|or|'
+    r'changed|closed|allowed|refused|already|reason)\b')
+
 
 def refusal(error):
     """English reason for a request refused by the engine. Its own text stays in the technical log;
@@ -345,7 +364,7 @@ def refusal(error):
         if start in text:
             return english
     if ('--as' in text or not text.isascii() or re.match(r'[A-Z][A-Za-z]*Error: ', text)
-            or INTERNAL_WORDS.search(text)):
+            or INTERNAL_WORDS.search(text) or not ENGLISH_WORDS.search(text)):
         return 'Orchestrator could not apply it now. ' + TECHNICAL_LOG
     return text
 
@@ -442,11 +461,10 @@ def plan_problem(instance):
         data = json.loads(path.read_bytes().decode('utf-8-sig'))
     except FileNotFoundError:
         return None
-    except json.JSONDecodeError as ex:
-        return (f'{PLAN_FILE} is not a valid plan file (near line {ex.lineno}, column {ex.colno}). '
-                'Check for a missing quote, comma or bracket.')
-    except (OSError, UnicodeError, RecursionError) as ex:
-        return f'{PLAN_FILE} could not be read ({type(ex).__name__}).'
+    except OSError as ex:
+        return f'{PLAN_FILE} could not be read: {computer_reason(ex)}.'
+    except (ValueError, RecursionError) as ex:
+        return unreadable(f'{PLAN_FILE} is not a valid plan', ex)
     if not isinstance(data, dict) or not isinstance(data.get('tasks'), list):
         return f'{PLAN_FILE} must contain a group of settings between {{ and }} with a list of "tasks".'
     return None
@@ -474,6 +492,7 @@ def plan_errors(errors):
 
 
 # Reasons the engine gives when it refuses to start (logged as "Avvio rifiutato: ..."), in plain English.
+# Any other reason is shown only if it is clearly English; else the message points to the technical log (V38).
 START_REFUSALS = (
     ('Piano non valido', f'{PLAN_FILE} has problems. Correct it, then start again.'),
     *((start, 'The saved copy of the approved plan does not match. Do not delete the state '
@@ -482,6 +501,10 @@ START_REFUSALS = (
     ('Project folder:', 'The project folder cannot be used.'),
     ('Automatic restart refused', 'It stopped too many times in a row, so it was not started again by itself.'),
     ('Managed ', 'Another program is already looking after this project.'),
+    ('Configurazione o stato non leggibile', 'The project settings or the saved state could not be read.'),
+    ('No plan installed.', f'No plan installed. {ADD_TASK}'),
+    ('The project changed while it was starting.',
+     'The project changed while it was starting. Check the plan, then start again.'),
 )
 
 
@@ -525,6 +548,15 @@ def cmd_start(a, ctx):
         ctx.write(f'Orchestrator was already launched (process {launched[0].pid}) and keeps working in the '
                   'background. Check with: ork status', 'WARN')
         ctx.write('Stop it with: ork stop')
+        return 0
+    except OSError as ex:
+        # For example a full disk: the state or log folder of the project cannot be written (V38).
+        if not launched:
+            raise Stop(f'Orchestrator could not start: a file could not be read or written '
+                       f'({computer_reason(ex)}). Check your computer with: ork doctor', 1) from ex
+        ctx.write('')
+        ctx.write(f'Orchestrator was already launched (process {launched[0].pid}), but a file could not be read or '
+                  f'written ({computer_reason(ex)}). Check with: ork status', 'WARN')
         return 0
 
 
@@ -573,7 +605,7 @@ def _start(a, ctx, launched):
             try:
                 proc = spawn_engine(ctx, command, log)
             except OSError as ex:
-                raise Stop(f'Orchestrator could not start ({type(ex).__name__}: {ex}). '
+                raise Stop(f'Orchestrator could not start ({computer_reason(ex)}). '
                            'Check your computer with: ork doctor', 1) from ex
         launched.append(proc)
         write_json(instance / 'state' / LAUNCHER_RECORD,
@@ -753,7 +785,7 @@ def cmd_answer(a, ctx):
         try:
             text = Path(a.file).read_text(encoding='utf-8')
         except OSError as ex:
-            raise Stop(f'The file {a.file} could not be read ({type(ex).__name__}).') from ex
+            raise Stop(f'The file {a.file} could not be read: {computer_reason(ex)}.') from ex
         except UnicodeError as ex:
             raise Stop(f'The file {a.file} is not plain text in UTF-8. Save it again choosing the UTF-8 '
                        'encoding (most editors offer it in "Save as"), then repeat the command.') from ex

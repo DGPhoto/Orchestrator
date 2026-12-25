@@ -20,7 +20,33 @@ SECRET_IN_ENV_SET = ('nome da segreto: env.set arriva anche alla validazione; '
 
 
 class ConfigError(OrchestratorError):
-    pass
+    """``fields``: the settings that are missing or wrong, for example ``agents.a.command`` (V38). The
+    simple commands show them instead of the text, which is written for the technical log."""
+
+    def __init__(self, message, problems=()):
+        super().__init__(message)
+        self.fields = list(dict.fromkeys(filter(None, map(_field_of, problems))))
+
+
+class _Problem(str):
+    """The text of a problem that does not start with the name of its setting."""
+    field = None
+
+
+def _problem(field, text):
+    problem = _Problem(text)
+    problem.field = field
+    return problem
+
+
+def _field_of(problem):
+    """The setting a problem is about: given by ``_problem``, or the text before the first ": "."""
+    field = getattr(problem, 'field', None)
+    if field is None:
+        field = str(problem).partition(': ')[0]
+        if field.partition('.')[0] not in (*SETTINGS_GROUPS, ROOT_FIELD):
+            return None
+    return field
 
 
 class IdentityError(ConfigError):
@@ -57,6 +83,9 @@ DEFAULTS = {
     'monitoring': {'loop_seconds': 5, 'report_every_seconds': 15},
     'scheduling': {'step_order': ['integrate', 'review', 'publish', 'develop']},
 }
+
+ROOT_FIELD = 'project.json'
+SETTINGS_GROUPS = (*DEFAULTS, 'project', 'repositories', 'agents', 'roles', 'storage', 'autonomy')
 
 AGENT_DEFAULTS = {
     'adapter': 'command', 'command': [], 'model': None, 'model_args': ['--model', '{model}'],
@@ -236,12 +265,12 @@ class ProjectConfig:
         elif not _nonnegative(monitoring.get('config_reload_warn_seconds', 300)):
             errors.append('monitoring.config_reload_warn_seconds: numero non negativo richiesto')
         if d.get('schema_version') != 1:
-            errors.append('schema_version deve essere 1')
+            errors.append(_problem('schema_version', 'schema_version deve essere 1'))
         if 'autonomy' in d and d['autonomy'] not in AUTONOMY_LEVELS:
             errors.append('autonomy: use "autonomous", "balanced" or "supervised"')
         proj = d.get('project') or {}
         if not _ID.match(str(proj.get('id', ''))):
-            errors.append('project.id mancante o non valido')
+            errors.append(_problem('project.id', 'project.id mancante o non valido'))
         repos = d.get('repositories')
         if not isinstance(repos, dict) or not repos:
             errors.append('repositories: almeno un repository')
@@ -249,19 +278,20 @@ class ProjectConfig:
         clone_names = {}
         for rid, r in repos.items():
             if not _ID.match(rid):
-                errors.append(f'repository id non valido: {rid}')
+                errors.append(_problem('repositories', f'repository id non valido: {rid}'))
             if not r.get('url'):
-                errors.append(f'repositories.{rid}.url obbligatorio')
+                errors.append(_problem(f'repositories.{rid}.url', f'repositories.{rid}.url obbligatorio'))
             ib = r.get('integration_branches')
             if not isinstance(ib, dict) or not ib:
                 errors.append(f'repositories.{rid}.integration_branches: almeno un branch autorizzato')
                 ib = {}
             protected = set(r.get('protected_branches', []))
             for b, bc in ib.items():
+                field = f'repositories.{rid}.integration_branches.{b}'
                 if b in protected:
-                    errors.append(f'{rid}: {b} è protetto e non può essere un branch di integrazione automatica')
+                    errors.append(_problem(field, f'{rid}: {b} è protetto e non può essere un branch di integrazione automatica'))
                 if not isinstance(bc, dict):
-                    errors.append(f'{rid}.integration_branches.{b} deve essere un oggetto')
+                    errors.append(_problem(field, f'{rid}.integration_branches.{b} deve essere un oggetto'))
                     continue
                 rb = bc.get('reports_branch')
                 for kind, branch in [('integration', b), ('reports', rb)]:
@@ -270,19 +300,19 @@ class ProjectConfig:
                     key = (kind, safe_name(f'{rid}__{branch}').casefold())
                     prior = clone_names.setdefault(key, (rid, branch))
                     if prior != (rid, branch):
-                        errors.append(f'{rid}: collisione directory clone {branch} con {prior}')
+                        errors.append(_problem(field, f'{rid}: collisione directory clone {branch} con {prior}'))
                 if rb and (rb in protected or rb in ib):
-                    errors.append(f'{rid}: il branch dei report {rb} è protetto')
+                    errors.append(_problem(f'{field}.reports_branch', f'{rid}: il branch dei report {rb} è protetto'))
                 start = bc.get('start')
                 if start is not None and not re.fullmatch(r'[0-9a-f]{40}', str(start)):
-                    errors.append(f'{rid}.{b}.start deve essere uno SHA completo')
+                    errors.append(_problem(f'{field}.start', f'{rid}.{b}.start deve essere uno SHA completo'))
         agents = self.agents
         if not agents:
             errors.append('agents: almeno un agente')
         for aid, a in agents.items():
             _validate_quota(f'agents.{aid}.quota', a['quota'], errors)
             if not _ID.match(aid):
-                errors.append(f'agent id non valido: {aid}')
+                errors.append(_problem('agents', f'agent id non valido: {aid}'))
             if not _valid_command(a.get('command')):
                 errors.append(f'agents.{aid}.command: lista non vuota')
             commands = a.get('commands', {})
@@ -299,22 +329,23 @@ class ProjectConfig:
             if not (a.get('structured_output') == 'auto' or type(a.get('structured_output')) is bool):
                 errors.append(f'agents.{aid}.structured_output: auto, true o false')
             if int(a.get('max_sessions', 1)) < 1:
-                errors.append(f'agents.{aid}.max_sessions >= 1')
+                errors.append(_problem(f'agents.{aid}.max_sessions', f'agents.{aid}.max_sessions >= 1'))
         roles = d.get('roles') or {}
         for r in ROLE_NAMES:
             if r not in roles:
-                errors.append(f'roles.{r} obbligatorio')
+                errors.append(_problem(f'roles.{r}', f'roles.{r} obbligatorio'))
             elif roles[r] not in agents:
                 errors.append(f'roles.{r}: agente {roles[r]} non configurato')
         if roles.get('coder') in agents and 'code' not in agents[roles['coder']]['capabilities']:
-            errors.append('il coder deve avere la capacità "code"')
+            errors.append(_problem(f"agents.{roles['coder']}.capabilities", 'il coder deve avere la capacità "code"'))
         if roles.get('reviewer') in agents and 'review' not in agents[roles['reviewer']]['capabilities']:
-            errors.append('il reviewer deve avere la capacità "review"')
+            errors.append(_problem(f"agents.{roles['reviewer']}.capabilities", 'il reviewer deve avere la capacità "review"'))
         if roles.get('coder') and roles.get('coder') == roles.get('reviewer'):
-            errors.append('coder e reviewer devono essere agenti distinti (review indipendente)')
+            errors.append(_problem('roles.reviewer', 'coder e reviewer devono essere agenti distinti (review indipendente)'))
         w = d['workers']
-        if int(w.get('development', 1)) < 1 or int(w.get('validation', 1)) < 1:
-            errors.append('workers.development e workers.validation >= 1')
+        for field in ('development', 'validation'):
+            if int(w.get(field, 1)) < 1:
+                errors.append(_problem(f'workers.{field}', f'workers.{field} >= 1'))
         if type(w['max_unreviewed_candidates']) is not int or w['max_unreviewed_candidates'] < 0:
             errors.append('workers.max_unreviewed_candidates: intero non negativo')
         protocol_limit = d['develop'].get('protocol_error_limit')
@@ -326,10 +357,10 @@ class ProjectConfig:
         validation = d['validation']
         for field in ('steps', 'pre_steps'):
             if not isinstance(validation[field], list):
-                raise ConfigError(f'validation.{field}: lista obbligatoria')
+                raise ConfigError(f'validation.{field}: lista obbligatoria', [f'validation.{field}: '])
             for step in validation[field]:
                 if not isinstance(step, dict):
-                    raise ConfigError(f'validation.{field}: oggetto obbligatorio')
+                    raise ConfigError(f'validation.{field}: oggetto obbligatorio', [f'validation.{field}: '])
                 if field == 'pre_steps' and not _valid_command(step.get('command')):
                     errors.append('validation.pre_steps: command non valido')
         for step in [validation, *validation['steps'], *validation['pre_steps']]:
@@ -395,10 +426,9 @@ class ProjectConfig:
             elif isinstance(v, str) and v.startswith('$') and secret_like_name(v[1:]):
                 errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET} (riferimento {v})')
         if errors:
-            raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors))
+            raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors), errors)
 
 
-ROOT_FIELD = 'project.json'
 # Errors that malformed but syntactically valid JSON can raise while settings are merged and checked.
 STRUCTURE_ERRORS = (TypeError, AttributeError, KeyError, IndexError, ValueError, OverflowError, RecursionError)
 
@@ -460,9 +490,10 @@ def structure_errors(data):
 
 
 def load_config(instance_dir, source=None):
-    """The project settings, or ConfigError. Any problem of the file (missing, not JSON, JSON of the
-    wrong shape) is a ConfigError, never another exception: callers such as stop and pause rely on
-    it to fall back to the settings in use by the engine (V26, V4RC11-X02)."""
+    """The project settings, or ConfigError for any problem of the file: missing, not UTF-8, not JSON, a
+    number that Python refuses to convert, JSON of the wrong shape (V26, V38). ``__cause__`` is the
+    original error. Only an OSError comes out as it is: the file may be in use for a moment, and the
+    supervisor tries again instead of giving up."""
     root = Path(instance_dir)
     path = root / 'project.json'
     try:
@@ -472,12 +503,14 @@ def load_config(instance_dir, source=None):
     except FileNotFoundError:
         raise ConfigError(f'project.json assente in {root}')
     except json.JSONDecodeError as ex:
-        raise ConfigError(f'project.json non è JSON valido: {ex}')
+        raise ConfigError(f'project.json non è JSON valido: {ex}') from ex
     except RecursionError as ex:
         raise ConfigError('project.json non è JSON valido: annidamento eccessivo') from ex
+    except ValueError as ex:  # also UnicodeDecodeError
+        raise ConfigError(f'project.json non è leggibile: {ex}') from ex
     errors = structure_errors(data)
     if errors:
-        raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors))
+        raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors), errors)
     try:
         config = ProjectConfig(data, root)
     except ConfigError:

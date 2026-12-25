@@ -312,9 +312,12 @@ def _engine(a, instance, p):
     from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, Service, StartupRefused
     try:
         svc = Service(instance)
-    except (ConfigError, ValueError, TypeError, KeyError) as ex:
+    except (ConfigError, *STRUCTURE_ERRORS) as ex:
         print(f'Configurazione o stato non leggibile: {ex}', file=sys.stderr)
         return EXIT_CONFIG
+    except OSError as ex:  # a file in use for a moment: the supervisor tries again (V38)
+        print(f'Configurazione o stato non leggibile: {ex}', file=sys.stderr)
+        return EXIT_CRASH
     try:
         if a.recover_only and a.approve_plan:
             p.error('--recover-only cannot install a plan')
@@ -439,7 +442,11 @@ def main(argv=None):
     try:
         if a.cmd in ('start', 'supervise'):
             if a.approve_plan:
-                a.who = load_config(instance).resolve_human(a.who, 'plan_approvers')
+                try:
+                    a.who = load_config(instance).resolve_human(a.who, 'plan_approvers')
+                except OSError as ex:
+                    print(f'project.json non leggibile: {ex}', file=sys.stderr)
+                    return 1
             return _engine_with_use(a, instance, p)
         if a.cmd == 'status':
             return cmd_status(instance)
