@@ -5,10 +5,13 @@ child and exits in between made the scan answer "no member": the record was rele
 was running. Now the kernel is asked about the whole group at once (signal 0, nothing is delivered),
 and a scan counts as proof only if no process of the computer was born during it.
 
+HiddenMembers: the kernel says that the group has a process, /proc does not show it (mount option hidepid).
+What is not shown is never taken for ended.
+
 Variants of the same class: a stat cut inside a number, a leader that is missing at the first read and
 present at the second, a group of zombies only, and a very busy computer, which is not an error.
 
-RealGroups uses real processes started by the test (killpg is a recorder, except where it is said);
+RealGroups and HiddenMembers use real processes started by the test (killpg is a recorder, except where it is said);
 the other classes use the temporary /proc of test_v21_process_evidence.
 """
 import os
@@ -39,8 +42,7 @@ os.read(0, 1)
 '''
 
 
-@skipUnless(LINUX, 'needs the /proc of Linux')
-class RealGroups(Base):
+class RealBase(Base):
     def leader(self, generations=1):
         p = subprocess.Popen([sys.executable, '-I', '-S', '-c', LEADER, str(generations)], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, start_new_session=True)
@@ -56,6 +58,14 @@ class RealGroups(Base):
         p.stdout.close()
         p.wait()
 
+    def record(self, leader):
+        write_json(self.registry / 'm.json', {'owner': 'T1', 'pid': leader.pid, 'cwd': str(self.root),
+                                              'containment': 'linux-gated', 'identity': self.identity})
+        return self.registry / 'm.json'
+
+
+@skipUnless(LINUX, 'needs the /proc of Linux')
+class RealGroups(RealBase):
     def scan_hook(self, leader, reap=True):
         """At the first read of the leader's stat, when the PIDs are already listed: child born, leader ended."""
         real, stat = procs._proc_read, Path('/proc') / str(leader.pid) / 'stat'
@@ -75,11 +85,6 @@ class RealGroups(Base):
         p.start()
         self.addCleanup(p.stop)
         return p
-
-    def record(self, leader):
-        write_json(self.registry / 'm.json', {'owner': 'T1', 'pid': leader.pid, 'cwd': str(self.root),
-                                              'containment': 'linux-gated', 'identity': self.identity})
-        return self.registry / 'm.json'
 
     def test_child_born_during_the_scan_keeps_the_record(self):
         """The proof of the verifier, also with the leader left as a zombie and with a chain of births."""
@@ -141,6 +146,9 @@ class RealGroups(Base):
         before = procs._linux_births()
         subprocess.run([sys.executable, '-I', '-S', '-c', ''], check=True)
         self.assertGreater(procs._linux_births(), before)
+        for text in (b'cpu 1\nprocesses 0\n', b'cpu 1\n', b'processes x\n'):      # 0: nobody counts
+            with self.subTest(text=text), patch.object(procs, '_proc_read', lambda path: text):
+                self.assertIsNone(procs._linux_births())
 
     def test_kernel_answers(self):
         for answer, expected in ((None, True), (ProcessLookupError(3, 'x'), False), (PermissionError(1, 'x'), True),
@@ -148,6 +156,97 @@ class RealGroups(Base):
             with self.subTest(answer=answer), patch.object(procs.os, 'kill', side_effect=[answer]) as kill:
                 self.assertIs(procs._kernel_group(4242), expected)
                 kill.assert_called_once_with(-4242, 0)
+
+
+MOUNT = '117 85 0:61 / /proc rw,nosuid shared:16 - proc proc rw'
+
+
+@skipUnless(LINUX, 'needs the /proc of Linux')
+class HiddenMembers(RealBase):
+    """A real live member is taken out of the list of /proc; no process is born during the scan."""
+
+    def setUp(self):
+        super().setUp()
+        self.hidden, self.mounts = set(), MOUNT
+        real_list, real_read = Path.iterdir, procs._proc_read
+
+        def iterdir(path):
+            return (p for p in real_list(path) if path != Path('/proc') or p.name not in self.hidden)
+
+        def read(path):
+            if path.parent.name in self.hidden:
+                raise FileNotFoundError(2, 'hidden')
+            return self.mounts.encode() if path.name == 'mountinfo' else real_read(path)
+        for target, name, value in ((Path, 'iterdir', iterdir), (procs, '_proc_read', read),
+                                    (procs, '_linux_births', lambda: 7)):
+            p = patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def group(self, reap):
+        """A group whose leader has ended (collected or zombie) and whose only live member is a child."""
+        leader = self.leader()
+        leader.stdin.write(b'x')
+        leader.stdin.flush()
+        self.child = int(leader.stdout.readline())
+        if reap:
+            leader.wait()
+        else:
+            os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
+        return leader
+
+    def assertUnknown(self, leader):
+        marker = self.record(leader)
+        self.assertIsNone(procs.group_live(leader.pid))
+        self.assertIs(procs._drain_group(leader.pid, self.identity, grace=0, timeout=.1), False)
+        with patch.object(procs, '_drain_group', return_value=False):      # it waits 3 seconds; checked just above
+            for recover in (False, True):
+                self.assertEqual(len(procs.scan_processes(self.registry, recover=recover)), 1)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.kills.calls, [])
+        self.assertEqual(os.getpgid(self.child), leader.pid)               # it was alive all the time
+
+    def test_no_member_shown(self):
+        """The mount looks plain: the kernel and the list disagree, and this alone is enough."""
+        leader = self.group(reap=True)
+        self.assertIs(procs.group_live(leader.pid), True)
+        self.hidden = {str(self.child)}
+        self.assertUnknown(leader)
+
+    def test_only_a_zombie_leader_shown(self):
+        leader = self.group(reap=False)
+        self.hidden = {str(self.child)}
+        for option in ('2', 'invisible', '4', 'ptraceable', 'something-new'):
+            with self.subTest(option=option):
+                self.mounts = f'{MOUNT},gid=4,hidepid={option}'
+                self.assertUnknown(leader)
+
+    def test_released_when_the_hidden_member_has_ended(self):
+        """The kernel alone is a proof: a hidden process does not keep a record for ever."""
+        self.mounts = MOUNT + ',hidepid=invisible'
+        leader = self.group(reap=True)
+        self.hidden = {str(self.child)}
+        marker = self.record(leader)
+        self.assertEqual(len(procs.scan_processes(self.registry)), 1)
+        with patch.object(procs, '_kernel_group', lambda pgid: False):
+            self.assertEqual(procs.scan_processes(self.registry), [])
+        self.assertFalse(marker.exists())
+
+    def test_which_mounts_show_every_process(self):
+        other = '90 85 0:40 / /home rw - ext4 /dev/sda rw'
+        cases = [(MOUNT, True), (MOUNT + '\n' + other, True), (MOUNT + ',hidepid=off', True),
+                 (MOUNT + ',hidepid=1', True), (MOUNT + ',hidepid=noaccess', True),
+                 (MOUNT.replace('nosuid', 'hidepid=2'), False), (MOUNT + ',hidepid=2\n' + MOUNT, False),
+                 (MOUNT + '\n' + MOUNT.replace('- proc', '- tmpfs'), False), (other, False), ('', False),
+                 (MOUNT + '\n117 85 0:61', False), (MOUNT.partition(' - ')[0], False)]
+        for self.mounts, expected in cases:
+            with self.subTest(mounts=self.mounts):
+                self.assertIs(procs._linux_lists_all(), expected)
+        self.mounts = MOUNT
+        with patch.object(procs.os, 'readlink', return_value=str(os.getpid() + 1)):
+            self.assertIs(procs._linux_lists_all(), False)      # the /proc of another PID namespace
+        with patch.object(procs, '_proc_read', side_effect=PermissionError(13, 'denied')):
+            self.assertIs(procs._linux_lists_all(), False)
 
 
 @skipUnless(LINUX, 'needs the /proc of Linux')

@@ -20,8 +20,8 @@ from ..core.plan import (AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autonomy_role, level
 from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
 from . import commands
-from .commands import (Stop, _questions, _read, _when, engine_state, find_instance, identity, one_line,
-                       others_running, plan_errors, project_name, settings_problem)
+from .commands import (Stop, _questions, _read, _when, computer_reason, engine_state, find_instance, identity,
+                       one_line, others_running, plan_errors, project_name, settings_problem)
 
 ITEMS = (  # (key, title, one-line explanation, method)
     ('1', 'Start', 'Start working in the background and open the activity window.', 'do_start'),
@@ -317,7 +317,8 @@ class Menu:
                 self.say('')
                 self.say('Cancelled. Back to the menu.')
             except OSError as ex:
-                self.say(f'A file could not be read or written ({type(ex).__name__}: {one_line(ex)}). Check the '
+                where = f' File: {one_line(ex.filename)}.' if isinstance(ex.filename, str) else ''
+                self.say(f'A file could not be read or written ({computer_reason(ex)}).{where} Check the '
                          'free disk space and the folder permissions (menu choice 9 helps), then try again.', 'ERROR')
 
     def show(self):

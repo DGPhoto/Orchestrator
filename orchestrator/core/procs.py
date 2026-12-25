@@ -153,14 +153,46 @@ def _kernel_group(pgid):
 
 
 def _linux_births():
-    """How many processes and threads the kernel has created since boot, None if it cannot be read."""
+    """How many processes and threads the kernel has created since boot, None if it cannot be read.
+
+    Zero is not a count (this process was born): a sandbox may always say so."""
     try:
         for line in _proc_bytes(_PROC / 'stat').splitlines():
             if line.startswith(b'processes '):
-                return int(line.split()[1])
+                return int(line.split()[1]) or None
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def _linux_lists_all():
+    """True only if /proc is known to list every process that this one can ask the kernel about (V38).
+
+    With the mount option hidepid 2 ("invisible") or 4 ("ptraceable") the processes of other users are left
+    out without an error: what is not listed proves nothing. Every mount on /proc must be a plain one, and
+    must show this process under its own PID (else it is the /proc of another PID namespace)."""
+    try:
+        if os.readlink(_PROC / 'self') != str(os.getpid()):
+            return False
+        lines = _proc_bytes(_PROC / 'self' / 'mountinfo').splitlines()
+    except OSError:
+        return False
+    found = False
+    for line in lines:
+        mount, _, source = line.partition(b' - ')      # ... mount point, options, ... - type, device, options
+        mount, source = mount.split(), source.split()
+        if len(mount) < 6:
+            return False
+        if mount[4] != b'/proc':
+            continue
+        if len(source) < 3 or source[0] != b'proc':
+            return False
+        hide = [o[8:] for o in mount[5].split(b',') + source[2].split(b',') if o.startswith(b'hidepid=')]
+        # 1 ("noaccess") lists the processes and refuses to read them: that is an error, not a silence.
+        if any(value not in (b'0', b'off', b'1', b'noaccess') for value in hide):
+            return False
+        found = True
+    return found
 
 
 def _simulated():
@@ -178,9 +210,13 @@ def linux_group_live(pid):
     and a member can start a child and exit in between. The proof is one of these:
 
     * the kernel says that the group has no process at all. An empty group stays empty;
-    * only zombies are left, and no process of the computer was born between the start of the listing and
-      the last read. Every live member would descend from one that was listed: without births it was
-      listed itself, and it was read. A zombie stays a zombie.
+    * only zombies are left: at least one member was read, all the members read have ended, /proc hides no
+      process, and no process of the computer was born between the start of the listing and the last read.
+      Every live member would descend from one that was listed: without births it was listed itself, and
+      it was read. A zombie stays a zombie.
+
+    When the kernel says that the group has a process and /proc shows none, the two disagree: look again,
+    then the answer is None.
     """
     if not _valid_pid(pid) or not (_PROC / 'self' / 'stat').exists():
         return None
@@ -190,23 +226,28 @@ def linux_group_live(pid):
         if _kernel_group(pid) is False:
             return False
         births = _linux_births()
-        live = _linux_scan(pid)
+        ended = []
+        live = _linux_scan(pid, ended)
         if live is not False:
             return live
-        if births is not None and births == _linux_births():
+        if ended and births is not None and births == _linux_births() and _linux_lists_all():
             return False
     return None
 
 
-def _linux_scan(pid):
+def _linux_scan(pid, ended=None):
     """One look at /proc: True if a live member was read, None if some process could be one, else False.
 
-    Not members: a process that disappears
-    during the scan, a zombie or dead one (states Z and X: it owns no files), one that the kernel has
-    already taken out of its group (group -1). When a stat cannot be read or is malformed, the kernel
-    is asked for the group of that process: an unrelated process does not make the answer unknown
-    (V42). If it is in this group, or nobody can tell, it could be the only live member: then there
-    is no proof of absence and the answer is None, never False (V26, V4RC13-X03).
+    False says only what was seen. The members read as ended are added to the list ``ended``: without
+    them, nobody of the group was seen at all (V38).
+
+    Not live members: a process that disappears during the scan, a zombie or dead one (states Z and X:
+    it owns no files), one that the kernel has already taken out of its group (group -1).
+
+    When a stat cannot be read or is malformed, the kernel is asked for the group of that process: an
+    unrelated process does not make the answer unknown (V42). If it is in this group, or nobody can
+    tell, it could be the only live member: then there is no proof of absence and the answer is None,
+    never False (V26, V4RC13-X03).
     """
     unknown = False
     try:
@@ -224,6 +265,8 @@ def _linux_scan(pid):
             stat = []
         if stat:
             if _over(stat) or stat[2] == '-1':
+                if ended is not None and stat[2] == str(pid):
+                    ended.append(int(p.name))
                 continue
             if _START_TICKS.fullmatch(stat[2]):
                 if int(stat[2]) == pid:

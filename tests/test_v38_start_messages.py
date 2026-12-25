@@ -11,9 +11,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from test_v03_support import ROOT, FakeProc, V03Case  # noqa: I001  (sets up the test environment first)
+import test_v04_menu as menu_support
 from orchestrator import cli
 from orchestrator.core.config import SETTINGS_GROUPS, ConfigError, load_config
-from orchestrator.ui import commands
+from orchestrator.ui import commands, project_files
 
 NUMBER = '8' * 5000
 INTERNAL = re.compile(r'Traceback|Error\b|Exceeds|codec|\b(il|deve|devono|obbligatori\w*|mancant\w*|valid[oi]|piano|'
@@ -227,6 +228,30 @@ class RefusalsOfTheEngine(Case):
         for error in ('not allowed', 'The branch dev could not be accepted, so nothing was changed.',
                       'Answer with 1 (import my changes), 2 (discard my changes) or 3 (pause).'):
             self.assertEqual(commands.refusal(error), error)
+
+
+class ErrorsOfTheDisk(menu_support.MenuCase):
+    """V4RC11-X05, residues of the menu and of the guided procedure: no name of an exception."""
+
+    ERRORS = ((OSError(28, 'No space left on device'), 'the disk is full'),
+              (PermissionError(13, 'denied', 'state.json'), 'there is no permission'),
+              (OSError(5, 'Input/output error'), 'the computer reported an error (number 5)'))
+
+    def test_menu(self):
+        self.write_questions({'id': 'Q-001', 'status': 'open', 'problem': 'Go?', 'recipient': 'human'})
+        for error, words in self.ERRORS:
+            with self.subTest(error=error), patch('orchestrator.cli.post', side_effect=error):
+                self.assertEqual(self.session('4', '1', 'Yes', 'y', '0'), 0)
+                self.assertIn(f'A file could not be read or written ({words}', self.text)
+                self.assertEqual('File: state.json.' in self.text, error.filename is not None)
+                self.assertNotRegex(self.text, r'Error\b|Errno|Traceback')
+                self.assertEqual(self.menus_shown(), 2)
+
+    def test_guided_procedure(self):
+        for error, words in (*self.ERRORS, (ValueError('embedded null byte'), 'the computer reported an error')):
+            with self.subTest(error=error):
+                self.assertIn(words, project_files.plain_error(error))
+                self.assertNotRegex(project_files.plain_error(error), r'Error\b|Errno')
 
 
 class StartWithoutDisk(Case):

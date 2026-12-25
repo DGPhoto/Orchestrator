@@ -173,7 +173,7 @@ class InputHandling(MenuCase):
         self.write_questions({'id': 'Q-001', 'status': 'open', 'problem': 'Go?', 'recipient': 'human'})
         with patch('orchestrator.cli.post', side_effect=OSError(28, 'No space left on device')):
             self.assertEqual(self.session('4', '1', 'Yes', 'y', '0'), 0)
-        self.assertIn('A file could not be read or written (OSError: [Errno 28] No space left on device)', self.text)
+        self.assertIn('A file could not be read or written (the disk is full)', self.text)
         self.assertEqual(self.menus_shown(), 2)
 
     def test_errors_are_red_with_a_hint_and_the_menu_continues(self):

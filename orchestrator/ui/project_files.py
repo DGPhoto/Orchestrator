@@ -144,7 +144,8 @@ def plain_error(ex):
         return 'it was not found'
     if getattr(ex, 'errno', None) == errno.ENOSPC:
         return 'the disk is full'
-    return f'the computer reported an error ({type(ex).__name__})'
+    number = getattr(ex, 'errno', None)       # never the name of the exception (V38)
+    return 'the computer reported an error' + (f' (number {number})' if number else '')
 
 
 def shown_names(names, most=20):
