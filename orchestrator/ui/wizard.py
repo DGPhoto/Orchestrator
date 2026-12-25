@@ -33,17 +33,16 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 from ..core.config import ConfigError, ProjectConfig
 from ..core.plan import AUTONOMY_LEVELS, DEFAULT_AUTONOMY
-from ..core.storage import ENGINE_IDENTITY, GIT_OPTS, file_hash, folder_name, scan
-from . import commands, home, project_files
+from ..core.storage import ENGINE_IDENTITY, folder_name, scan
+from . import commands, gitobjects, home, project_files
 from .commands import GIT_FIX, GIT_FIX_DEFAULT, Stop, engine_state, one_line, others_running, project_name
-from .project_files import inside, plain_error, shown_names, typed_path
+from .project_files import LinkFound, inside, plain_error, shown_names, typed_path
 
 GITHUB_NEW = 'https://github.com/new'
 GH_PAGE = 'https://cli.github.com'
@@ -180,6 +179,18 @@ def _run(ctx, argv, timeout=60, cwd=None):
         return None
 
 
+def _git(ctx, argv, timeout):
+    """Run git with a clean environment (V39, X01), from a folder that is no repository of the person,
+    reading its output as UTF-8. None if it cannot be started or does not finish in time."""
+    neutral = tempfile.gettempdir()
+    env = {**gitobjects.git_env(ctx.env), 'GIT_CEILING_DIRECTORIES': str(Path(neutral).parent)}
+    try:
+        return ctx.run(list(argv), capture_output=True, text=True, encoding='utf-8', errors='replace',
+                       timeout=timeout, stdin=subprocess.DEVNULL, env=env, cwd=neutral)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 def _output(result):
     if result is None:
         return ''
@@ -254,33 +265,59 @@ def remote_problem(text):
     return Problem('The repository could not be checked' + (f': {one_line(text, 200)}' if text else '.'))
 
 
+def read_refs(text):
+    """(heads {branch: id}, other references, HEAD branch) from ``git ls-remote --symref``, or None
+    when a line cannot be understood. Lines end with LF; the first TAB separates the id (or
+    ``ref: <target>``) from the name, which may hold any other character (V39, X14)."""
+    heads, others, symref, detached = {}, [], None, False
+    for line in (text or '').split('\n'):
+        line = line.rstrip('\r')
+        if not line:
+            continue
+        left, tab, name = line.partition('\t')
+        if not tab or not name:
+            return None
+        if left.startswith('ref: '):
+            if name == 'HEAD' and left[5:].startswith('refs/heads/'):
+                symref = left[5 + len('refs/heads/'):]
+            continue
+        if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', left):
+            return None
+        if name.startswith('refs/heads/'):
+            heads[name[len('refs/heads/'):]] = left
+        elif name == 'HEAD':
+            detached = True
+        else:
+            others.append(re.sub(r'^refs/(tags/)?', '', name))
+    if detached and not heads:
+        # HEAD names a saved version that no branch holds: the repository is not empty (V39 gate).
+        others.append('HEAD')
+    return heads, others, symref
+
+
 def check_repository(ctx, git, url):
-    """(info, problem): info = {'url', 'empty', 'branch'} when the repository can be read."""
-    result = _run(ctx, [git, 'ls-remote', '--symref', url], 120)
+    """(info, problem): info = {'url', 'empty', 'branch', 'heads'} when the repository can be read;
+    problem is always a ``Problem``."""
+    result = _git(ctx, [git, 'ls-remote', '--symref', url], 120)
     if result is None:
         return None, Problem('The repository could not be checked in time. Check the internet connection and try '
                              'again.', 'network')
     if result.returncode != 0:
         return None, remote_problem(_output(result))
-    heads, others, symref = [], [], None
-    for line in (result.stdout or '').splitlines():
-        match = re.match(r'^ref:\s*refs/heads/(\S+)\s+HEAD$', line.strip())
-        if match:
-            symref = match.group(1)
-        parts = line.split()
-        if len(parts) == 2 and parts[1].startswith('refs/heads/'):
-            heads.append(parts[1][len('refs/heads/'):])
-        elif len(parts) == 2 and parts[0] != 'ref:':
-            others.append(re.sub(r'^refs/(tags/)?', '', parts[1]))
+    refs = read_refs(result.stdout)
+    if refs is None:
+        return None, Problem('The repository answered in a way Orchestrator does not understand, so it was not '
+                             'changed. Use an empty repository, or one with a branch.')
+    heads, others, symref = refs
     if not heads and others:
         # Not empty: it holds saved versions, only without a branch (V32, V4RC14-X07).
         return None, Problem('This repository is not empty, but it has no branch to work on (it holds: '
                              + ', '.join(shown_names(others, 5)) + '). Nothing was changed in it. Create the branch '
                              'you want to use in that repository, or use an empty one.')
     if not heads:
-        return {'url': url, 'empty': True, 'branch': DEFAULT_BRANCH}, None
-    branch = symref if symref in heads else DEFAULT_BRANCH if DEFAULT_BRANCH in heads else heads[0]
-    return {'url': url, 'empty': False, 'branch': branch}, None
+        return {'url': url, 'empty': True, 'branch': DEFAULT_BRANCH, 'heads': {}}, None
+    branch = symref if symref in heads else DEFAULT_BRANCH if DEFAULT_BRANCH in heads else sorted(heads)[0]
+    return {'url': url, 'empty': False, 'branch': branch, 'heads': heads}, None
 
 
 def gh_ready(ctx):
@@ -347,48 +384,113 @@ def gh_create(ctx, gh, name, private=True):
     return match.group(0).rstrip('/.') + '.git', None
 
 
-def first_version(ctx, git, url, branch, source, name, expected=None):
+class LocalRemote:
+    """A repository on this computer or on a shared disk, fixed by its real folder when it is chosen
+    (V39, X03): every later use is that folder, and only while it is still the same folder."""
+
+    def __init__(self, place):
+        self.place = Path(place)
+        self.identity = project_files.identity(self.place)
+
+    def still(self):
+        try:
+            return project_files.physical(self.place) == self.place and \
+                project_files.identity(self.place) == self.identity is not None
+        except project_files.LinkFound:
+            return False
+
+
+def local_remote(url):
+    """(address to use, LocalRemote) for a repository on this computer, else (url, None)."""
+    if re.match(r'^file://', url, re.I):
+        from urllib.parse import unquote, urlparse
+        parsed = urlparse(url)
+        path = unquote(parsed.path)
+        if os.name == 'nt' and re.match(r'^/[A-Za-z]:', path):
+            path = path[1:]
+        if parsed.netloc not in ('', 'localhost'):
+            return url, None
+        place = project_files.real(path)
+        return place.as_uri(), LocalRemote(place)
+    if Path(url).is_absolute():
+        place = project_files.real(url)
+        return str(place), LocalRemote(place)
+    return url, None
+
+
+def resolved_address(ctx, git, url):
+    """The address git really uses for ``url`` (the person's git settings can rewrite it, ``insteadOf``),
+    or None when git does not say."""
+    result = _git(ctx, [git, 'ls-remote', '--get-url', url], 30)
+    if result is None or result.returncode != 0:
+        return None
+    return (result.stdout or '').rstrip('\r\n') or None
+
+
+def first_version(ctx, git, url, branch, source, name, expected=None, remote=None, resolved=None):
     """Put a first version in an empty repository: the files of ``source`` or a short README.
 
     ``expected`` ({file: fingerprint}) is what the person agreed to publish: exactly those files with
-    exactly that content go online, or nothing does."""
+    exactly those bytes go online, or nothing does. ``remote`` (LocalRemote) must still be the folder
+    chosen, and ``resolved`` the address git uses for ``url``. The commit is written here object by
+    object (``gitobjects``), never with ``git add``."""
     changed = Stop(f'The files in {source} changed after you agreed to publish them, so nothing was put '
                    'online. Run this again to see the new list.', 1)
-    with tempfile.TemporaryDirectory(prefix='ork-first-version-') as tmp:
-        work = Path(tmp) / 'repo'
-        work.mkdir()
-        files = {} if source is None else scan(source)  # same exclusions as the project folder: no secrets, no .git
-        if expected is not None and files != expected:
-            raise changed
-        for rel in sorted(files):
-            target = work / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(Path(source) / rel, target)
-            if file_hash(target) != files[rel]:
-                raise changed
-        if not files:
-            (work / 'README.md').write_text(README.format(name=name), encoding='utf-8')
-        identity = ('-c', f"user.name={ENGINE_IDENTITY['name']}", '-c', f"user.email={ENGINE_IDENTITY['email']}")
-        for args in (['init', '-q', str(work)],
-                     ['-C', str(work), 'symbolic-ref', 'HEAD', f'refs/heads/{branch}'],
-                     ['-C', str(work), *GIT_OPTS, 'add', '-A'],
-                     ['-C', str(work), *GIT_OPTS, *identity, 'commit', '-q', '--no-verify', '-m', 'First version']):
-            result = _run(ctx, [git, *args], 300)
-            if result is None or result.returncode != 0:
-                raise Stop('The first version could not be put in the repository. git could not prepare it: '
-                           f'{one_line(_output(result), 200)}', 1)
-        # Again, just before publishing: the repository must still be empty.
+    files = {} if source is None else scan(source)  # same exclusions as the project folder: no secrets, no .git
+    if expected is not None and files != expected:
+        raise changed
+    if remote is not None and not remote.still():
+        raise Stop(f'The repository folder {remote.place} changed after you chose it, so nothing was put in it. '
+                   'Run this again.', 1)
+    repo = gitobjects.Repository(Path(tempfile.mkdtemp(prefix='ork-first-version-')) / 'repo.git')
+    try:
+        try:
+            repo.init(branch)
+            commit, blobs = gitobjects.build(repo, files, source, README.format(name=name), branch, ENGINE_IDENTITY,
+                                             ctx.now())
+            repo.verify(commit, branch, blobs)
+        except gitobjects.Changed as ex:
+            raise changed from ex
+        # Again, just before publishing: the repository must still be the one chosen, and empty.
         info, problem = check_repository(ctx, git, url)
         if problem or not info['empty']:
             raise Stop('The first version could not be put in the repository. '
                        + (problem or 'It is not empty any more: somebody else put files in it meanwhile. '
                                      'It was not changed.'), 1)
-        result = _run(ctx, [git, '-C', str(work), 'push', '-q', url, f'HEAD:refs/heads/{branch}'], 300)
-        if result is None:
-            raise Unsure(f'The repository {url} did not answer in time: the first version may or may not be '
-                         f'there. {REUSE}', 1)
-        if result.returncode != 0:
-            raise Stop(f'The first version could not be put in the repository. {remote_problem(_output(result))}', 1)
+        if remote is not None and not remote.still():
+            raise Stop(f'The repository folder {remote.place} changed after you chose it, so nothing was put in it. '
+                       'Run this again.', 1)
+        if resolved is not None and resolved_address(ctx, git, url) != resolved:
+            raise Stop(f'Your git settings now send the address {url} to another place, so nothing was put online. '
+                       'Run this again.', 1)
+        try:
+            repo.verify(commit, branch, blobs)       # only the verified commit is sent
+        except gitobjects.Changed as ex:
+            raise changed from ex
+        result = _git(ctx, [git, '--git-dir', str(repo.git_dir), '-c', f'core.hooksPath={repo.git_dir / "hooks"}',
+                            'push', '-q', '--no-verify', url, f'HEAD:refs/heads/{branch}'], 300)
+        if result is None or result.returncode != 0:
+            # The answer may be lost after the server took the version: look before saying anything (X13).
+            after, _ = check_repository(ctx, git, url)
+            there = after is not None and after['heads'].get(branch) == commit
+            if not there:
+                if result is None or after is None:
+                    # git gave a reason: it is told (V28), but only the repository could say what it holds.
+                    why = 'did not answer in time' if result is None else 'could not be read after a problem'
+                    reason = '' if result is None else f' {remote_problem(_output(result))}'
+                    raise Unsure(f'The repository {url} {why}: the first version may or may not be '
+                                 f'there.{reason} {REUSE}', 1)
+                note = '' if after['empty'] else ' Somebody else put files in it meanwhile.'
+                raise Stop('The first version could not be put in the repository. '
+                           f'{remote_problem(_output(result))}{note} The first version is not in it.', 1)
+            ctx.write('git reported a problem, but the first version is in the repository: going on.', 'WARN')
+    finally:
+        folder = repo.git_dir.parent
+        repo.remove()
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
     return len(files)
 
 
@@ -532,7 +634,10 @@ class Wizard:
         self.answers = {}
         self.create_dir = False
         self.replace = False
-        self.before = None
+        self.seen = None            # the destination as the person saw it (project_files.observe)
+        self.remote = None          # LocalRemote: a repository on this computer, fixed by its real folder
+        self.resolved = None        # address git really uses for the repository (resolved_address)
+        self.folder_id = None       # identity of the project folder (or of the files to publish) when chosen
         self.drives = []
         self.new_repository = None
         self.manifest = None
@@ -621,28 +726,39 @@ class Wizard:
             pid = project_id(name)
             instance = typed_path(self.opt('instance_dir'), self.ctx) if self.opt('instance_dir') \
                 else self.ctx.engine / 'instances' / pid
-            instance = project_files.real(instance)  # the folder itself: a link never hides what it is
-            if self.check_instance(instance):
+            instance = self.check_instance(instance)
+            if instance is not None:
                 self.answers.update(name=name, id=pid, instance=instance)
                 return
             if self.scripted:
                 raise Stop('Nothing was created.', 1)
 
-    def check_instance(self, instance):
-        """True if the instance folder can be used (new, empty, or replacing with confirmation)."""
-        reason = project_files.reserved_place(instance, self.ctx)
+    def check_instance(self, typed):
+        """The real instance folder if it can be used (new, empty, or replacing with confirmation),
+        otherwise None. What it holds is kept in ``self.seen`` and checked again before every action."""
+        reason = project_files.reserved_place(typed, self.ctx)
         if reason:
             raise Stop(f'{reason} It cannot hold a project. Choose an empty folder or another name. '
                        'Nothing was created.', 1)
+        try:
+            instance = project_files.physical(typed)  # a link is never followed (V39)
+        except LinkFound as ex:
+            raise Stop(f'{ex.message()} Nothing was created.', 1) from ex
         problem = project_files.folder_problem(instance)
         if problem:
             raise Stop(f'{problem} Choose another name or another place. Nothing was created.', 1)
-        if not instance.exists():
-            return True
+        if not os.path.lexists(instance):
+            self.seen = project_files.observe(instance)
+            return instance
         fixed = bool(self.opt('instance_dir'))  # the same folder whatever the name
         kind, foreign = project_files.look(instance)
-        if kind == 'empty':
-            return True
+        if kind in ('empty', 'leftover'):
+            if kind == 'leftover':
+                self.ensure_stopped(instance)
+                self.say(f'The folder {instance} only holds what an interrupted creation left: it is kept in a '
+                         'backup folder of the new project.')
+            self.seen = project_files.observe(instance)
+            return instance
         if kind == 'other':
             # Only an Orchestrator project is ever replaced: other files are never moved.
             message = (f'The folder {instance} already has other files and is not an Orchestrator project. '
@@ -653,9 +769,9 @@ class Wizard:
             if self.scripted or fixed:
                 raise Stop(message + ' Nothing was created.', 1)
             self.say(message, 'ERROR')
-            return False
+            return None
         self.ensure_stopped(instance)
-        before = project_files.fingerprint(instance)
+        seen = project_files.observe(instance)  # after the look at the engine, which may add empty lock files
         if kind == 'damaged':
             agreed = self.agree_damaged(instance)
         else:
@@ -668,12 +784,12 @@ class Wizard:
                 'Replace it? Everything in that folder (settings, tasks and history) is moved to a backup folder, '
                 'and the new project starts empty.')
         if agreed:
-            self.replace, self.before = True, before
-            return True
+            self.replace, self.seen = True, seen
+            return instance
         if fixed:
             raise Stop('Nothing was created. Choose another folder with --instance-dir.', 1)
         self.say('Choose another name.')
-        return False
+        return None
 
     def agree_damaged(self, instance):
         """A project whose settings cannot be read: never covered by a general yes."""
@@ -733,11 +849,10 @@ class Wizard:
                 self.say('Your project folder always holds the latest approved version of your program, as normal '
                          'files. It can be a folder you already have or a new one.')
                 text = self.ask('Project folder', str(default))
-            folder = typed_path(text, self.ctx)
-            problem = self.place_problem(folder, instance)
+            folder, problem, code = self.locate(typed_path(text, self.ctx), instance)
             if problem:
                 if self.scripted:
-                    raise Stop(problem + ' Choose another folder.', 2)
+                    raise Stop(problem + ' Choose another folder.', code)
                 self.say(problem + ' Choose another folder.', 'ERROR')
                 continue
             if mode == 'gdrive' and drives and not any(inside(folder, d) for d in drives):
@@ -746,23 +861,34 @@ class Wizard:
                 if any(folder.iterdir()):
                     self.say(f'This folder already has files: they become the first version of the project ({folder}).')
                 self.create_dir = False
+                self.folder_id = project_files.identity(folder)
                 break
             if self.confirmed(f'{folder} does not exist. Create it?', f'The folder {folder} does not exist.'):
                 self.create_dir = True
+                self.folder_id = None
                 break
         self.answers['project_dir'] = folder
         self.answers['files'] = folder
 
-    def place_problem(self, folder, instance):
-        """Why ``folder`` cannot be the folder with the person's project files, or None."""
+    def locate(self, folder, instance):
+        """(real folder, problem, exit code) for a folder with the person's project files. The folder
+        is followed on the disk part by part; a link on the way is refused, never followed (V39)."""
         if inside(folder, instance):
-            return 'The project folder cannot be inside the folder where Orchestrator keeps its own files.'
+            return folder, 'The project folder cannot be inside the folder where Orchestrator keeps its own files.', 2
         reserved = project_files.reserved_place(folder, self.ctx, self.drives)
         if reserved:
-            return reserved + ' Use a folder that holds only this project.'
+            return folder, reserved + ' Use a folder that holds only this project.', 2
+        try:
+            folder = project_files.physical(folder)
+        except LinkFound as ex:
+            return folder, ex.message(), 1
         if inside(instance, folder):
-            return f'{folder} contains the folder where Orchestrator keeps its own files.'
-        return project_files.folder_problem(folder)
+            return folder, f'{folder} contains the folder where Orchestrator keeps its own files.', 2
+        return folder, project_files.folder_problem(folder), 2
+
+    def place_problem(self, folder, instance):
+        """Why ``folder`` cannot be the folder with the person's project files, or None."""
+        return self.locate(folder, instance)[1]
 
     def git(self):
         git = self.ctx.which('git')
@@ -780,6 +906,7 @@ class Wizard:
                 if not url:
                     raise Stop(f'"{self.opt("github_url")}" is not a repository address. Copy it from the '
                                'GitHub page, for example https://github.com/your-name/your-project', 2)
+                url = self.fix_remote(url)
                 info, problem = check_repository(self.ctx, git, url)
                 if problem:
                     raise Stop(problem, 1)
@@ -805,6 +932,8 @@ class Wizard:
                 info = self.ask_address(git)
             if info is None:
                 return self.leave_github()
+        if info['empty'] and info['url']:
+            info['url'] = self.fix_address(git, info['url'])
         self.answers.update(url=info['url'], branch=info['branch'], empty=info['empty'])
         self.answers['files'] = None
         if info['empty']:
@@ -850,6 +979,7 @@ class Wizard:
                        'and look for your repository; 2) sign in on this computer (gh auth login --web; the tool is at '
                        f'{GH_PAGE}); 3) run: ork new-project', 1)
         self.say(GITHUB_LATER)
+        self.remote = self.resolved = None  # nothing of the addresses tried is used
         self.answers['storage'] = mode
         return self.step_folder(mode, self.drives)
 
@@ -935,6 +1065,7 @@ class Wizard:
             self.say('This is not a repository address. Copy it from the GitHub page, for example '
                      'https://github.com/your-name/your-project', 'ERROR')
             return None
+        url = self.fix_remote(url)
         self.say('Checking the repository...')
         if self.ctx.platform == 'win32':
             self.say('If a GitHub sign-in window appears, complete it.')
@@ -950,6 +1081,28 @@ class Wizard:
         self.say('The repository can be used.' + (' It is empty: Orchestrator will put a first version in it.'
                                                   if info['empty'] else ''), 'OK')
         return info
+
+    def fix_remote(self, url):
+        """A repository on this computer is used through its real folder from now on, and the person sees
+        that folder (V39, X03)."""
+        fixed, self.remote = local_remote(url)
+        if self.remote is not None and fixed != url:
+            self.say(f'The repository {url} is really in {self.remote.place}: that folder is used.')
+        return fixed
+
+    def fix_address(self, git, url):
+        """Where a first version for ``url`` would really go, shown now and compared again before the push."""
+        self.resolved = resolved_address(self.ctx, git, url)
+        if self.resolved in (None, url):
+            return url
+        self.say(f'Your git settings send this address to: {self.resolved}')
+        if self.remote is None:
+            fixed, self.remote = local_remote(self.resolved)
+            if self.remote is not None:          # a folder on this computer: used directly, by its real place
+                self.say(f'The repository is really in {self.remote.place}: that folder is used.')
+                self.resolved = resolved_address(self.ctx, git, fixed)
+                return fixed
+        return url
 
     def repair_access(self, url):
         """No access to a repository on GitHub: sign in, or let git use the sign-in that is already there.
@@ -978,15 +1131,15 @@ class Wizard:
             if not text.strip().strip('"\''):
                 self.answers['files'] = None
                 return
-            folder = typed_path(text, self.ctx)
-            problem = self.place_problem(folder, self.answers['instance'])
+            folder, problem, code = self.locate(typed_path(text, self.ctx), self.answers['instance'])
             if not problem and not folder.is_dir():
                 problem = f'The folder {folder} was not found.'
             if not problem:
                 self.answers['files'] = folder
+                self.folder_id = project_files.identity(folder)
                 return
             if self.scripted:
-                raise Stop(problem + ' Nothing was created.', 2)
+                raise Stop(problem + ' Nothing was created.', code)
             self.say(problem, 'ERROR')
             text = None
 
@@ -1000,13 +1153,13 @@ class Wizard:
         if not files:
             self.say(f'  No files to publish were found in {source}: the first version is a short README.')
             return True
-        real = project_files.real(source)
         size = sum(os.path.getsize(Path(source) / rel) for rel in files)
         self.say('')
         self.say('These files of yours will be put online:', 'WARN')
-        self.say(f'  From the folder: {source}' + (f' (really {real})' if real != source else ''))
+        self.say(f'  From the folder: {source}')
         self.say(f'  To: {self.repository_text()}')
-        self.say(f'  Files: {len(files)} ({max(1, round(size / 1024))} KB)')
+        self.say(f'  Files: {len(files)} ({max(1, round(size / 1024))} KB), exactly as they are now: the rules of git '
+                 '(.gitignore, end of lines) do not leave any out nor change them')
         for line in shown_names(sorted(files)):
             self.say(f'    {line}')
         public = self.new_repository is not None and not self.new_repository['private']
@@ -1134,7 +1287,7 @@ class Wizard:
         self.say(f"  Automatic check: {ans['check_text'][:100]}")
         self.say(f"  Orchestrator's files for this project: {ans['instance']}")
         if self.replace:
-            self.say('  The project that is there now is moved to a backup folder.', 'WARN')
+            self.say('  The project that is there now is moved, as a whole, to a backup folder.', 'WARN')
         if not self.agree_to_publish():
             return False
         if self.scripted:
@@ -1142,13 +1295,16 @@ class Wizard:
         return self.yes_no('Create the project?', default=True)
 
     def create(self):
-        dest = project_files.Destination(self.answers['instance'], self.ctx, self.replace, self.before)
+        dest = project_files.Destination(self.answers['instance'], self.ctx, self.seen)
         try:
             self.build(dest)
         except BaseException as ex:
             restored = dest.rollback()
             notes = [] if restored or not dest.backup_dir else [
                 f'Some files of the old project could not be put back: they are in {dest.backup_dir}.']
+            kept = [str(p) for p in dict.fromkeys(dest.kept)]
+            if kept:
+                notes.append('Files that changed meanwhile were not removed: look at ' + ', '.join(kept) + '.')
             if self.online or isinstance(ex, Unsure):
                 notes.append(f'No project was created on this computer. {self.online}'.strip())
             else:
@@ -1161,7 +1317,7 @@ class Wizard:
                                      'run this again.', *notes]), 1) from ex
             if isinstance(ex, ConfigError):  # never expected: the same check passed before writing
                 raise Stop(' '.join([f'The settings could not be prepared ({one_line(ex)}).', *notes]), 1) from ex
-            if isinstance(ex, KeyboardInterrupt) and (self.online or not restored):
+            if isinstance(ex, KeyboardInterrupt) and (self.online or not restored or kept):
                 self.say('')
                 self.say(' '.join(notes), 'WARN')
             raise
@@ -1174,7 +1330,8 @@ class Wizard:
 
     def build(self, dest):
         """Everything that can fail on this computer comes before anything online, which cannot be undone;
-        each check is repeated just before the action it protects."""
+        each check is repeated just before the action it protects. The new project is complete in a private
+        folder before it takes its place with one rename (V39)."""
         ans = self.answers
         github = ans['storage'] == 'github'
         if self.new_repository:  # the real address comes later: the other settings are checked now
@@ -1186,20 +1343,21 @@ class Wizard:
             self.check_project_dir()
         if self.new_repository:
             ans['url'] = None
-            if self.manifest is not None and scan(ans['files']) != self.manifest:
-                raise Stop(f"The files in {ans['files']} changed after you agreed to publish them. Run this again to "
-                           'see the new list.', 1)
+            self.check_source()
             dest.check()
             self.create_repository()
             dest.prepare(self.texts())
         if github and ans['empty']:
             self.say('Putting a first version in the repository...')
             dest.check()
+            self.check_source()
             before = self.online
             self.online = before or f"The first version may already be in the repository {ans['url']}. {REUSE}"
             try:
                 count = first_version(self.ctx, self.git(), ans['url'], ans['branch'], ans.get('files'), ans['name'],
-                                      **({} if self.manifest is None else {'expected': self.manifest}))
+                                      **({} if self.manifest is None else {'expected': self.manifest}),
+                                      **({} if self.remote is None else {'remote': self.remote}),
+                                      **({} if self.resolved is None else {'resolved': self.resolved}))
             except Stop:  # the reason says what is online
                 self.online = before
                 raise
@@ -1209,19 +1367,37 @@ class Wizard:
             self.check_project_dir()
             if self.create_dir:
                 dest.make_folder(ans['project_dir'])
-        dest.check()  # the steps above can take minutes
-        if self.replace:
-            dest.backup()
+                self.folder_id = project_files.identity(ans['project_dir'])
+                self.create_dir = False      # from here on it must stay the folder created here
+            self.check_project_dir()
         dest.publish()
         dest.done()
 
+    def check_source(self):
+        """The folder of the files to publish still is the one the person saw, with the same files."""
+        source = self.answers.get('files')
+        if source is None or self.answers['storage'] != 'github':
+            return
+        try:
+            same = project_files.physical(source) == source and project_files.identity(source) == self.folder_id
+        except LinkFound:
+            same = False
+        if not same or (self.manifest is not None and scan(source) != self.manifest):
+            raise Stop(f'The files in {source} changed after you agreed to publish them. Run this again to '
+                       'see the new list.', 1)
+
     def check_project_dir(self):
-        """The project folder still is as the person saw it."""
+        """The project folder still is as the person saw it: the same folder (not only the same name),
+        or still missing if it is to be created (V39, X09)."""
         folder = self.answers['project_dir']
-        problem = self.place_problem(folder, self.answers['instance'])
+        now, problem, _ = self.locate(folder, self.answers['instance'])
+        if not problem and now != folder:
+            problem = f'The folder {folder} now leads somewhere else.'
         if not problem and os.path.lexists(folder) == self.create_dir:
             problem = f'The folder {folder} ' + ('was created' if self.create_dir else 'disappeared') \
                 + ' while you were answering.'
+        if not problem and not self.create_dir and project_files.identity(folder) != self.folder_id:
+            problem = f'The folder {folder} was replaced by another folder while you were answering.'
         if problem:
             raise Stop(problem + ' Run this again.', 1)
 
@@ -1262,9 +1438,16 @@ class Wizard:
         others = others_running(ans['instance'], self.ctx)  # before the previous default project is forgotten
         if self.replace:
             self.say(f'The old project (settings, tasks and history) was moved to {dest.backup_dir}.')
+        elif dest.backup_dir:
+            self.say(f'What an interrupted creation had left there was moved to {dest.backup_dir}.')
         try:
             home.set_default_instance(self.ctx.settings, ans['instance'])
             default = True
+        except home.UnknownSettings:
+            default = False  # never replaced: it may hold settings this version does not know (V39, X08)
+            self.say(f'The project was created, but it was not made your default project: the settings file '
+                     f'{self.ctx.settings} could not be read as Orchestrator settings, so it was left exactly as it '
+                     f"is. Use the project with: ork --instance \"{ans['instance']}\"", 'WARN')
         except OSError as ex:
             default = False
             self.say(f'The project was created, but it could not be made your default project: {plain_error(ex)}. '
@@ -1279,12 +1462,15 @@ class Wizard:
             self.running_before(others)
         except (EOFError, KeyboardInterrupt):
             self.say('')
-        start = 'Start working: ork start (or menu choice 1).'
+        # Not the default project (its settings were left as they are): a plain command would work on another one.
+        here = '' if default else f" --instance \"{ans['instance']}\""
+        start = f'Start working: ork start{here}' + (' (or menu choice 1).' if default else '')
         if not self.scripted and self.first_task():
             self.say(f'Next step: {start[0].lower()}{start[1:]}')
             return 0
         self.say('Next steps:')
-        self.say('  1. Describe the first piece of work: ork task add (or ork menu, then choice 6, New task).')
+        self.say(f'  1. Describe the first piece of work: ork task add{here}'
+                 + (' (or ork menu, then choice 6, New task).' if default else ''))
         self.say(f'  2. {start}')
         return 0
 
