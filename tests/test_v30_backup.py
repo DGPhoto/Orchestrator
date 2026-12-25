@@ -270,6 +270,65 @@ class ExcludedFiles(DriveBackup):
         svc.tick()
         self.assert_never('out/report.txt')
 
+    @staticmethod
+    def failure(name):
+        """Il motore si ferma prima del backup, oppure il backup fallisce preparando la storia o copiandola."""
+        error = OSError('disk full')
+        if name == 'stopped':
+            return patch.object(storage_mod.Storage, '_backup', return_value=False)
+        if name == 'copying':
+            return patch.object(storage_mod, '_copy_exclusive', side_effect=error)
+        return patch.object(storage_mod.Storage, '_older_contain', side_effect=error)
+
+    def change_with_a_failure(self, svc, failure, restart, **settings):
+        """Cambiano le impostazioni, il primo backup non riesce e non arrivano nuove versioni."""
+        self.clock.advance(60)
+        svc = self.configure(svc, **settings)
+        before = self.bundles()
+        with self.failure(failure) as attempt:
+            svc.tick()
+        attempt.assert_called()  # il backup è stato davvero tentato
+        self.assertEqual(self.bundles(), before)
+        if restart:
+            svc = self.restart(svc)
+        self.clock.advance(2 * storage_mod.DEFAULT_SCAN_SECONDS)
+        svc.tick()
+        return svc
+
+    def check_exclusion_after(self, failure, restart):
+        self.write('out/report.txt', OLD_TEXT)
+        svc = self.service()
+        svc.tick()
+        self.assertIn('out/report.txt', self.paths_in(self.bundles()[-1]))
+        svc = self.change_with_a_failure(svc, failure, restart, ignore=['out/'])
+        self.assert_never('out/report.txt')
+        names = self.bundles()
+        self.clock.advance(2 * storage_mod.DEFAULT_SCAN_SECONDS)
+        svc.tick()
+        self.assertEqual(self.bundles(), names)  # riuscito: non si rifà ancora
+        # Il verso opposto: il file non è più escluso e torna nel backup.
+        self.change_with_a_failure(svc, failure, restart, ignore=[])
+        self.assertIn('out/report.txt', self.paths_in(self.bundles()[-1]))
+
+    def test_exclusion_is_applied_after_a_backup_that_could_not_be_prepared(self):
+        self.check_exclusion_after('preparing', restart=False)
+
+    def test_exclusion_is_applied_after_a_failed_copy_and_a_restart(self):
+        self.check_exclusion_after('copying', restart=True)
+
+    def test_exclusion_is_applied_after_a_stop_before_the_backup(self):
+        self.check_exclusion_after('stopped', restart=True)
+
+    def test_longer_period_is_applied_after_a_failed_backup(self):
+        self.write('old.txt', OLD_TEXT)
+        svc = self.service()
+        self.save_version(svc, {'old.txt': None})
+        self.clock.advance(31 * DAY)
+        svc.tick()
+        self.assert_never('old.txt')
+        self.change_with_a_failure(svc, 'copying', True, backup_days=60)
+        self.assertIn('old.txt', self.paths_in(self.bundles()[-1]))
+
 
 class NamesThatDifferOnlyInCase(DriveBackup):
     """Su Windows e macOS `git init` scrive `core.ignorecase=true`: la copia della storia non deve per questo

@@ -2008,9 +2008,13 @@ class Storage:
         out = set(b.get('left_out') or ())
         g, gd = self.git(), ('--git-dir', str(self.origin))
         ex = self._backup_exclusions(g, gd, head)
-        if b.get('rules') != self._rules(ex) or any(
+        rules = self._rules(ex)
+        if b.get('rules') != rules or any(
                 p not in out and self._over(since, now) for p, since in (b.get('gone') or {}).items()):
             drop, _ = self._review_history(b, g, gd, head, ex)
+            # `rules` = regole applicate all'ultimo bundle. Finché il backup non è rifatto restano da applicare
+            # (None, persistito): dopo un errore o un arresto il controllo successivo lo ritenta.
+            b['rules'] = rules if drop == out else None
             self.save(st)
             if drop != out:
                 return True  # `_last_retention` resta com'è: se il backup fallisce si ricontrolla
@@ -2073,7 +2077,7 @@ class Storage:
                 past[p] = b['seen']
         for p in sorted(ours - live):
             gone.setdefault(p, now)
-        b.update(seen=main, rules=self._rules(ex))
+        b['seen'] = main
         return ({p for p in ever if ex.excluded(_key(p))} | {p for p, t in gone.items() if self._over(t, now)}), tips
 
     def _without(self, g, gd, drop, past, head):
@@ -2142,7 +2146,9 @@ class Storage:
                 self._settle_partial(st, tmp)  # prima di rifare `tmp`, con cui si confronta
             if tmp.exists():
                 tmp.unlink()  # cartella dell'istanza
-            drop, tips = self._review_history(b, g, gd, head, self._backup_exclusions(g, gd, head))
+            ex = self._backup_exclusions(g, gd, head)
+            rules = self._rules(ex)
+            drop, tips = self._review_history(b, g, gd, head, ex)
             stale = self._older_contain(b, g, gd, drop)
             past = {p: c for p, c in b['past'].items() if p not in drop}
             src, tip = gd, head  # `tip`: `head`, o il suo corrispondente nella storia senza alcuni file
@@ -2200,7 +2206,7 @@ class Storage:
                 for old in b['bundles']:
                     old['stale'] = True
             b['bundles'].append({'name': name, 'sha256': sha, 'at': now})
-            b.update(head=head, at=iso(now), left_out=sorted(drop), tips=tips)
+            b.update(head=head, at=iso(now), left_out=sorted(drop), tips=tips, rules=rules)
             self.save(st)
             tmp.unlink()
             self._rotate(st)
