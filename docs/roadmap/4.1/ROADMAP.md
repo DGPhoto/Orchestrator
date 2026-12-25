@@ -65,8 +65,11 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   controlli non devono presupporre un linguaggio di programmazione o una suite di test.
 - **D15.** Modalità **solo validazione e review** ("0 crafter"): Orkestrator non produce il lavoro, lo riceve (per
   esempio da un ramo Git aggiornato da persone o da altri strumenti) ed esegue validazione, review e integrazione.
-- **D16.** Il ruolo **coder** viene rinominato con un nome generico (proposta dell'operatore: **crafter**; nome
-  definitivo da scegliere), mantenendo `coder` come sinonimo accettato nelle configurazioni esistenti.
+- **D16.** Il ruolo **coder** viene rinominato con un nome generico (**author**, scelto dall'operatore il 25/12), mantenendo `coder` come sinonimo accettato nelle configurazioni esistenti.
+
+- **D17.** **Modalità di lavoro (mode)** aggiornabili e modificabili, una per tipo di task, ciascuna con i propri ruoli e
+  le loro istruzioni (es. Writing: author = scrittore, reviewer = editor di bozze, più eventuali ruoli aggiuntivi).
+  La modalità attuale è **Coding** (coder e reviewer). Proposta di dettaglio R27 in `11__claude__proposal.md`.
 
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
