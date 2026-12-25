@@ -50,3 +50,10 @@ la data e ora attuali della macchina, con il fuso orario (per esempio `2026-12-2
   minuto, mostra un avviso ("orologio della macchina sfasato di N minuti"), senza cambiare lo stato online/offline.
 - **Dashboard (R08).** Per ogni macchina: online/offline, ultimo heartbeat (ora della macchina e età misurata dal
   motore), task in corso, eventuale sfasamento dell'orologio.
+
+## Correzione dell'operatore a D13 (25/12/2026)
+
+Lo sfasamento dell'orologio non interessa: conta solo il momento del commit di heartbeat. Si toglie quindi l'avviso
+"orologio sfasato" e la voce corrispondente della dashboard. Nota di realizzazione: la data scritta nel commit viene
+anch'essa dall'orologio della macchina remota, quindi il motore usa come "ora del commit" il momento in cui vede
+comparire il commit nuovo sul servizio Git (o l'ora di ricezione registrata dal servizio, dove disponibile).
