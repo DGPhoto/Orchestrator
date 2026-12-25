@@ -2,6 +2,7 @@
 import threading
 from unittest.mock import patch
 
+import test_v23_conflicts as conflicts
 from helpers import Env, agent, git, read_json, write_json
 from orchestrator.core.config import ConfigError, ProjectConfig
 from orchestrator.core.eventlog import read_events
@@ -284,6 +285,152 @@ class Independence(Reload):
     def tearDownInstance(self):
         self.doCleanups()
         self.setUp()
+
+
+class Crash(BaseException):
+    """The engine dies: nothing is saved after this point."""
+
+
+class InterruptedTurn(Reload):
+    """alpha writes, the roles are swapped, beta is sent back to correct and its turn ends early with the files
+    written. Then beta finds the work complete: the change is of beta, whatever ended the turn."""
+
+    def start(self, second, third=None):
+        self.set_scenario({'code': [{'write': {'src/a.txt': 'A'}, 'status': 'DONE'}, second, third or {'status': 'DONE'}],
+                           'review': [{'verdict': 'CHANGES_REQUIRED'}, {'verdict': 'APPROVED'}]})
+        svc = self.service()
+        svc.tick()
+        self.edit(self.swap)
+        self.run_ticks(svc, 2)  # checks, then beta reviews the work of alpha
+        svc.reap()
+        self.assertEqual(self.who('review_start'), ['beta'])
+        self.assertEqual(self.tstate(svc, 'T1')['step'], 'develop')
+        self.assertEqual(self.tstate(svc, 'T1')['developed_by'], 'alpha')
+        return svc
+
+    def check(self, svc):
+        self.run_ticks(svc, 8)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual(t['status'], DONE)
+        self.assertNotIn('coder_turn', t)
+        self.assertEqual(self.who('develop_start'), ['alpha', 'beta', 'beta'])
+        self.assertEqual(self.who('review_start'), ['beta', 'alpha'])
+        authors = git(self.root, '--git-dir', str(self.remote), 'log', '-2', '--format=%an', 'dev').split()
+        self.assertEqual(authors, ['Beta', 'Alpha'])
+
+    def coder_turn(self, svc, effect):
+        """One turn: the coder really runs and writes, then ``effect`` decides how the turn ends."""
+        original = svc.pipeline.run_agent
+
+        def run_agent(agent_id, mode, *args):
+            res = original(agent_id, mode, *args)
+            return effect(res) if mode == 'code' else res
+        with patch.object(svc.pipeline, 'run_agent', run_agent):
+            svc.tick()
+            svc.reap()
+
+    def ended(self, kind):
+        def effect(res):
+            res.kind = kind
+            return res
+        return effect
+
+    def crash(self, svc):
+        def effect(res):
+            raise Crash
+        with self.assertRaises(Crash):
+            self.coder_turn(svc, effect)
+        svc.release()
+
+    def test_usage_limit(self):
+        svc = self.start({'write': {'src/a.txt': 'B'}, 'exit': 1, 'stderr': 'usage limit'})
+        svc.tick()
+        svc.reap()
+        self.assertEqual(self.tstate(svc, 'T1')['status'], WAITING_SERVICE)
+        self.clock.advance(3600)
+        self.check(svc)
+
+    def test_ordinary_error(self):
+        self.check(self.start({'write': {'src/a.txt': 'B'}, 'exit': 1, 'stderr': 'boom'}))
+
+    def test_out_of_time(self):
+        svc = self.start({'write': {'src/a.txt': 'B'}, 'status': 'DONE'})
+        self.coder_turn(svc, self.ended('timeout'))
+        self.assertEqual(self.tstate(svc, 'T1')['developed_by'], 'beta')
+        self.check(svc)
+
+    def test_stop_then_restart(self):
+        svc = self.start({'write': {'src/a.txt': 'B'}, 'status': 'DONE'})
+
+        def stop(res):
+            svc.jobs['T1'].cancel.set()  # as with a real STOP: no Git command can run any more in this step
+            return self.ended('cancelled')(res)
+        self.coder_turn(svc, stop)
+        self.assertEqual(len(self.events('interrupted')), 1)
+        svc.shutdown()
+        self.check(self.service(approve=False))
+
+    def test_crash_of_the_engine(self):
+        svc = self.start({'write': {'src/a.txt': 'B'}, 'status': 'DONE'})
+        self.crash(svc)
+        svc = self.service(approve=False)
+        self.assertEqual(len(self.events('recovered')), 1)
+        self.check(svc)
+
+    def test_crash_keeps_the_request_of_the_operator(self):
+        svc = self.start({'write': {'src/a.txt': 'B'}, 'status': 'DONE'})
+        self.assertTrue(svc.cmd_redevelop('T1', 'USE BLUE', 'op')['ok'])
+        self.crash(svc)
+        self.check(self.service(approve=False))
+        self.assertIn('USE BLUE', self.prompts('code')[2])
+
+    def test_files_outside_the_task_do_not_make_an_author(self):
+        svc = self.start({'write': {'other.txt': 'X'}, 'exit': 1, 'stderr': 'boom'},
+                         {'write': {'other.txt': 'X'}, 'status': 'CANDIDATE'})
+        self.run_ticks(svc, 2)
+        svc.reap()
+        self.assertEqual(self.who('develop_start'), ['alpha', 'beta', 'beta'])
+        self.assertEqual(self.tstate(svc, 'T1')['developed_by'], 'alpha')
+
+    def test_change_undone_belongs_to_the_author_of_the_commit(self):
+        svc = self.start({'write': {'src/a.txt': 'B'}, 'exit': 1, 'stderr': 'boom'},
+                         {'write': {'src/a.txt': 'A'}, 'status': 'CANDIDATE'})
+        self.run_ticks(svc, 2)
+        svc.reap()
+        self.assertEqual(self.who('develop_start'), ['alpha', 'beta', 'beta'])
+        self.assertEqual(self.tstate(svc, 'T1')['developed_by'], 'alpha')
+
+    def test_altered_git_settings(self):
+        svc = self.start({'write': {'src/a.txt': 'B'}, 'status': 'DONE'})
+        config = svc.pipeline.repo_dir('T1') / '.git' / 'config'
+        saved = config.read_bytes()
+
+        def alter(res):
+            config.write_bytes(saved + b'\n[user]\n\tname = x\n')
+            return self.ended('timeout')(res)
+        self.coder_turn(svc, alter)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual(t['status'], 'BLOCKED_TECHNICAL')
+        self.assertEqual(t['coder_turn']['agent'], 'beta')  # still open: closed when the clone is good again
+        config.write_bytes(saved)
+        question = svc.questions.items(OPEN)[0]
+        self.assertTrue(self.control(svc, 'answer', question=question['id'], text='repaired')['ok'])
+        self.check(svc)
+
+
+class ConflictTurn(Reload, conflicts.Conflict):
+    def test_merge_commit_and_review_follow_the_author(self):
+        svc = self.ready({**conflicts.BOTH, 'exit': 1, 'stderr': 'boom'}, {'status': 'DONE'})
+        self.reload(svc, self.swap)
+        self.until(svc, lambda: self.who('develop_start')[-1] == 'beta')  # beta combines the changes, then fails
+        self.assertIn('conflict_journal', self.tstate(svc, 'T1'))
+        self.reload(svc)  # alpha is the coder again, and finds the conflict solved
+        self.finish(svc)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual(t['developed_by'], 'beta')
+        self.assertEqual(self.who('develop_start')[-2:], ['beta', 'alpha'])
+        self.assertEqual(git(self.repo(svc), 'log', '-1', '--format=%an', t['integrated_sha']), 'Beta')
+        self.assertEqual(self.who('review_start')[-1], 'alpha')
 
 
 class Refused(Reload):
