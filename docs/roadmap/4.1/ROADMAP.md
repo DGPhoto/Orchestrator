@@ -71,6 +71,12 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   le loro istruzioni (es. Writing: author = scrittore, reviewer = editor di bozze, più eventuali ruoli aggiuntivi).
   La modalità attuale è **Coding** (coder e reviewer). Proposta di dettaglio R27 in `11__claude__proposal.md`.
 
+- **D18.** Precisazione dell'operatore su D17 (dopo `12__chatgpt__response.md`): una modalità contiene **solo skill e
+  istruzioni per gli agenti di ciascun ruolo**; il motore (passi, gate, integrazione) non cambia per modalità. Restano
+  quindi fuori da R27 le sequenze di passi per modalità e i controlli definiti dalla modalità. Le parti che richiedono
+  comunque il motore (D15 solo review, ruoli aggiuntivi, controlli di validazione non di codice) vanno trattate a
+  parte.
+
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
 - **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
