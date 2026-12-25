@@ -12,15 +12,18 @@ import queue
 import re
 import threading
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
 from ..adapters import make_adapter
 from ..adapters.provider_limits import describe
+from . import diskspace
 from .config import ConfigError, ReloadBlocked, load_config
+from .diskspace import is_disk_full
 from .eventlog import LEVELS, EventLog, read_events
-from .gitops import StopRequested
+from .gitops import GitError, IntegrityError, StopRequested
 from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
@@ -42,6 +45,7 @@ from .util import (Clock, LockBusy, OrchestratorError, ProcessLock, iso, pid_ali
                    write_json)
 
 EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
+CARRIED_OUT = '.carried-out.json'  # end of the name of a stop carried out that no saved state records (V43)
 AGENT_STEPS = {STEP_DEVELOP: 'coder', STEP_REVIEW: 'reviewer'}
 SECONDS_KEY = {STEP_DEVELOP: 'development_seconds', STEP_PUBLISH: 'validation_seconds',
                STEP_REVIEW: 'review_seconds', STEP_INTEGRATE: 'integration_seconds'}
@@ -107,6 +111,11 @@ class Service:
         self._process_holds = {}
         self._redevelop_skipped = set()
         self._unknown_processes = []
+        self.disk_free = diskspace.free_bytes  # function(path) -> bytes or None; the tests replace it
+        self._disk_retry = None   # after a refused write: time of the next attempt
+        self._disk_dirty = False  # a refused write may have left memory and disk different
+        self._unsaved = []        # finished steps whose result could not be saved
+        self._carried_out = {}    # requests carried out but still in control/inbox: {file: (request, result, denied)}
 
     def _load(self):
         """Settings and saved state, as they are on disk now.
@@ -520,6 +529,8 @@ class Service:
                 return
             return self._complete_answer(pending['who'], pending['args'])
         except Exception as ex:
+            if self._disk_error(ex):
+                raise  # the journal stays and is completed when there is space
             self.svc['answer_journal_error'] = str(ex) or type(ex).__name__
             self.enter_safe_mode('Journal risposta da riconciliare: ' + self.svc['answer_journal_error'], cause='answer')
             self.save_svc()
@@ -549,6 +560,8 @@ class Service:
                             status=SVC_IDLE, shutdown_reason=None)
             self.svc.setdefault('counters', {})
             self.save_svc()
+            if not managed_token:  # a managed start has just obeyed them; an automatic one was refused above
+                self._discard_carried_out()
             self.log.info('ORCHESTRATOR', f'Avvio servizio, progetto {self.config.project_id}, pid {os.getpid()}', event='start',
                           config=self.config.redacted())
             controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
@@ -600,6 +613,7 @@ class Service:
                 from .managed import probation
                 if not probation(self, managed_token):
                     raise StartupRefused('Managed probation aborted')
+            self.pipeline.git_logs.sweep(self.inline)
         except Exception:
             self.release()
             raise
@@ -628,13 +642,19 @@ class Service:
             job.cancel.set()
             if job.thread:
                 job.thread.join()
-        self.reap()
-        self.drain_accounting()
+        self.pipeline.git_logs.close()
+        self._if_space(self.reap)
+        if self._unsaved:
+            self._if_space(self._save_finished)
+        self._if_space(self.drain_accounting)
         # A stopped engine holds nothing back: the lines about waiting tasks would no longer be true.
         self.svc.pop('waiting_tasks', None)
+        self.svc.pop('disk_low', None)
         self.svc['status_reason'] = (self.svc.get('status_reason') or '').split('\n', 1)[0]
         self.svc.update(status=SVC_STOPPED, stopped_by_operator=bool(self.svc.get('stop_requested')), stopped_at=self.clock.now())
-        self.save_svc()
+        saved = self._if_space(self.save_svc)
+        if self.svc.get('stop_requested'):
+            self._settle_stops(saved)
         self.heartbeat()
         self.reports(force=True)
         self.log.info('ORCHESTRATOR', 'Servizio arrestato', event='stopped')
@@ -701,9 +721,16 @@ class Service:
             previous.update(jobs=jobs, message=message)
             self.svc['config_reload_pending'] = previous
             return False
+        if changes:
+            old = self.config
+            try:
+                self.apply_config(candidate)
+            except Exception:
+                # For example a full disk: the whole edit is applied again at the next attempt.
+                self.config = self.pipeline.cfg = old
+                raise
         self._checked_source, self._rejected = source, None
         if changes:
-            self.apply_config(candidate)
             self.log.info('CONFIG', 'project.json aggiornato: ' + ', '.join(changes),
                           event='config_reloaded', changes=changes)
         return True
@@ -808,9 +835,122 @@ class Service:
 
     def tick(self):
         with process_scope(self.process_registry, '_coordinator', self.cancel_all):
-            return self._tick()
+            try:
+                return self._tick()
+            except Exception as ex:
+                if not self._disk_error(ex):
+                    raise
+                self._disk_refused()
+
+    # ------------------------------------------------------------------ spazio su disco (V43)
+    @staticmethod
+    def _disk_error(ex):
+        """The disk is full. The words of an error count only when the engine wrote them from the output of
+        Git, never in a question of an agent."""
+        words = isinstance(ex, (GitError, IntegrityError)) or (isinstance(ex, TaskBlocked) and ex.kind == 'technical')
+        return is_disk_full(ex, text=words)
+
+    def _if_space(self, action):
+        """Do what can be done on a full disk: what is not saved is recovered later, as after a crash.
+        False if the disk refused it."""
+        try:
+            action()
+        except Exception as ex:
+            if not self._disk_error(ex):
+                raise
+            return False
+        return True
+
+    def _disk_refused(self):
+        """The system refused a write. Every file is replaced only when complete, so the saved state is
+        valid: wait, then start again from it."""
+        self._disk_retry = self.clock.now() + diskspace.RETRY_SECONDS
+        self._disk_dirty = True
+        self._check_disk()
+        self._wait_for_space()
+
+    def _wait_for_space(self):
+        """A turn of the loop when even the state cannot be saved. Only a stop is carried out: the other
+        requests stay in their folder and are read when there is space again."""
+        self._if_space(lambda: self.process_control(only_stop=True))
+        self._if_space(self.reap)
+        self._if_space(self.update_status)
+        self.heartbeat()
+        self._if_space(self.save_svc)
+
+    def _check_disk(self):
+        """True while no new step may start for lack of space. Steps already running go on. Independent of
+        the pause of the operator: when the space returns, that one is still in force."""
+        minimum = diskspace.min_free(self.config.data)
+        low = self.svc.get('disk_low')
+        needed = minimum * diskspace.RESUME_FACTOR
+        free = self.disk_free(self.instance)
+        refused = self._disk_retry is not None and self.clock.now() < self._disk_retry
+        if refused or (minimum and free is not None and free < (needed if low else minimum)):
+            left = 'the space left is not known' if free is None else f'{diskspace.size_text(free)} free'
+            if refused and (free is None or free >= needed):
+                text = f'Disk full: a file could not be saved ({left}). {diskspace.WHAT_TO_DO}'
+            else:
+                text = diskspace.low_text(free, minimum)
+            self.svc['disk_low'] = {'since': iso(self.clock.now()), **(low or {}), 'message': text}
+            return True
+        if self._disk_dirty:
+            self._reconcile_disk()
+        self._disk_retry = None
+        if low:
+            self.svc.pop('disk_low', None)
+            self.log.info('ORCHESTRATOR', 'Disk space is available again: work continues.', event='resumed')
+        return False
+
+    @contextmanager
+    def _saves_kept(self):
+        """While the result of a step is applied, a full disk does not interrupt it halfway: questions and
+        services change in memory, and the refused writes go in the list given to the caller, which must
+        raise them at the end. Only the main thread saves these two files."""
+        refused = []
+
+        def kept(save):
+            def attempt():
+                try:
+                    save()
+                except Exception as ex:
+                    if not self._disk_error(ex):
+                        raise
+                    refused.append(ex)
+            return attempt
+        records = [(record, vars(record).get('save')) for record in (self.questions, self.services)]
+        for record, _ in records:
+            record.save = kept(record.save)
+        try:
+            yield refused
+        finally:
+            for record, own in records:
+                if own is None:
+                    del record.save  # the method of the class again
+                else:
+                    record.save = own
+
+    def _save_finished(self):
+        """Questions first: a saved task never waits for a question that is not saved."""
+        self.questions.save()
+        self.services.save()
+        while self._unsaved:
+            self.store.save_task(self._unsaved[0])
+            self._unsaved.pop(0)
+
+    def _reconcile_disk(self):
+        """Same rules as the start after a crash, without a restart. Raises again if the disk is still full."""
+        self._save_finished()
+        journal = self.store.get('plan/journal.json', None)
+        if journal:
+            self._complete_plan_journal(journal)
+        self.save_svc()
+        self.recover_tasks()
+        self._disk_dirty = False
 
     def _tick(self):
+        if self._disk_dirty and self._check_disk():
+            return self._wait_for_space()
         now = self.clock.now()
         if self._last_tick is not None:
             self.account_waits(now - self._last_tick)
@@ -834,7 +974,9 @@ class Service:
         elif (self.svc.get('safe_mode') or {}).get('automatic') and self.svc['safe_mode'].get('audit'):
             self.svc['safe_mode'] = None
             self.log.info('ORCHESTRATOR', 'Registro di nuovo scrivibile: modalità protetta automatica terminata', event='safe_mode_cleared')
-        if not self.stopping and not self.svc.get('paused') and not self.svc.get('safe_mode') and not self.svc.get('answer_journal_error') and not self._unknown_processes:
+        if self._check_disk():
+            pass  # no new step, nothing written in the project folder
+        elif not self.stopping and not self.svc.get('paused') and not self.svc.get('safe_mode') and not self.svc.get('answer_journal_error') and not self._unknown_processes:
             try:
                 self.verify_installed_plan()
             except (OrchestratorError, OSError, ValueError, TypeError) as ex:
@@ -1023,7 +1165,7 @@ class Service:
         """{task: 'waits ...'} for the ready tasks held by a conflict or by a limit, in scheduler order.
         Empty when the engine starts nothing for another reason (pause, protection, stop)."""
         if (self.stopping or self.svc.get('status') == SVC_STOPPED or self.svc.get('paused') or self.svc.get('safe_mode')
-                or self.svc.get('answer_journal_error') or self._unknown_processes):
+                or self.svc.get('disk_low') or self.svc.get('answer_journal_error') or self._unknown_processes):
             return {}
         states = self.store.tasks() if states is None else states
         return {tid: hold.message for tid, _, _, _, hold in self.selection(states, probe=False)
@@ -1249,6 +1391,8 @@ class Service:
         except Exception as ex:  # nessun errore di un passo diventa un arresto del coordinatore
             job.outcome = ('unexpected', ex)
             job.extra['traceback'] = traceback.format_exc()
+        if job.outcome[0] not in ('ok', 'interrupted') and self._disk_error(job.outcome[1]):
+            job.outcome = ('disk_full', job.outcome[1])
 
     def reap(self):
         for tid, job in list(self.jobs.items()):
@@ -1259,9 +1403,15 @@ class Service:
             if job.outcome is None:
                 continue
             del self.jobs[tid]
+            if job.outcome[0] == 'disk_full':
+                self._disk_retry = self.clock.now() + diskspace.RETRY_SECONDS
             self.apply_outcome(job)
 
     def apply_outcome(self, job):
+        with self._saves_kept() as refused:
+            self._apply_outcome(job, refused)
+
+    def _apply_outcome(self, job, refused):
         t, task = job.state, job.task
         tid = task['id']
         kind, ex = job.outcome
@@ -1275,6 +1425,16 @@ class Service:
             t['counters']['errors'] = 0
             if t.get('status') != DONE:
                 t['status'] = READY
+        elif kind == 'disk_full':
+            # Not a fault of the task: no error counted, no question. The step starts again from what was
+            # saved, as after a crash; the files already written by the agent are kept.
+            agent_ok = False
+            saved = self.store.task(tid)
+            if saved and saved.get('started') == t.get('started'):
+                t = saved  # otherwise the clone was created, but its record was not saved
+            t.update(job=None, status=READY)
+            self.log.warn('TASK', f'{tid}: the disk is full, the step {job.step} will be repeated ({str(ex)[:500]})',
+                          task=tid, event='interrupted')
         elif kind == 'interrupted':
             t['status'] = READY
             self.log.info('TASK', f'{tid}: {ex}', task=tid, event='interrupted')
@@ -1357,7 +1517,14 @@ class Service:
             if not self._git_pending(t):
                 self._reset_development(t, pending['reason'])
                 applied = True
-        self.store.save_task(t)
+        try:
+            if refused:
+                raise refused[0]  # the task is never saved before its question
+            self.store.save_task(t)
+        except OSError as save_error:
+            if is_disk_full(save_error):
+                self._unsaved.append(t)  # the work of an agent is not repeated for this
+            raise
         if applied:
             self._redevelop_applied(tid)
         self._last_report = 0.0
@@ -1410,6 +1577,8 @@ class Service:
             st, reason = SVC_STOPPED, 'arresto in corso: attesa dei passi in esecuzione'
         elif self.svc.get('paused'):
             st, reason = SVC_PAUSED, f"pausa richiesta da {self.svc.get('paused_by')}"
+        elif self.svc.get('disk_low'):
+            st, reason = SVC_PAUSED, self.svc['disk_low']['message']
         elif self.jobs:
             st = SVC_DEGRADED if degraded else SVC_RUNNING
             reason = ', '.join(f'{j.tid}:{j.step}' for j in self.jobs.values())
@@ -1443,16 +1612,25 @@ class Service:
         self.svc['status_reason'] = '\n  '.join([reason] + waiting)  # `status` prints it: one line per task
         # An engine that stays idle writes again only when what it waits for has changed.
         news = st == SVC_IDLE and waiting and waiting != self.svc.get('waiting_tasks')
+        # The person can end their own pause while the disk is still full: say why work does not continue.
+        disk = self.svc.get('disk_low') if st == SVC_PAUSED else None
+        if disk and self.svc.get('paused'):
+            disk.pop('told', None)
+            disk = None
+        news = news or (disk and not disk.get('told'))
         if waiting:
             self.svc['waiting_tasks'] = waiting
         else:
             self.svc.pop('waiting_tasks', None)
         self.svc['degraded'] = degraded
         if st != prev or news:
-            lvl = 'WARN' if st in (SVC_SAFE_MODE, SVC_DEGRADED) else 'INFO'
+            lvl = 'WARN' if st in (SVC_SAFE_MODE, SVC_DEGRADED) or disk else 'INFO'
             if waiting and st == SVC_IDLE:
                 reason += ': ' + '; '.join(waiting)
-            self.log.emit(lvl, 'ORCHESTRATOR', f'Stato: {st}' + (f' ({reason})' if reason else ''), event='status', status=st)
+            self.log.emit(lvl, 'ORCHESTRATOR', f'Stato: {st}' + (f' ({reason})' if reason else ''), event='status', status=st,
+                          **({'disk': disk['message']} if disk else {}))
+            if disk:
+                disk['told'] = True
         for sid, s in self.services.data.items():
             alarm_h = (self.config.agents.get(sid, {}).get('quota') or {}).get('alarm_after_hours')
             # A real retry is already in flight; report a prolonged wait only
@@ -1541,18 +1719,48 @@ class Service:
 
     # ------------------------------------------------------------------ comandi dell'operatore
     def request_stop(self, who, now=False):
+        # First what needs no disk: a stop is carried out even when nothing can be written.
         self.stopping = True
-        self.svc['stop_requested'] = True
-        self.svc['shutdown_reason'] = 'OPERATOR_STOP'
-        self.svc['managed_stop_nonce'] = self.manager_token
-        self.svc['stop_by'] = who
-        self.save_svc()
         if now:
             self.cancel_all.set()
             for j in self.jobs.values():
                 j.cancel.set()
+        self.svc['stop_requested'] = True
+        self.svc['shutdown_reason'] = 'OPERATOR_STOP'
+        self.svc['managed_stop_nonce'] = self.manager_token
+        self.svc['stop_by'] = who
+        self._if_space(self.save_svc)  # if refused, process_control keeps the request until this is saved
         self.log.info('ORCHESTRATOR', f'STOP richiesto da {who}' + (' (immediato: i passi in corso vengono interrotti, lavoro parziale conservato)' if now else ' (si attende la fine dei passi in corso)'),
                       event='stop_requested')
+
+    def _settle_stops(self, saved):
+        """The engine is ending after a stop. On a full disk its request can still be in the folder: it is
+        removed if the saved state says that the person stopped the engine. If not, the request is the only
+        trace of it: it stays, so nothing restarts the engine by itself (`recovery_denial`), with a name that
+        tells the next explicit start that it is already carried out. Neither needs space on the disk."""
+        for name, (req, _, _) in list(self._carried_out.items()):
+            if not isinstance(req, dict) or req.get('cmd') != 'stop':
+                continue
+            path = self.instance / 'control' / 'inbox' / name
+            try:
+                if saved:
+                    path.unlink(missing_ok=True)
+                elif not name.endswith(CARRIED_OUT):
+                    path.replace(path.with_name(path.stem + CARRIED_OUT))
+                del self._carried_out[name]
+            except OSError as ex:
+                self.log.warn('OPERATOR', f'Stop request {name} could not be updated: {ex}', event='operator_command')
+        if not saved:
+            self.log.warn('ORCHESTRATOR', 'The disk is full: the stop could not be saved. Work continues only after a new start.',
+                          event='stop_not_saved')
+
+    def _discard_carried_out(self):
+        """An explicit start overrides the stops of earlier sessions, not one sent while it was starting."""
+        for path in (self.instance / 'control' / 'inbox').glob('*' + CARRIED_OUT):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as ex:
+                self.log.warn('OPERATOR', f'Stop request {path.name} could not be removed: {ex}', event='operator_command')
 
     def process_control(self, only_stop=False):
         if not only_stop:  # la sola lettura degli arresti non libera i task trattenuti in questo giro
@@ -1560,6 +1768,7 @@ class Service:
         inbox = self.instance / 'control' / 'inbox'
         if not inbox.exists():
             return
+        refused = None
         for f in sorted(inbox.glob('*.json')):
             try:
                 req = json.loads(f.read_text(encoding='utf-8'))
@@ -1567,31 +1776,49 @@ class Service:
                     continue
             except (OSError, ValueError):
                 continue
-            denied = False
+            done = self._carried_out.get(f.name)
+            if done and done[0] == req:
+                _, result, denied = done  # already carried out: only its record is missing
+            else:
+                denied = False
+                try:
+                    if not controlauth.verify(self.instance, req):
+                        result = {'ok': False, 'error': 'richiesta senza firma valida: ignorata (solo la CLI dell\'operatore può inviare comandi)'}
+                        self.log.critical('OPERATOR', f'Richiesta non firmata in control/inbox ({f.name}, cmd {req.get("cmd")}, by {req.get("by")}): rifiutata',
+                                          event='unsigned_request')
+                    else:
+                        result = self.handle(req)
+                except RoleDenied as ex:
+                    denied = True
+                    result = {'ok': False, 'error': str(ex)}
+                except Exception as ex:
+                    if self._disk_error(ex):
+                        raise  # the request stays in its folder and is carried out when there is space
+                    result = {'ok': False, 'error': f'{type(ex).__name__}: {ex}'}
+                if result.get('deferred'):
+                    continue
+                result.update(processed=iso(self.clock.now()))
+                self._carried_out[f.name] = (req, result, denied)
             try:
-                if not controlauth.verify(self.instance, req):
-                    result = {'ok': False, 'error': 'richiesta senza firma valida: ignorata (solo la CLI dell\'operatore può inviare comandi)'}
-                    self.log.critical('OPERATOR', f'Richiesta non firmata in control/inbox ({f.name}, cmd {req.get("cmd")}, by {req.get("by")}): rifiutata',
-                                      event='unsigned_request')
-                else:
-                    result = self.handle(req)
-            except RoleDenied as ex:
-                denied = True
-                result = {'ok': False, 'error': str(ex)}
-            except Exception as ex:
-                result = {'ok': False, 'error': f'{type(ex).__name__}: {ex}'}
-            if result.get('deferred'):
-                continue
-            result.update(processed=iso(self.clock.now()))
-            out = self.instance / 'control' / 'processed' / f.name
-            out.parent.mkdir(parents=True, exist_ok=True)
-            write_json(out, {'request': req, 'result': result})
-            f.unlink(missing_ok=True)
+                if self.stopping:
+                    self.save_svc()  # a stop leaves the folder only when the state says it
+                out = self.instance / 'control' / 'processed' / f.name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                write_json(out, {'request': req, 'result': result})
+                f.unlink(missing_ok=True)
+            except OSError as ex:
+                if not only_stop or not self._disk_error(ex):
+                    raise
+                refused = ex
+                continue  # another stop in the folder can ask for more (--now)
+            del self._carried_out[f.name]
             lvl = 'INFO' if result.get('ok') else 'WARN'
             self.log.emit(lvl, 'OPERATOR', f"Comando {req.get('cmd')} da {req.get('by')}: {'eseguito' if result.get('ok') else 'rifiutato'}"
                           + (' (non autorizzato)' if denied else '')
                           + (f" ({result.get('error') or result.get('message')})" if result.get('error') or result.get('message') else ''),
                           event='operator_command', cmd=req.get('cmd'))
+        if refused:
+            raise refused
 
     def handle(self, req):
         cmd, who, a = req.get('cmd'), req.get('by'), req.get('args') or {}
@@ -1775,6 +2002,8 @@ class Service:
         try:
             result = self.cmd_integration_accept(who, {'repo': rid, 'branch': branch})
         except (OrchestratorError, OSError, KeyError) as ex:
+            if self._disk_error(ex):
+                raise  # not a refusal: the answer stays in its folder and is carried out when there is space
             result = {'ok': False, 'error': str(ex)}
         if not result['ok']:
             self.log.warn('INTEGRATOR', f"{branch}: accettazione non riuscita ({result['error']})", event='branch_not_accepted')

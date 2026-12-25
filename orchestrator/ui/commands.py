@@ -28,10 +28,11 @@ from pathlib import Path
 from .. import __version__
 from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, STRUCTURE_ERRORS, ConfigError, IdentityError,
                            load_config)
+from ..core.diskspace import WHAT_TO_DO, free_bytes, low_text, min_free
 from ..core.questions import ONLY_CHOICES, resolve, upgrade
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
-from . import home, platform_open
+from . import doctor, home, platform_open
 from .activity import STARTED, local_time
 from .term import colorize
 
@@ -57,7 +58,7 @@ class System:
     def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
                  open_window=None, pid_alive=None, tz=None, engine=None, stdin=None, open_url=None,
-                 detect_drive=None, cwd=None):
+                 detect_drive=None, cwd=None, disk_free=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -78,6 +79,7 @@ class System:
         self.open_url = open_url or (lambda url: _open_url(url, self.platform, self.env))
         self._detect_drive = detect_drive
         self._cwd = cwd
+        self.disk_free = disk_free or free_bytes
         self.output_closed = False      # nobody reads the output any more (for example: ork status | head -2)
 
     def detect_drive(self):
@@ -912,18 +914,33 @@ def last_error(instance):
     return None
 
 
+def disk_problem(ctx, instance, svc):
+    """Why work is held for lack of disk space, or None. A completely full disk refuses also the state of the
+    engine, so the free space is looked at here too (V43B)."""
+    low = svc.get('disk_low')
+    if isinstance(low, dict) and low.get('message'):
+        return low['message']
+    data = _read(instance / 'project.json', {})
+    minimum, free = min_free(data if isinstance(data, dict) else {}), ctx.disk_free(instance)
+    return low_text(free, minimum) if minimum and free is not None and free < minimum else None
+
+
 def cmd_status(a, ctx):
     instance = find_instance(a, ctx)
     svc = _read(instance / 'state' / 'service.json', {})
     state = engine_state(instance, ctx)
-    if state == 'running' and svc.get('paused'):
-        ctx.write('Orchestrator: running, work is paused (continue with: ork resume)', 'WARN')
+    problem = disk_problem(ctx, instance, svc)
+    disk = f'. {problem}' if problem else ''
+    if state == 'running' and (svc.get('paused') or disk):
+        ctx.write('Orchestrator: running, work is paused'
+                  + (' (continue with: ork resume)' if svc.get('paused') else '') + disk, 'WARN')
     elif state == 'running':
         ctx.write('Orchestrator: running', 'OK')
     elif state == 'starting':
-        ctx.write('Orchestrator: starting', 'WARN')
+        ctx.write('Orchestrator: starting' + disk, 'WARN')
     else:
-        ctx.write('Orchestrator: stopped (start it with: ork start)')
+        ctx.write('Orchestrator: stopped (start it with: ork start)'
+                  + disk.replace(WHAT_TO_DO, 'Free some space before you start it.'), 'WARN' if disk else None)
     ctx.write(f"Project: {svc.get('project_name') or instance.name} ({instance})")
     if svc.get('safe_mode'):
         ctx.write('Work is paused for safety. See the open questions with: ork questions', 'ERROR')
@@ -982,7 +999,7 @@ def cmd_status(a, ctx):
     if not problems:
         ctx.write('AI limits: none reached')
 
-    error = last_error(instance)
+    error = last_error(instance) or (problem and 'not enough free space on the disk, see the first line')
     ctx.write(f'Last error: {error}' if error else 'Last error: none', 'ERROR' if error else None)
     if others:
         ctx.write(others_note(others), 'WARN')
@@ -1096,8 +1113,10 @@ def doctor_checks(ctx, instance=None, project_error=None):
         secrets = secret_env_names(ex)
         if secrets:
             yield 'ERROR', SECRET_ENV_PROBLEM.format(names=', '.join(secrets)), SECRET_ENV_FIX
+        yield from doctor.disk_checks(ctx, instance)
         return
     yield 'OK', 'Project settings are valid', None
+    yield from doctor.disk_checks(ctx, instance, cfg.data)
     problem = None if _read(instance / 'state' / 'service.json', {}).get('plan') else plan_problem(instance)
     if problem:
         yield 'ERROR', problem, f'Correct {instance / "plan.json"}, or ask for help.'
@@ -1133,6 +1152,13 @@ def cmd_doctor(a, ctx):
         instance = find_instance(a, ctx)
     except Stop as ex:
         project_error = str(ex).split(' Create one')[0]
+    code = _report_checks(ctx, instance, project_error)
+    if instance is not None:
+        doctor.offer_cleanup(ctx, instance)
+    return code
+
+
+def _report_checks(ctx, instance, project_error):
     errors = warnings = 0
     for level, message, fix in doctor_checks(ctx, instance, project_error):
         ctx.write(f'{level:<6} {message}', level)

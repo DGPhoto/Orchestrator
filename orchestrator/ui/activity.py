@@ -85,6 +85,7 @@ CATALOG = {
     'status': (None, 'Orchestrator changed status.'),
     'step_error': ('ERROR', 'This step failed.'),
     'step_start': ('INFO', 'A new step started.'),
+    'stop_not_saved': ('WARN', 'The disk is full, so the stop could not be saved. Free some space, then continue with: ork start.'),
     'stop_requested': ('INFO', 'A stop was requested.'),
     'stopped': ('INFO', 'Orchestrator stopped.'),
     'storage_backup': ('INFO', 'A backup of the project history was saved in the project folder.'),
@@ -208,6 +209,8 @@ def describe(record, tz=None):
             'PAUSED': 'Work is paused.',
             'STOPPED': 'All work has ended. Orchestrator is closing.',
         }.get(data['status'], phrase)
+        if data['status'] == 'PAUSED' and data.get('disk'):
+            phrase += f' {data["disk"]}'
     elif event == 'agent_error':
         kind = re.search(r'non riuscito \((\w+)\)', str(record.get('message') or ''))
         cause = AGENT_FAILURES.get(kind.group(1)) if kind else None

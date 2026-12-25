@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 
 from ..adapters.protocol import ProtocolError, check_recovered_code
+from .diskspace import DiskFull, GitLogs, full_text, git_limits, min_free, size_text
 from .gitops import (Git, GitError, IntegrityError, NetworkUnavailable, Perimeter, conflict_marks, fingerprint,
                      git_config_fingerprint)
 from .procs import CommandNotFound, build_env, unique_dir
@@ -164,6 +165,7 @@ class Pipeline:
         self.root = ctx.instance
         self._locks = {}
         self._locks_guard = threading.Lock()
+        self.git_logs = GitLogs(self.root, lambda: git_limits(self.cfg.data))
 
     def clone_lock(self, path):
         # Un clone condiviso (integrazione, report) non è mai usato da due thread insieme (review rc1, H3).
@@ -190,7 +192,7 @@ class Pipeline:
         net = self.cfg.data['network']
         g = Git(self.log_dir(tid, 'git'), build_env(self.cfg.data['env']), net['retry_delays_seconds'],
                 net.get('git_timeout_seconds', 120), stop_check=self.ctx.stop_requested, hooks_dir=self.root / '.nohooks',
-                discard_dir=self.root / 'discarded' / safe_name(tid))
+                discard_dir=self.root / 'discarded' / safe_name(tid), logs=self.git_logs)
 
         def on_retry(cmd, n, total, delay):
             self.ctx.log.warn('GIT', f'Rete non disponibile per git {cmd} (tentativo {n}/{total}); riprovo tra {delay} s',
@@ -481,13 +483,19 @@ class Pipeline:
         from .procs import run_process
         t['refresh_journal'] = {'prev_head': t['expected_head'], 'merge_with': current, 'started': iso(self.ctx.clock.now())}
         self.ctx.save_task(t)
-        r = run_process(['git', *g.safe, *pre, 'merge', '--no-edit', '--no-ff', current], repo, self.log_dir(tid, 'git'), 'refresh-merge',
-                        env=build_env(self.cfg.data['env']))
+        with self.git_logs.command():
+            r = run_process(['git', *g.safe, *pre, 'merge', '--no-edit', '--no-ff', current], repo, self.log_dir(tid, 'git'), 'refresh-merge',
+                            env=build_env(self.cfg.data['env']))
+        g.log_kept(r, r.returncode == 0)
         if r.cancelled or r.timed_out:
             raise Interrupted('Refresh interrotto: journal conservato')
         if not r.returncode:
             self.adopt_merge(t, current, g.sha(repo))
             return True
+        if full_text(r.stderr + r.stdout):
+            # Not a conflict: the saved journal makes the next attempt start from the commit of the task.
+            g.run(repo, 'merge', '--abort', check=False)
+            raise DiskFull(f'git merge: disk full; log {r.stderr_path}')
         found = g.store_conflict(repo, current)
         if found is None:
             g.restore(repo)
@@ -680,6 +688,10 @@ class Pipeline:
             raise ServiceWait(agent_id, kind, f'{what}: {kind} ({res.detail[-300:]})', res.reset_at)
         if kind in PERMANENT:
             raise ServiceHuman(agent_id, kind, f'{what}: {kind} ({res.detail[-300:]})')
+        free = self.ctx.disk_free(self.root)
+        if free is not None and free < min_free(self.cfg.data):
+            # Most likely not a fault of the AI: the step is repeated when there is space, and no error is counted.
+            raise DiskFull(f'{what}: only {size_text(free)} free on the disk; log {res.log_path}')
         key = 'agent_errors'
         t['counters'][key] = t['counters'].get(key, 0) + 1
         limit = self.cfg.data['develop'].get('agent_error_limit', 3)
