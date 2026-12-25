@@ -14,6 +14,7 @@ CATALOG = {
     'answer_reconcile': ('WARN', 'The answer records were reconciled.'),
     'approval': ('OK', 'Approval was recorded.'),
     'blocked': ('QUESTION', 'Work is on hold. Your answer is needed.'),
+    'branch_not_accepted': ('WARN', 'The branch could not be accepted. Nothing was changed.'),
     'budget_reached': ('WARN', 'The budget limit was reached.'),
     'budget_set': ('INFO', 'The budget limit was updated.'),
     'budget_window': ('INFO', 'A new budget period started.'),
@@ -52,6 +53,7 @@ CATALOG = {
     'publish_recovered': ('OK', 'Previously submitted changes were recovered.'),
     'published': ('OK', 'Changes were submitted for review.'),
     'quarantine': ('ERROR', 'Work was isolated for safety. Please check the open questions.'),
+    'question_open': ('QUESTION', 'Orchestrator needs your answer.'),
     'recovered': ('WARN', 'Interrupted work was recovered.'),
     'redevelop_applied': ('INFO', 'Another round of changes was scheduled.'),
     'redevelop_skipped': ('WARN', 'The requested changes are still pending.'),
@@ -133,6 +135,22 @@ AGENT_FAILURES = {
 }
 
 
+CHOICES_CHARS = 400  # longest list of choices in one line of the log window
+
+
+def question_text(data, phrase):
+    """What a question says in one line: what happened and the numbered choices (V29)."""
+    if data.get('summary'):
+        phrase = str(data['summary'])
+    choices = [f'{n}) {str(c).strip().rstrip(".")}' for n, c in enumerate(data.get('choices') or [], 1)]
+    line = '; '.join(choices)
+    if line and len(line) <= CHOICES_CHARS:
+        phrase += f' Choices: {line}.'
+    elif line:
+        phrase += ' See the choices with: ork questions.'
+    return phrase
+
+
 def local_time(value, tz=None):
     if isinstance(value, str):
         value = datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -152,14 +170,22 @@ def describe(record, tz=None):
         severity = record.get('level', 'INFO').upper()
         level = {'CRITICAL': 'ERROR', 'ERROR': 'ERROR', 'WARNING': 'WARN',
                  'WARN': 'WARN', 'OK': 'OK', 'QUESTION': 'QUESTION'}.get(severity, 'INFO')
+    if event in ('blocked', 'question_open'):
+        phrase = question_text(data, phrase)
     if event == 'gate':
         if data.get('verdict') == 'APPROVED':
             level, phrase = 'OK', 'The reviewer approved the changes.'
         elif data.get('verdict') == 'STOP':
             phrase = 'The reviewer asked to stop work.'
     elif event in ('service_wait', 'service_wait_repaired'):
-        if data.get('status') == 'WAITING_QUOTA':
+        if str(record.get('agent') or '').startswith('network:'):
+            phrase = 'The online copy of the project cannot be reached. Check the internet connection.'
+        elif data.get('status') == 'WAITING_QUOTA':
             level, phrase = 'WARN', 'The AI subscription limit was reached.'
+        elif data.get('status') == 'WAITING_RATE_LIMIT':
+            phrase = 'The AI service received too many requests. This is a short pause.'
+        elif data.get('status') == 'TEMPORARILY_UNAVAILABLE':
+            phrase = 'The AI service cannot be reached now. This is not a subscription limit.'
         if data.get('next_attempt'):
             try:
                 phrase += f' Next attempt at {local_time(data["next_attempt"], tz)}.'

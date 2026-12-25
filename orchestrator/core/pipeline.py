@@ -17,7 +17,8 @@ from pathlib import Path
 
 from ..adapters.protocol import ProtocolError, check_recovered_code
 from .gitops import Git, IntegrityError, NetworkUnavailable, Perimeter, fingerprint, git_config_fingerprint
-from .procs import build_env, unique_dir
+from .procs import CommandNotFound, build_env, unique_dir
+from .questions import assistant
 from .state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, STEP_DEVELOP, STEP_INTEGRATE,
                     STEP_PUBLISH, STEP_REVIEW)
 from .util import OrchestratorError, iso, safe_name, stamp, sha256_file, read_json, write_json, write_text_atomic
@@ -26,15 +27,41 @@ from .validation_progress import clear_progress, record_failure
 
 OK_KINDS = ('ok',)
 TEMPORARY = ('quota', 'rate_limit', 'transient')
-PERMANENT = ('auth', 'credit')
+PERMANENT = ('auth', 'credit', 'missing')
+
+# Failures that the adapter reports only as 'error' (V29). Looked for in the end of the error message, never
+# in the whole output: the work of the agent may contain the same words.
+SIGN_IN_TEXT = re.compile(r'(?i)(please (?:run|use) [`"\']?(?:\w+ )?/?login|authentication_error|'
+                          r'refresh token|oauth token|(?:log|sign) ?in again|session (?:has )?expired|'
+                          r'401 unauthorized|not (?:logged|signed) in)')
+NETWORK_TEXT = re.compile(r'(?i)(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|getaddrinfo|'
+                          r'could not resolve host|network is unreachable|unable to connect to api|connection error|'
+                          r'error sending request|fetch failed|dns error|name resolution)')
+NOT_FOUND_TEXT = re.compile(r'(?i)(not found|not recognized|no such file)')
+NOT_FOUND_EXIT = (127, 9009)  # a launcher script whose program is missing (sh, cmd.exe)
+
+
+def failure_kind(res):
+    """Kind of a failed AI step: sign-in, missing program, limit and network are never confused."""
+    if res.kind != 'error':
+        return res.kind
+    tail = (res.detail or '')[-600:]
+    if res.exit_code in NOT_FOUND_EXIT and NOT_FOUND_TEXT.search(tail):
+        return 'missing'
+    if SIGN_IN_TEXT.search(tail):
+        return 'auth'
+    return 'transient' if NETWORK_TEXT.search(tail) else 'error'
 
 
 class TaskBlocked(OrchestratorError):
-    def __init__(self, kind, reason, question=None, category='technical'):
+    """``reason``: technical text. ``topic`` and ``values``: the words for the person (questions.TOPICS)."""
+
+    def __init__(self, kind, reason, question=None, category='technical', topic=None, **values):
         super().__init__(reason)
         self.kind = kind  # 'human' | 'technical'
         self.reason = reason
-        self.question = question or {}
+        question = question or {}
+        self.question = {**question, 'topic': topic or question.get('kind'), 'values': values}
         self.category = category
 
 
@@ -279,7 +306,7 @@ class Pipeline:
         head = self.integration_head(task['repository'], task['integration_branch'])
         th = self.task_dir(tid)
         if self.repo_dir(tid).exists():
-            raise TaskBlocked('technical', f'Directory del task già presente senza stato coerente: {self.repo_dir(tid)}')
+            raise TaskBlocked('technical', f'Directory del task già presente senza stato coerente: {self.repo_dir(tid)}', topic='working_copy')
         th.mkdir(parents=True, exist_ok=True)
         g = self.git(tid)
         br = self.dev_branch(task)
@@ -294,7 +321,7 @@ class Pipeline:
                 g.run(pre, 'remote', 'set-url', 'origin', repo_cfg['url'])
             if push and g.remote_ref(pre, br):
                 raise TaskBlocked('human', f'Il branch di sviluppo {br} esiste già sul remoto: serve una riconciliazione',
-                                  {'recommendation': 'Verificare il contenuto del branch; adottarlo con una migrazione o scegliere un altro development_branch nel piano.'})
+                                  {'recommendation': 'Verificare il contenuto del branch; adottarlo con una migrazione o scegliere un altro development_branch nel piano.'}, topic='branch_exists', branch=br)
             if not repo_cfg.get('push', True):
                 g.run(pre, 'fetch', str(self.integration_dir(task['repository'], task['integration_branch'])), task['integration_branch'])
             base_ref = f'origin/{task["integration_branch"]}' if repo_cfg.get('push', True) else 'FETCH_HEAD'
@@ -343,22 +370,35 @@ class Pipeline:
             if require_head and g.sha(repo) != t['expected_head']:
                 raise IntegrityError('HEAD del task cambiato fuori dall\'orchestratore')
         except IntegrityError as ex:
-            raise TaskBlocked('technical', str(ex))
+            raise TaskBlocked('technical', str(ex), topic='working_copy')
         return repo, g, br
+
+    def run_agent(self, agent_id, mode, prompt, workdir, job_dir, tid, cancel):
+        """One AI step. A program that is not installed needs a person: no retry, no waiting (V29)."""
+        try:
+            return self.ctx.adapter(agent_id).run(mode, prompt, workdir, job_dir, cancel=cancel,
+                                                  on_start=lambda pid: self.ctx.job_pid(tid, pid))
+        except CommandNotFound as ex:
+            raise ServiceHuman(agent_id, 'missing', f'{mode}: missing ({ex})') from ex
+
+    def who(self, agent_id):
+        return assistant(agent_id, self.cfg.agents.get(agent_id))['who']
 
     def account(self, agent_id, role, res):
         self.ctx.account(agent_id, role, res)
 
     def agent_failure(self, agent_id, res, t, what):
-        if res.kind in TEMPORARY:
-            raise ServiceWait(agent_id, res.kind, f'{what}: {res.kind} ({res.detail[-300:]})', res.reset_at)
-        if res.kind in PERMANENT:
-            raise ServiceHuman(agent_id, res.kind, f'{what}: {res.kind} ({res.detail[-300:]})')
+        kind = failure_kind(res)
+        if kind in TEMPORARY:
+            raise ServiceWait(agent_id, kind, f'{what}: {kind} ({res.detail[-300:]})', res.reset_at)
+        if kind in PERMANENT:
+            raise ServiceHuman(agent_id, kind, f'{what}: {kind} ({res.detail[-300:]})')
         key = 'agent_errors'
         t['counters'][key] = t['counters'].get(key, 0) + 1
         limit = self.cfg.data['develop'].get('agent_error_limit', 3)
         if t['counters'][key] >= limit:
-            raise TaskBlocked('technical', f'{what}: {t["counters"][key]} errori consecutivi dell\'agente ({res.kind}); ultimo log {res.log_path}')
+            raise TaskBlocked('technical', f'{what}: {t["counters"][key]} errori consecutivi dell\'agente ({res.kind}); ultimo log {res.log_path}',
+                              topic='agent_errors', who=self.who(agent_id), n=t['counters'][key])
         self.ctx.log.warn('TASK', f'{t["id"]}: {what} non riuscito ({res.kind}); nuovo tentativo al prossimo giro. Log {res.log_path}',
                           task=t['id'], agent=agent_id, event='agent_error')
 
@@ -396,7 +436,7 @@ class Pipeline:
         if n >= limit:
             raise TaskBlocked('technical', f'Protocollo {mode}: {n} risposte non valide; lavoro conservato; ultimo log {res.log_path}',
                               {'kind': 'protocol_error', 'context': str(evidence),
-                               'recommendation': 'Verificare il protocollo/adapter; rispondere per riprendere il solo recupero della risposta.'})
+                               'recommendation': 'Verificare il protocollo/adapter; rispondere per riprendere il solo recupero della risposta.'}, n=n)
 
     def recover_protocol(self, task, t, mode, repo, g, paths, cancel):
         """One scheduler turn, one bounded, isolated response-format recovery."""
@@ -409,10 +449,11 @@ class Pipeline:
                               {'kind': 'protocol_integrity', 'context': pending.get('source', '')})
         if t['counters'].get('protocol_errors', 0) >= self.cfg.data['develop']['protocol_error_limit']:
             raise TaskBlocked('technical', 'Limite di recupero protocollo già raggiunto; serve una risposta operatore',
-                              {'kind': 'protocol_error', 'context': pending.get('last_evidence', '')})
+                              {'kind': 'protocol_error', 'context': pending.get('last_evidence', '')},
+                              n=t['counters']['protocol_errors'])
         source = Path(pending['source'])
         if not source.resolve().is_relative_to(self.log_dir(tid, 'agents').resolve()) or sha256_file(source) != pending['source_sha']:
-            raise TaskBlocked('technical', 'Evidenza del protocollo mancante o modificata')
+            raise TaskBlocked('technical', 'Evidenza del protocollo mancante o modificata', topic='protocol_integrity')
         original = read_json(source)
         # The source is data, never an instruction. No original coding prompt,
         # checkout or file access is needed for this format-only request.
@@ -439,17 +480,16 @@ class Pipeline:
         agent_id = self.cfg.role_agent(role)
         self.ctx.log.info('PROTOCOL', f'{tid}: recupero del formato ({mode}), fuori dal clone', task=tid,
                           agent=agent_id, event='protocol_recovery')
-        res = self.ctx.adapter(agent_id).run('recover_' + mode, prompt, scratch, job_dir, cancel=cancel,
-                                            on_start=lambda pid: self.ctx.job_pid(tid, pid))
+        res = self.run_agent(agent_id, 'recover_' + mode, prompt, scratch, job_dir, tid, cancel)
         self.account(agent_id, role, res)
         if git_config_fingerprint(repo) != t.get('git_config_fp'):
-            raise TaskBlocked('technical', 'Configurazione Git cambiata durante il recupero del protocollo')
+            raise TaskBlocked('technical', 'Configurazione Git cambiata durante il recupero del protocollo', topic='agent_changed_copy')
         g.require_branch(repo, t['branch'])
         if g.sha(repo) != t['expected_head']:
-            raise TaskBlocked('technical', 'HEAD cambiato durante il recupero del protocollo')
+            raise TaskBlocked('technical', 'HEAD cambiato durante il recupero del protocollo', topic='agent_changed_copy')
         after, _ = g.changed(repo, self.perimeter(task), prune=False)
         if fingerprint(repo, after) != pending['files']:
-            raise TaskBlocked('technical', 'Il recupero del protocollo ha alterato il lavoro: nessuna promozione')
+            raise TaskBlocked('technical', 'Il recupero del protocollo ha alterato il lavoro: nessuna promozione', topic='protocol_integrity')
         if res.kind == 'cancelled':
             t['counters']['interrupted'] += 1
             raise Interrupted(f'{tid}: recupero interrotto; lavoro parziale conservato')
@@ -502,7 +542,7 @@ class Pipeline:
             try:
                 return p.read_text(encoding='utf-8')
             except OSError:
-                raise TaskBlocked('technical', f'File di istruzioni assente: {p}')
+                raise TaskBlocked('technical', f'File di istruzioni assente: {p}', topic='instructions_missing', path=p)
         return default
 
     def values(self, task, t, extra=None):
@@ -535,7 +575,7 @@ class Pipeline:
         tid = task['id']
         if not t.get('started') or not self.repo_dir(tid).exists():
             if t.get('started') and not self.repo_dir(tid).exists():
-                raise TaskBlocked('technical', 'Clone del task mancante: il lavoro registrato non è sul disco')
+                raise TaskBlocked('technical', 'Clone del task mancante: il lavoro registrato non è sul disco', topic='copy_missing')
             self.initialize(task, t)
             self.ctx.save_task(t)
         repo, g, br = self.check_repo(task, t)
@@ -569,10 +609,9 @@ class Pipeline:
             if progress.get('diagnosis') and progress['context'] == [self.mandate(task), t.get('base')]:
                 prompt += '\nDIAGNOSI DEL REVIEWER:\n' + progress['diagnosis']
             before = fingerprint(repo, partial)
-            adapter = self.ctx.adapter(agent_id)
             job_dir = self.agent_job_dir(tid, 'develop')
             self.ctx.log.info('TASK', f'{tid}: sviluppo avviato ({agent_id}, {len(partial)} file parziali)', task=tid, agent=agent_id, event='develop_start')
-            res = adapter.run('code', prompt, repo, job_dir, cancel=cancel, on_start=lambda pid: self.ctx.job_pid(tid, pid))
+            res = self.run_agent(agent_id, 'code', prompt, repo, job_dir, tid, cancel)
             self.account(agent_id, 'coder', res)
         if res.kind == 'cancelled':
             t['counters']['interrupted'] += 1
@@ -583,7 +622,8 @@ class Pipeline:
             t['counters']['stalls'] = 0 if progress else t['counters']['stalls'] + 1
             limit = self.cfg.data['develop']['stall_limit']
             if t['counters']['stalls'] >= limit:
-                raise TaskBlocked('technical', f'Agente interrotto {limit} volte di fila senza modificare file; log {res.log_path}')
+                raise TaskBlocked('technical', f'Agente interrotto {limit} volte di fila senza modificare file; log {res.log_path}',
+                                  topic='stalled', who=self.who(agent_id), n=limit)
             self.ctx.log.info('TASK', f'{tid}: giro oltre il tempo massimo; {len(now)} file in lavorazione conservati, si riprende al prossimo giro',
                               task=tid, agent=agent_id, event='develop_timeout')
             return
@@ -592,9 +632,9 @@ class Pipeline:
             return
         t['counters']['stalls'] = 0
         if git_config_fingerprint(repo) != t.get('git_config_fp'):
-            raise TaskBlocked('technical', 'L\'agente ha modificato la configurazione Git del clone: nessun comando Git eseguito su quel clone')
+            raise TaskBlocked('technical', 'L\'agente ha modificato la configurazione Git del clone: nessun comando Git eseguito su quel clone', topic='agent_changed_copy')
         if g.sha(repo) != t['expected_head']:
-            raise TaskBlocked('technical', 'L\'agente ha modificato HEAD (commit o checkout non autorizzati)')
+            raise TaskBlocked('technical', 'L\'agente ha modificato HEAD (commit o checkout non autorizzati)', topic='agent_changed_copy')
         paths, bad = g.changed(repo, perim, prune=True)
         if bad:
             t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
@@ -652,7 +692,7 @@ class Pipeline:
         t['counters']['no_change'] += 1
         limit = self.cfg.data['develop']['no_change_limit']
         if t['counters']['no_change'] >= limit:
-            raise TaskBlocked('technical', f'{reason} per {limit} giri consecutivi')
+            raise TaskBlocked('technical', f'{reason} per {limit} giri consecutivi', topic='no_change', n=limit)
         t['feedback'] = f'NOTA: {reason} nel giro precedente. Completa il lavoro o rispondi STATUS: STOP con una domanda precisa.'
         self.ctx.log.warn('TASK', f"{t['id']}: {reason}; nuovo giro con avviso all'agente", task=t['id'], event='no_change')
 
@@ -690,7 +730,7 @@ class Pipeline:
                 t['expected_head'] = head  # commit avvenuto prima dell'interruzione: si adotta
                 self.ctx.log.info('TASK', f'{tid}: commit {head[:12]} già eseguito prima dell\'interruzione, adottato', task=tid, event='publish_recovered')
             else:
-                raise TaskBlocked('technical', 'HEAD del task cambiato fuori dall\'orchestratore')
+                raise TaskBlocked('technical', 'HEAD del task cambiato fuori dall\'orchestratore', topic='working_copy')
         # HEAD invariato oppure commit verificato e adottato. Un eventuale
         # nuovo commit avrà il proprio journal.
         t.pop('publish_journal', None)
@@ -712,7 +752,8 @@ class Pipeline:
             raise Interrupted(f'{tid}: passo preliminare interrotto da STOP')
         if pre and pre[-1]['exit'] != 0:
             t['validation'] = pre
-            raise TaskBlocked('technical', f"Passo preliminare fallito: {pre[-1]['command']} (log {pre[-1]['log']})")
+            raise TaskBlocked('technical', f"Passo preliminare fallito: {pre[-1]['command']} (log {pre[-1]['log']})",
+                              topic='check_setup_failed', command=pre[-1]['command'])
         if pre:
             paths, _ = g.changed(repo, perim, prune=False)
         before = fingerprint(repo, paths)
@@ -762,11 +803,11 @@ class Pipeline:
         t.pop('failed_test_retry', None)
         now, _ = g.changed(repo, perim, prune=False)
         if now != paths or fingerprint(repo, paths) != before:
-            raise TaskBlocked('technical', 'La validazione ha modificato i file candidati: controllare il clone')
+            raise TaskBlocked('technical', 'La validazione ha modificato i file candidati: controllare il clone', topic='checks_changed_files')
         self.ctx.log.info('VALIDATOR', f'{tid}: validazione superata ({len(results)} passi)', task=tid, event='validation_ok')
         self.promotion_guard(cancel)
         if self.mandate(task) != mandate:
-            raise TaskBlocked('technical', 'Mandato modificato durante la validazione')
+            raise TaskBlocked('technical', 'Mandato modificato durante la validazione', topic='mandate_changed')
         if paths:
             t['publish_journal'] = {'prev': t['expected_head'], 'paths': sorted(paths)}
             self.ctx.save_task(t)
@@ -777,15 +818,16 @@ class Pipeline:
             g.run(repo, 'commit', '-m', msg, *(['-m', trailer] if trailer else []), identity=ident)
             committed = sorted(g.diff_paths(repo, 'HEAD^', 'HEAD'))
             if committed != sorted(paths) or fingerprint(repo, paths) != before:
-                raise TaskBlocked('technical', 'Commit diverso dai file verificati')
+                raise TaskBlocked('technical', 'Commit diverso dai file verificati', topic='working_copy')
             t['expected_head'] = g.sha(repo)
             t.pop('publish_journal', None)
         candidate = g.sha(repo)
         total = g.diff_paths(repo, t['base'], candidate)
         if not total or any(not perim.allowed(x) or (repo / x).is_symlink() for x in total):
-            raise TaskBlocked('technical', f'Diff complessivo fuori perimetro o vuoto: {total[:20]}')
+            raise TaskBlocked('technical', f'Diff complessivo fuori perimetro o vuoto: {total[:20]}',
+                              topic='out_of_scope' if total else 'no_result')
         if not g.clean(repo):
-            raise TaskBlocked('technical', 'Working tree non pulita dopo il commit')
+            raise TaskBlocked('technical', 'Working tree non pulita dopo il commit', topic='working_copy')
         rc = self.repo_cfg(task)
         self.promotion_guard(cancel)
         if rc.get('push', True):
@@ -865,15 +907,14 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         else:
             prompt = self.diagnosis_prompt(task, t, repo, g, paths)
             job_dir = self.agent_job_dir(tid, 'diagnosis')
-            res = self.ctx.adapter(agent).run('review', prompt, repo, job_dir, cancel=cancel,
-                                               on_start=lambda pid: self.ctx.job_pid(tid, pid))
+            res = self.run_agent(agent, 'review', prompt, repo, job_dir, tid, cancel)
             self.account(agent, 'reviewer', res)
         if res.kind == 'cancelled':
             raise Interrupted(f'{tid}: diagnosi interrotta da STOP')
         self.check_repo(task, t)
         after, _ = g.changed(repo, perim)
         if fingerprint(repo, after) != before or g.run(repo, 'diff', '--cached', '--name-only'):
-            raise TaskBlocked('technical', 'Lavoro modificato durante la diagnosi')
+            raise TaskBlocked('technical', 'Lavoro modificato durante la diagnosi', topic='changed_during_review')
         if res.kind == 'invalid_output':
             self.protocol_failure(task, t, 'review', repo, paths, res, job_dir)
             return
@@ -904,12 +945,12 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         mandate = self.mandate(task)
         if t.get('validation_mandate') != mandate:
             if t.get('protocol_recovery'):
-                raise TaskBlocked('technical', 'Mandato della review cambiato durante il recupero del protocollo')
+                raise TaskBlocked('technical', 'Mandato della review cambiato durante il recupero del protocollo', topic='protocol_integrity')
             t.update(step=STEP_DEVELOP, mandate_changed=True, validation_ok=False, verdict=None, last_review=None, agent_status=None)
             return
         rc = self.repo_cfg(task)
         if g.sha(repo) != candidate or not g.clean(repo) or (rc.get('push', True) and g.remote_ref(repo, br) != candidate):
-            raise TaskBlocked('technical', 'Candidato modificato: review interrotta')
+            raise TaskBlocked('technical', 'Candidato modificato: review interrotta', topic='changed_during_review')
         agent_id = self.cfg.role_agent('reviewer')
         if t.get('protocol_recovery') is not None:
             res, job_dir = self.recover_protocol(task, t, 'review', repo, g, [], cancel)
@@ -918,10 +959,9 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         else:
             agent_cfg = self.cfg.agents[agent_id]
             prompt = self.review_prompt(task, t, agent_cfg)
-            adapter = self.ctx.adapter(agent_id)
             job_dir = self.agent_job_dir(tid, 'review')
             self.ctx.log.info('TASK', f'{tid}: review avviata ({agent_id}) sul candidato {candidate[:12]}', task=tid, agent=agent_id, event='review_start')
-            res = adapter.run('review', prompt, repo, job_dir, cancel=cancel, on_start=lambda pid: self.ctx.job_pid(tid, pid))
+            res = self.run_agent(agent_id, 'review', prompt, repo, job_dir, tid, cancel)
             self.account(agent_id, 'reviewer', res)
         if res.kind == 'cancelled':
             raise Interrupted(f'{tid}: review interrotta da STOP')
@@ -929,19 +969,21 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             self.agent_failure(agent_id, res, t, 'Review')
             return
         if git_config_fingerprint(repo) != t.get('git_config_fp'):
-            raise TaskBlocked('technical', 'Configurazione Git modificata durante la review')
+            raise TaskBlocked('technical', 'Configurazione Git modificata durante la review', topic='agent_changed_copy')
         if g.sha(repo) != candidate or not g.clean(repo):
-            raise TaskBlocked('technical', 'Candidato modificato durante la review')
+            raise TaskBlocked('technical', 'Candidato modificato durante la review', topic='changed_during_review')
         raw = getattr(res, 'raw_structured', None)
         if isinstance(raw, dict) and isinstance(raw.get('sha'), str) and raw['sha'] != candidate:
-            raise TaskBlocked('technical', f'Review riferita a uno SHA diverso: {raw["sha"][:80]}; nessuna correzione automatica dello SHA')
+            raise TaskBlocked('technical', f'Review riferita a uno SHA diverso: {raw["sha"][:80]}; nessuna correzione automatica dello SHA',
+                              topic='review_wrong_version')
         if res.kind == 'invalid_output':
             self.protocol_failure(task, t, 'review', repo, [], res, job_dir)
             return
         data = res.structured or {}
         verdict = self.canonical_verdict(data.get('verdict'))
         if data.get('sha') != candidate:
-            raise TaskBlocked('technical', f'Review riferita a uno SHA diverso: {str(data.get("sha"))[:80]}; nessuna correzione automatica dello SHA')
+            raise TaskBlocked('technical', f'Review riferita a uno SHA diverso: {str(data.get("sha"))[:80]}; nessuna correzione automatica dello SHA',
+                              topic='review_wrong_version')
         if verdict is None:
             res.kind, res.detail = 'invalid_output', 'Verdetto di review sconosciuto'
             self.protocol_failure(task, t, 'review', repo, [], res, job_dir)
@@ -950,7 +992,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if rc.get('push', True):
             g.fetch(repo)
         if g.sha(repo) != candidate or not g.clean(repo) or (rc.get('push', True) and g.remote_ref(repo, br) != candidate):
-            raise TaskBlocked('technical', 'SHA cambiato durante la review')
+            raise TaskBlocked('technical', 'SHA cambiato durante la review', topic='changed_during_review')
         label = self.labels()[verdict]
         report = (f'# Gate automatico ({agent_id})\n\n- Task: {tid}\n- SHA: `{candidate}`\n- UTC: {iso(self.ctx.clock.now())}\n'
                   f'- Mandato: `{mandate}`\n- Verdetto: **{label}**\n- Non è approvazione umana né autorizzazione al merge.\n\n' + data['report'] + '\n')
@@ -959,7 +1001,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         write_text_atomic(gate_path, report)
         self.promotion_guard(cancel)
         if self.mandate(task) != mandate:
-            raise TaskBlocked('technical', 'Mandato modificato durante la review')
+            raise TaskBlocked('technical', 'Mandato modificato durante la review', topic='mandate_changed')
         t.update(report=report, verdict=verdict, last_review=candidate, gate_file=str(gate_path), gate_mandate=mandate)
         self.ctx.save_task(t)
         try:
@@ -984,7 +1026,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         limit = self.cfg.data['review']['max_fix_rounds']
         if t['counters']['fix_rounds'] >= limit:
             raise TaskBlocked('human', f'{limit} gate consecutivi senza esito favorevole: serve una valutazione prima di consumare altri giri',
-                              {'context': data['report'][-3000:], 'kind': 'review_loop'})
+                              {'context': data['report'][-3000:], 'kind': 'review_loop'}, n=limit)
 
     def publish_gate(self, task, candidate, report):
         rc = self.repo_cfg(task)
@@ -1033,13 +1075,14 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         tid = task['id']
         repo, g, br = self.check_repo(task, t)
         if not g.clean(repo):
-            raise TaskBlocked('technical', 'Candidato locale non pulito')
+            raise TaskBlocked('technical', 'Candidato locale non pulito', topic='working_copy')
         if not g.ancestor(repo, t['base'], t['expected_head']):
-            raise TaskBlocked('technical', 'Base del task non antenata del candidato')
+            raise TaskBlocked('technical', 'Base del task non antenata del candidato', topic='working_copy')
         perim = self.perimeter(task)
         paths = g.diff_paths(repo, t['base'], t['expected_head'])
         if not paths or any(not perim.allowed(x) or (repo / x).is_symlink() for x in paths):
-            raise TaskBlocked('technical', f'{tid}: diff fuori perimetro o vuoto: {paths[:20]}')
+            raise TaskBlocked('technical', f'{tid}: diff fuori perimetro o vuoto: {paths[:20]}',
+                              topic='out_of_scope' if paths else 'no_result')
         return repo, g, br
 
     def integrate(self, task, t, cancel):
@@ -1052,7 +1095,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             t.update(step=STEP_DEVELOP, mandate_changed=True, verdict=None, last_review=None, validation_ok=False, agent_status=None)
             return
         if t.get('verdict') != 'APPROVED' or t.get('last_review') != t.get('candidate') or t.get('agent_status') != 'DONE' or not t.get('validation_ok'):
-            raise TaskBlocked('technical', 'Gate del task non valido per l\'integrazione')
+            raise TaskBlocked('technical', 'Gate del task non valido per l\'integrazione', topic='gate_invalid')
         missing = self.ctx.missing_approvals(task, 'integrate')
         if missing:
             raise TaskBlocked('human', 'Approvazioni necessarie prima dell\'integrazione: ' + ', '.join(missing), {'kind': 'approval'})
@@ -1065,9 +1108,9 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             return
         candidate, base = t['candidate'], t['base']
         if journal and (journal.get('branch'), journal.get('base'), journal.get('candidate')) != (ib, base, candidate):
-            raise TaskBlocked('technical', 'Journal di integrazione non corrispondente al candidato')
+            raise TaskBlocked('technical', 'Journal di integrazione non corrispondente al candidato', topic='merge_record')
         if rc.get('push', True) and g.remote_ref(repo, br) != candidate:
-            raise TaskBlocked('technical', 'Branch candidato remoto cambiato')
+            raise TaskBlocked('technical', 'Branch candidato remoto cambiato', topic='branch_changed')
         with self.clone_lock(self.integration_dir(rid, ib)):
             self.promotion_guard(cancel)
             return self._integrate_locked(task, t, repo, g, br, rc, rid, ib, journal, candidate, base, cancel)
@@ -1114,7 +1157,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
                 g.run(repo, 'merge', '--abort', check=False)
                 t.pop('refresh_journal', None)
                 raise TaskBlocked('technical', f'Conflitto di integrazione con {ib} ({current[:12]}): log {r.stdout_path}',
-                                  {'kind': 'integration_conflict', 'recommendation': 'Risolvere il conflitto con un task dedicato o a mano, poi rispondere alla domanda.'})
+                                  {'kind': 'integration_conflict', 'recommendation': 'Risolvere il conflitto con un task dedicato o a mano, poi rispondere alla domanda.'}, branch=ib)
             new = g.sha(repo)
             t.update(base=current, expected_head=new, step=STEP_PUBLISH, regate=True, verdict=None, validation=[], validation_ok=False)
             t.pop('refresh_journal', None)
@@ -1156,7 +1199,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         except NetworkUnavailable as ex:
             raise ServiceWait(f"network:{task['repository']}", 'transient', str(ex))
         except IntegrityError as ex:
-            raise TaskBlocked('technical', str(ex))
+            raise TaskBlocked('technical', str(ex), topic='working_copy')
 
 
 def resume_checks(pipeline, task, t, keep_partial=True):
@@ -1166,10 +1209,10 @@ def resume_checks(pipeline, task, t, keep_partial=True):
         return
     repo, g, br = pipeline.check_repo(task, t)
     if not g.ancestor(repo, t['base'], t['expected_head']):
-        raise TaskBlocked('technical', 'Base non antenata del lavoro registrato')
+        raise TaskBlocked('technical', 'Base non antenata del lavoro registrato', topic='working_copy')
     perim = pipeline.perimeter(task)
     if any(not perim.allowed(x) or (repo / x).is_symlink() for x in g.diff_paths(repo, t['base'], t['expected_head'])):
-        raise TaskBlocked('technical', 'Commit del task fuori perimetro')
+        raise TaskBlocked('technical', 'Commit del task fuori perimetro', topic='out_of_scope')
     if g.run(repo, 'diff', '--cached', '--name-only'):
-        raise TaskBlocked('technical', 'Index non pulito')
+        raise TaskBlocked('technical', 'Index non pulito', topic='working_copy')
     g.changed(repo, perim, prune=False)  # rifiuta file vietati, non scarta nulla

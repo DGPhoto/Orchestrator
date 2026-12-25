@@ -28,6 +28,7 @@ from pathlib import Path
 from .. import __version__
 from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, STRUCTURE_ERRORS, ConfigError, IdentityError,
                            load_config)
+from ..core.questions import ONLY_CHOICES, resolve, upgrade
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
 from . import home, platform_open
@@ -672,7 +673,24 @@ def cmd_resume(a, ctx):
 
 def _questions(instance):
     items = _read(instance / 'questions' / 'questions.json', {}).get('items')
-    return [q for q in items or [] if isinstance(q, dict)]
+    # V29: open questions saved by an earlier version are shown in plain English, also in the menu.
+    return [upgrade(q) for q in items or [] if isinstance(q, dict)]
+
+
+DETAILS_CHARS = 600
+
+
+def _choices(ctx, q, problem):
+    """Numbered choices. The questions about the project folder already have theirs in the text."""
+    options = [str(c).replace('\n', ' ')[:300] for c in q.get('alternatives') or []]
+    if q.get('technical'):
+        lines = [f'{n}. {c}' for n, c in enumerate(options, 1)]
+    else:
+        lines = [f'- {c}' for c in options if c.strip() and c not in problem][:10]
+    if lines:
+        ctx.write('   Choices:')
+        for line in lines:
+            ctx.write('   ' + line)
 
 
 def _when(value, ctx):
@@ -711,15 +729,19 @@ def cmd_questions(a, ctx):
         ctx.write(f"{q.get('id')}  {about}  (asked {_when(q.get('created'), ctx)})", 'QUESTION')
         problem = str(q.get('problem') or '')[:800]
         ctx.write('   ' + problem.replace('\n', '\n   '))
-        # Le scelte già scritte nel testo della domanda non si ripetono.
-        choices = [str(c)[:300] for c in (q.get('alternatives') or []) if str(c).strip() and str(c) not in problem]
-        if choices:
-            ctx.write('   Choices:')
-            for choice in choices[:10]:
-                ctx.write('   - ' + choice.replace('\n', ' '))
+        _choices(ctx, q, problem)
         if q.get('recommendation'):
             ctx.write('   Suggested answer: ' + str(q['recommendation'])[:400])
-        ctx.write(f'   Answer with: ork answer {q.get("id")} "your answer"')
+        if not q.get('technical'):
+            ctx.write(f'   Answer with: ork answer {q.get("id")} "your answer"')
+            continue
+        ctx.write(f'   Answer with: ork answer {q.get("id")} 1   (the number of your choice'
+                  + (')' if q.get('kind') in ONLY_CHOICES else ', or your own words in quotes)'))
+        details = str(q.get('context') or '')
+        if details:
+            if len(details) > DETAILS_CHARS:
+                details = details[:DETAILS_CHARS] + '... (all of it: ork menu, choice 4)'
+            ctx.write('   ' + details.replace('\n', '\n      '))
     if approvals:
         _show_approvals(ctx, approvals)
     return 0
@@ -744,6 +766,14 @@ def cmd_answer(a, ctx):
         raise Stop(f'Question {a.question} was not found. See the open questions with: ork questions', 1)
     if match[0].get('status') != 'open':
         raise Stop(f'Question {a.question} was already answered or closed.', 1)
+    try:
+        # Checked here too: a stopped engine reads the answer later, when nobody sees a refusal.
+        chosen, _ = resolve(match[0], text)
+    except ValueError as ex:
+        raise Stop(f'{ex} See the choices with: ork questions') from ex
+    if chosen != text:
+        ctx.write(f'Your choice: {chosen}')
+        text = chosen
     return request(ctx, instance, 'answer', {'question': a.question, 'text': text, 'lift_quarantine': False}, None,
                    'Your answer was saved.', 'Your answer was saved. It will be used when Orchestrator starts.')
 
@@ -899,9 +929,15 @@ def cmd_status(a, ctx):
         if s['status'] in ('WAITING_QUOTA', 'WAITING_RATE_LIMIT', 'TEMPORARILY_UNAVAILABLE'):
             text = 'subscription limit reached' if s['status'] == 'WAITING_QUOTA' else 'temporarily unavailable'
             when = s.get('next_attempt') or s.get('until')
-            problems.append((f'AI {sid}: {text}.' + (f' Next attempt at {_when(when, ctx)}.' if when else ''), 'WARN'))
+            name = f'AI {sid}'
+            if sid.startswith('network:'):
+                name, text = f'Online copy of the project "{sid[8:]}"', 'cannot be reached'
+            problems.append((f'{name}: {text}.' + (f' Next attempt at {_when(when, ctx)}.' if when else ''), 'WARN'))
         else:
-            problems.append((f'AI {sid}: needs your attention. See: ork questions', 'ERROR'))
+            cause = re.search(r': (auth|credit|missing) \(', str(s.get('reason') or ''))
+            text = {'auth': 'not signed in', 'credit': 'its credit or subscription has ended',
+                    'missing': 'its program was not found'}.get(cause.group(1) if cause else '', 'needs your attention')
+            problems.append((f'AI {sid}: {text}. See: ork questions', 'ERROR'))
     if len(problems) > room:
         rest = problems[room - 1:]
         attention = any(level == 'ERROR' for _, level in rest)
