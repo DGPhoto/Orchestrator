@@ -77,6 +77,12 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   comunque il motore (D15 solo review, ruoli aggiuntivi, controlli di validazione non di codice) vanno trattate a
   parte.
 
+- **D19.** D15 (modalità solo validazione e review) **resta nella 4.0 rc2**, come unica eccezione al motore invariato di
+  D18. Primo passo, come proposto in `12__chatgpt__response.md`: acquisizione esplicita da un ramo Git indicato nel
+  piano (si integra solo lo SHA acquisito anche se il ramo avanza); niente scrittura sul ramo sorgente; con difetti si
+  attende una nuova consegna; la sorveglianza continua del ramo viene dopo. Il terzo ruolo come passo separato è
+  rinviato a quando servirà.
+
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
 - **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
