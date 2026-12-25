@@ -77,7 +77,8 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
 
 - **D13.** Marker **online/offline** per ogni macchina: se non risponde per un po' il task è revoked e la macchina
   passa offline; quando torna a rispondere torna online. Il file di heartbeat contiene la data e ora attuali della
-  macchina con il fuso orario. Note in `10__claude__response.md`.
+  macchina con il fuso orario; conta solo il momento del commit di heartbeat (nessun controllo dello
+  sfasamento dell'orologio). Note in `10__claude__response.md`.
 
 ### Sequenza 4.1 aggiornata
 
