@@ -75,6 +75,10 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   dopo **3 heartbeat** mancati il motore pubblica **revoked** e riassegna il task. Note di realizzazione in
   `10__claude__response.md`.
 
+- **D13.** Marker **online/offline** per ogni macchina: se non risponde per un po' il task è revoked e la macchina
+  passa offline; quando torna a rispondere torna online. Il file di heartbeat contiene la data e ora attuali della
+  macchina con il fuso orario. Note in `10__claude__response.md`.
+
 ### Sequenza 4.1 aggiornata
 
 - **A — aggiornamento sicuro e misura:** R19 con le garanzie di D6, R17 (prove native, necessarie per R19), R05,

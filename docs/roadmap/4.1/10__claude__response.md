@@ -30,3 +30,23 @@ recupero.
   occupata la macchina rilegge solo al momento dell'heartbeat.
 - **Valori iniziali da provare:** presa in carico entro 2–3 minuti; heartbeat ogni 5 minuti; revoca dopo 3 mancati
   (15 minuti). Restano valide le altre parti di 09: repository privato separato, solo dati strutturati, 32 commit.
+
+## Aggiunta: stato online/offline e contenuto dell'heartbeat (decisione D13)
+
+**Decisione dell'operatore.** Ogni macchina ha un marker **online/offline**. Se non risponde per un po', il suo task
+diventa revoked e la macchina offline; quando torna a rispondere, torna online. Il file di heartbeat contiene solo
+la data e ora attuali della macchina, con il fuso orario (per esempio `2026-12-25T01:20:00+01:00`).
+
+**Note di realizzazione (Claude).**
+- **Chi scrive lo stato.** Lo scrive il motore, nel ramo `dispatch/<macchina>` (un solo scrittore per ramo); la
+  macchina scrive solo il proprio heartbeat e i propri task.
+- **Passaggi.** online → offline dopo 3 heartbeat mancati, con revoca del task in corso nello stesso aggiornamento.
+  offline → online al primo heartbeat nuovo; prima di ricevere un'offerta la macchina rilegge i propri task, trova
+  quelli revoked, interrompe eventuali processi rimasti e li chiude.
+- **L'heartbeat con data e ora funziona** perché il contenuto cambia a ogni scrittura, quindi c'è sempre un commit.
+  Il fuso orario è utile per leggerlo e per i log. L'età dell'heartbeat la misura comunque il motore con il proprio
+  orologio, dal momento in cui vede il commit nuovo, perché l'orologio della macchina remota può essere sbagliato.
+- **Orologio sbagliato.** Il motore confronta l'ora dell'heartbeat con la propria e, se la differenza supera qualche
+  minuto, mostra un avviso ("orologio della macchina sfasato di N minuti"), senza cambiare lo stato online/offline.
+- **Dashboard (R08).** Per ogni macchina: online/offline, ultimo heartbeat (ora della macchina e età misurata dal
+  motore), task in corso, eventuale sfasamento dell'orologio.
