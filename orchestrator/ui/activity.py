@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 _ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 
 STARTED = 'Orchestrator started.'  # also marks in activity.log where the last start begins (ork status)
+NOTIFIED = 'Notification recorded.'  # says nothing to a person: ork log and its window leave it out (V48)
 SEE_QUESTIONS = 'See the questions with: ork questions, or the menu, option 4.'
 
 # None preserves the severity of events emitted at different levels.
@@ -40,7 +41,7 @@ CATALOG = {
     'migration_done': ('OK', 'The transfer is complete.'),
     'network_retry': ('WARN', 'Network problem. Will try again.'),
     'no_change': ('WARN', 'No usable changes were made. Will try again.'),
-    'notify': ('INFO', 'Notification recorded.'),
+    'notify': ('INFO', NOTIFIED),
     'notify_failed': ('WARN', 'A notification could not be sent.'),
     'operator_command': (None, 'Your request was carried out.'),
     'plan_complete': ('OK', 'All planned work is complete.'),
@@ -140,6 +141,53 @@ AGENT_FAILURES = {
 }
 
 
+REFUSED = re.compile(r'(?s)rifiutato(?: \(non autorizzato\))? \((.*)\)$')  # reason in the engine's message
+
+
+def refused_text(message):
+    """A refused request with its reason: a request read at the start has no window waiting for it (V48)."""
+    from .commands import TECHNICAL_LOG, refusal  # here: commands imports this module
+    reason = REFUSED.search(str(message or ''))
+    return 'Your request was refused. ' + (f'Reason: {refusal(reason.group(1))}' if reason else TECHNICAL_LOG)
+
+
+CHECK_LINES = 3      # last lines of a failed check shown in the log window
+LINE_CHARS = 160
+COMMAND_CHARS = 100
+
+
+def useful_lines(text, count=CHECK_LINES):
+    """The last lines of the output of a check that say something."""
+    lines = [' '.join(x.split()) for x in str(text or '').splitlines()]
+    lines = [x for x in lines if x not in ('[stderr]', '[timeout]') and any(c.isalnum() for c in x)]
+    return [x if len(x) <= LINE_CHARS else x[:LINE_CHARS - 3] + '...' for x in lines[-count:]]
+
+
+def check_reason(command, code, output=''):
+    """Why a check failed, in plain English. ``command``: words separated by spaces. The test programs of Python
+    end with code 5 when they find no tests."""
+    if str(output or '').rstrip().endswith('[timeout]'):
+        return 'it did not finish in time'
+    if code == 5 and re.search(r'\b(unittest|pytest)\b', command):
+        return 'no tests were found (exit code 5)'
+    return f'exit code {code}'
+
+
+def short_command(command):
+    """A command in one line that is not too long."""
+    first, _, more = command.strip().partition('\n')
+    return (first if len(first) <= COMMAND_CHARS else first[:COMMAND_CHARS - 3] + '...') + (' ...' if more else '')
+
+
+def failed_check(check):
+    """The line about failed checks: which command, how it ended, its last useful lines (V48)."""
+    command = str(check.get('command') or '')
+    text = (f'Checks failed: {check_reason(command, check.get("exit"), check.get("tail"))}. '
+            f'Command: "{short_command(command)}".')
+    lines = useful_lines(check.get('tail'))
+    return text + (' Last lines: ' + ' | '.join(lines) if lines else '')
+
+
 CHOICES_CHARS = 400  # longest list of choices in one line of the log window
 
 
@@ -218,7 +266,9 @@ def describe(record, tz=None):
             phrase = f'The AI could not finish this step: {cause}. It will try again.'
     elif event == 'operator_command':
         phrase = REQUESTS.get(data.get('cmd'), phrase) if level == 'INFO' \
-            else 'Your request was refused. The reason is in the window where you gave it.'
+            else refused_text(record.get('message'))
+    elif event == 'validation_failed' and isinstance(data.get('check'), dict):
+        phrase = failed_check(data['check'])
     elif event == 'storage_imported':
         count = re.match(r'(\d+) files? of ', str(record.get('message') or ''))
         if count:

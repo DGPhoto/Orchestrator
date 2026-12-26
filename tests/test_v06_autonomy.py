@@ -257,7 +257,7 @@ class MenuAndCommands(V03Case):
         self.install(plan)
         self.assertEqual(self.ork('questions'), 0)
         self.assertIn('approval(s) waiting for you', self.text)
-        self.assertIn(f"START  Task {plan['tasks'][0]['id']}", self.text)
+        self.assertIn(f"Approval for task {plan['tasks'][0]['id']}", self.text)
         self.assertIn('Give it with: ork menu, then choice 4', self.text)
 
     def test_questions_command_without_level_is_unchanged(self):

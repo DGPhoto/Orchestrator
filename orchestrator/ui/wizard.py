@@ -14,7 +14,7 @@ The wizard asks, in this order, with a default and a one-line explanation for ea
      always two separate assistants, even when they use the same program;
   4. how many coders work at the same time (1-3);
   5. the autonomy level (``autonomy`` in project.json);
-  6. the automatic check run on every change.
+  6. the automatic check run on every change. It is tried once on a copy of the files (V48).
 Nothing is written, created online or published before the final confirmation. Files of the person
 go online only after their own confirmation, given with the exact folder, address and list of files
 in view. Every check is repeated just before the action it protects, because the computer can change
@@ -33,14 +33,18 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 from ..core.config import ConfigError, ProjectConfig
 from ..core.plan import AUTONOMY_LEVELS, DEFAULT_AUTONOMY
+from ..core.procs import cmd_command
 from ..core.storage import ENGINE_IDENTITY, folder_name, scan
+from ..core.util import OrchestratorError
 from . import commands, gitobjects, home, project_files
+from .activity import check_reason, useful_lines
 from .commands import GIT_FIX, GIT_FIX_DEFAULT, Stop, engine_state, one_line, others_running, project_name
 from .project_files import LinkFound, inside, plain_error, shown_names, typed_path
 
@@ -59,6 +63,7 @@ GITHUB_LATER = ('To move to GitHub later: run ork new-project again, choose GitH
 MAX_CODERS = 3
 DEFAULT_BRANCH = 'main'
 CHECK_NAME = 'checks'
+TRY_CHECK_SECONDS = 120         # the check is tried once in the wizard, no longer than this
 TEMPLATES = {'coder': 'templates/coder.md', 'reviewer': 'templates/reviewer.md'}
 STORAGE_TEXT = {
     'github': 'GitHub (recommended): a private online copy of your project, with its whole history.',
@@ -518,6 +523,44 @@ def suggest_check(folder, python):
     return CHECK_NAME, [python, '-c', SYNTAX_CHECK], 'only a very basic check, that Python files have no syntax errors'
 
 
+def try_check(ctx, command, files):
+    """Run the check once, as the engine will: on a copy of the project files, never in the folder of the person.
+    ``files``: that folder, or None for a project that starts empty. Returns (result, reason, last lines), where
+    result is 'passed', 'failed', 'slow' (not finished in TRY_CHECK_SECONDS) or 'missing' (cannot be started)."""
+    program = command[0]
+    if not Path(program).is_absolute():
+        program = ctx.which(program)
+        if not program:
+            return 'missing', f'the program "{command[0]}" was not found on this computer', []
+    argv = [program, *command[1:]]
+    if os.name == 'nt' and Path(program).suffix.lower() in ('.cmd', '.bat'):
+        try:
+            argv = cmd_command(argv).raw_line()
+        except OrchestratorError as ex:
+            return 'missing', one_line(ex).rstrip('.'), []
+    with tempfile.TemporaryDirectory(prefix='ork-check-', ignore_cleanup_errors=True) as tmp:
+        copy = Path(tmp) / 'project'
+        copy.mkdir()
+        for rel in scan(files) if files is not None else ():
+            (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(Path(files) / rel, copy / rel)
+        env = {**{k: v for k, v in ctx.env.items() if not k.upper().startswith('ORCH_')},
+               'GIT_TERMINAL_PROMPT': '0', 'CI': '1', 'NO_COLOR': '1'}  # as for the checks of the engine
+        output = Path(tmp) / 'output.txt'
+        try:
+            with open(output, 'wb') as out:  # a file: a program left running cannot hold the wizard
+                code = ctx.run(argv, cwd=str(copy), env=env, stdin=subprocess.DEVNULL, stdout=out,
+                               stderr=subprocess.STDOUT, timeout=TRY_CHECK_SECONDS).returncode
+        except subprocess.TimeoutExpired:
+            return 'slow', f'it did not finish in {TRY_CHECK_SECONDS} seconds', []
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return 'missing', f'the program "{command[0]}" could not be started', []
+        if code == 0:
+            return 'passed', '', []
+        text = output.read_text(encoding='utf-8', errors='replace')
+        return 'failed', check_reason(' '.join(command), code), useful_lines(text)
+
+
 READ_STDIN = 'Read the instructions on standard input.'
 # {program: (command of the coder, command of the reviewer)}. The coder changes files only in the folder
 # it works in; the reviewer changes nothing (V28, V4UX-18).
@@ -643,6 +686,7 @@ class Wizard:
         self.manifest = None
         self.sign_in_offered = False
         self.online = ''  # what already exists online if the creation stops halfway
+        self.told = False           # Ctrl+C: what exists was already said, or the project was created
 
     def opt(self, name):
         return getattr(self.a, name, None)
@@ -1251,15 +1295,57 @@ class Wizard:
                 self.say('   No tests were found in this project. The suggested check only looks for typing mistakes in '
                          'Python files: it does not tell you that the program works, and it always passes when there '
                          'are no Python files. If you have a better command, type it now; you can also change it later.')
-            choice = self.choose('Which check should run?',
-                                 [('suggested', f'Suggested: {what}'), ('own', 'My own command')], 'suggested')
-            while choice == 'own':
-                own = self.split(self.io.read('Type the command (for example: python -m pytest): '))
-                if own:
-                    name, command, what = CHECK_NAME, own, ' '.join(own)
+            suggested = (name, command, what)
+            while True:
+                name, command, what = suggested
+                choice = self.choose('Which check should run?',
+                                     [('suggested', f'Suggested: {what}'), ('own', 'My own command')], 'suggested')
+                while choice == 'own':
+                    own = self.split(self.io.read('Type the command (for example: python -m pytest): '))
+                    if own:
+                        name, command, what = CHECK_NAME, own, ' '.join(own)
+                        break
+                    self.say('The command cannot be empty, and every quote must be closed.', 'ERROR')
+                if self.check_works(command) or self.choose(
+                        'What do you want to do?',
+                        [('change', 'Choose another check'),
+                         ('keep', 'Keep this one: I know why it fails, and the first task will correct it')],
+                        'change') == 'keep':
                     break
-                self.say('The command cannot be empty, and every quote must be closed.', 'ERROR')
+        if self.scripted:
+            self.check_works(command)
         self.answers.update(check_name=name, check=command, check_text=what)
+
+    def check_works(self, command):
+        """Try the check once and explain the result (V48). False if every task would be refused as it is now.
+        A program that is not installed yet is not a wrong choice: it only gives a warning."""
+        if self.answers.get('storage') == 'github' and not self.answers.get('empty'):
+            self.say('The files of this project are online, so the check was not tried now. If it fails on the first '
+                     'task, the activity log tells why.')
+            return True
+        self.say('Trying the check once, on a copy of your files...')
+        try:
+            result, reason, lines = try_check(self.ctx, command, self.answers.get('files'))
+        except OSError as ex:
+            self.say(f'The check could not be tried now: {plain_error(ex)}.', 'WARN')
+            return True
+        if result == 'passed':
+            self.say('The check works.', 'OK')
+            return True
+        if result == 'slow':
+            self.say(f'The check is slow: {reason}, so its result is not known. During the work it has more time.', 'WARN')
+            return True
+        if result == 'missing':
+            self.say(f'The check cannot run now: {reason}. Install the program before you start: until then every task '
+                     'stops at the check.', 'WARN')
+            return True
+        self.say(f'The check does not pass now: {reason}.', 'WARN')
+        for line in lines:
+            self.say(f'   {line}')
+        self.say('A task is finished only when the check passes. '
+                 + ('Until there is at least one test, this command always fails.' if 'no tests' in reason
+                    else 'As it is now, every task would be sent back to the AI.'))
+        return False
 
     def split(self, text):
         try:
@@ -1320,6 +1406,7 @@ class Wizard:
             if isinstance(ex, KeyboardInterrupt) and (self.online or not restored or kept):
                 self.say('')
                 self.say(' '.join(notes), 'WARN')
+                self.told = True
             raise
         return self.finished(dest)
 
@@ -1434,6 +1521,7 @@ class Wizard:
 
     def finished(self, dest):
         """Everything after the creation. Whatever happens here, the project was created."""
+        self.told = True
         ans = self.answers
         others = others_running(ans['instance'], self.ctx)  # before the previous default project is forgotten
         if self.replace:
@@ -1476,8 +1564,14 @@ class Wizard:
 
 
 def cmd_new_project(a, ctx):
+    wizard = Wizard(a, ctx)
     try:
-        return Wizard(a, ctx).run()
+        return wizard.run()
+    except KeyboardInterrupt:
+        if not wizard.told:  # as promised at the beginning (V48)
+            ctx.write('')
+            ctx.write('Nothing was created.')
+        raise
     except EOFError:  # closed window or end of a script, before the final confirmation
         ctx.write('')
         ctx.write('No more answers were given. Nothing was created.', 'WARN')

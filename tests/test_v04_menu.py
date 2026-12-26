@@ -399,7 +399,7 @@ class NewTask(MenuCase):
         self.assertEqual(self.session('6', *self.ANSWERS, 'y', '0'), 0)
         self.check_new_task(self.plan_on_disk())
         self.assertIn('Task T02 was added to the plan. It will be approved when you start', self.text)
-        self.assertIn('May change: reports/monthly, reports/monthly/*', self.text)
+        self.assertIn('May change: reports/monthly, src/print.py\n', self.text)
         self.assertFalse((self.instance / 'control' / 'inbox').exists())
 
     def test_with_an_installed_plan_a_plan_revision_is_applied(self):

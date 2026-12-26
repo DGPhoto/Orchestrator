@@ -33,7 +33,7 @@ from ..core.questions import ONLY_CHOICES, resolve, upgrade
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
 from . import doctor, home, platform_open
-from .activity import STARTED, local_time
+from .activity import NOTIFIED, STARTED, local_time
 from .term import colorize
 
 LAUNCHER_RECORD = 'launcher.json'      # state/launcher.json: PID of the last background start
@@ -295,10 +295,10 @@ def settings_problem(ex):
         return (f'Some settings in {SETTINGS_FILE} have the wrong kind of value (for example null or a '
                 'list where a group of settings between { and } is expected).')
     if isinstance(ex, FileNotFoundError) or 'assente' in text:
-        return f'{name} is missing.'
+        return f'{name} are missing.'
     if isinstance(ex, OSError):
         return f'{name} could not be read: {computer_reason(ex)}.'
-    return (unreadable(f'{name} is not a valid settings', ex.__cause__ if isinstance(ex, ConfigError) else ex)
+    return (unreadable(f'{name} are not a valid settings', ex.__cause__ if isinstance(ex, ConfigError) else ex)
             or f'{name} have a problem.')
 
 
@@ -377,10 +377,64 @@ def active_identity(instance):
     return who if isinstance(who, str) and who else 'human'
 
 
-def identity(instance, group, live=False):
-    """Default identity for a request. With ``live`` (engine running) an unreadable or rejected
-    project.json does not block the request: the engine keeps its last valid settings, so the
-    identity comes from them and the engine checks the roles again before applying anything."""
+def missing_identity(cfg):
+    """True for a project of version 3 that names its people but not the one who gives the commands (V48)."""
+    governance = cfg.data['governance']
+    return 'default_human' not in governance and 'human' not in governance['humans']
+
+
+def choose_identity(ctx, instance, cfg, group):
+    """Find, propose and save ``governance.default_human`` for a project of version 3: without it every simple
+    command would stop. With one possible person it is that one; otherwise the person typing chooses."""
+    from .menu import Menu, interactive
+    people = list(cfg.data['governance']['humans'])
+
+    def able(who, field):
+        return any(cfg.human_has_role(who, role) for role in cfg.data['governance'][field])
+    names = ([w for w in people if able(w, 'operator_roles') and able(w, 'plan_approvers')]
+             or [w for w in people if able(w, group or 'operator_roles')])
+    if not names:
+        cfg.resolve_human(None, group)  # raises the usual explanation
+    ctx.write('This project comes from an earlier version and does not say which of its people gives the commands '
+              'on this computer.')
+    who = names[0]
+    if interactive(ctx):
+        io = Menu(argparse.Namespace(instance=str(instance)), ctx)
+        try:
+            if len(names) > 1:
+                who = io.ask_choice('Who are you?', [(w, w) for w in names], who)
+            elif not io.confirm(f'Use "{who}" from now on?', default=True):
+                raise Stop('Choose a name of the list "humans" in project.json and write it as "default_human", under '
+                           '"governance".', 1)
+        except EOFError:
+            raise Stop('No answer was given. Nothing was changed.', 1) from None
+    elif len(names) > 1:
+        raise Stop(f'Say who you are: type this command again in a terminal window and choose one of: '
+                   f'{", ".join(names)}. (Or write the name as "default_human", under "governance", in '
+                   f'{instance / "project.json"}.)', 1)
+    path = instance / 'project.json'
+    try:
+        # Read again: the file may have changed while the person was answering.
+        raw = json.loads(path.read_bytes().decode('utf-8-sig'))
+        raw['governance'].setdefault('default_human', who)
+        load_config(instance, json.dumps(raw).encode('utf-8')).resolve_human()  # the new file must be valid
+        write_json(path, raw)
+    except IdentityError as ex:
+        raise Stop(settings_problem(ex)) from ex
+    except OSError as ex:
+        raise Stop(f'Your name could not be saved in {path}: {computer_reason(ex)}.', 1) from ex
+    except (ConfigError, *STRUCTURE_ERRORS) as ex:
+        raise Stop(f'{settings_problem(ex)} Check your computer with: ork doctor') from ex
+    ctx.write(f'Saved: commands on this project are given as "{raw["governance"]["default_human"]}" (setting '
+              '"default_human" in project.json).', 'OK')
+
+
+def identity(instance, group, live=False, ctx=None):
+    """Default identity for a request. With ``ctx``, a project of version 3 without one gets it now (V48).
+
+    With ``live`` (engine running) an unreadable or rejected project.json does not block the request: the engine
+    keeps its last valid settings, so the identity comes from them and the engine checks the roles again before
+    applying anything."""
     try:
         cfg = load_config(instance)
     except (ConfigError, OSError, UnicodeError, *STRUCTURE_ERRORS) as ex:
@@ -389,6 +443,9 @@ def identity(instance, group, live=False):
             return active_identity(instance)
         raise Stop(f'{settings_problem(ex)} Check your computer with: ork doctor') from ex
     try:
+        if ctx is not None and missing_identity(cfg):
+            choose_identity(ctx, instance, cfg, group)
+            cfg = load_config(instance)
         return cfg.resolve_human(None, group)
     except IdentityError as ex:
         raise Stop(settings_problem(ex)) from ex
@@ -402,12 +459,13 @@ def request(ctx, instance, cmd, args, group, done, queued):
     """Send an operator request; wait briefly for the engine to apply it."""
     from .. import cli
     running = engine_state(instance, ctx) != 'stopped'
-    who = identity(instance, group, live=running)
+    who = identity(instance, group, live=running, ctx=ctx)
     rid = None
     try:
         rid = cli.post(instance, cmd, who, args)
         if not running:
             ctx.write(queued)
+            ctx.write('If it is refused then, the reason appears in the activity log: ork log')
             return 0
         end = ctx.now() + REQUEST_WAIT_SECONDS
         while ctx.now() < end:
@@ -589,7 +647,7 @@ def _start(a, ctx, launched):
             # A new project: nothing is wrong, one step is missing (V28, V4UX-06).
             ctx.write(f'{NO_TASKS} {ADD_TASK}', 'WARN')
             return 0
-        identity(instance, 'plan_approvers' if approve else 'operator_roles')
+        identity(instance, 'plan_approvers' if approve else 'operator_roles', ctx=ctx)
         problem = plan_problem(instance) if approve else None
         if problem:
             # The engine would only fail and retry: say why now, in plain English (V26, V4RC11-X05).
@@ -663,7 +721,7 @@ def cmd_stop(a, ctx):
         else:
             ctx.write('Orchestrator is not running.')
         return 0
-    rid =cli.post(instance, 'stop', identity(instance, 'operator_roles', live=True), {'now': a.now})
+    rid = cli.post(instance, 'stop', identity(instance, 'operator_roles', live=True, ctx=ctx), {'now': a.now})
     ctx.write('Stopping now. Unfinished work is kept for later.' if a.now
               else 'Stopping. Work in progress finishes first; this can take a while.')
     ctx.write('Waiting', end='')
@@ -735,13 +793,13 @@ def _when(value, ctx):
 
 
 def _show_approvals(ctx, approvals):
-    from .menu import STAGES
+    from .menu import STAGES, approval_name
     ctx.write('')
     ctx.write(f'{len(approvals)} approval(s) waiting for you:', 'QUESTION')
     for ap in approvals:
         title = f' "{ap["title"]}"' if ap.get('title') else ''
         ctx.write('')
-        ctx.write(f"{ap['id']}  Task {ap['task']}{title}", 'QUESTION')
+        ctx.write(f'{approval_name(ap)}{title}', 'QUESTION')
         ctx.write(f"   You are asked for {STAGES.get(ap['stage'], 'approval for the step ' + repr(ap['stage']))}.")
         ctx.write('   Give it with: ork menu, then choice 4')
 
@@ -781,6 +839,16 @@ def cmd_questions(a, ctx):
     return 0
 
 
+def find_question(items, typed):
+    """The question with the number typed. ``q-3``, ``Q3`` and ``3`` are Q-003 (V48)."""
+    exact = [q for q in items if q.get('id') == typed]
+    number = re.fullmatch(r'(?i)q?-?0*([0-9]{1,9})', typed.strip())
+    if exact or not number:
+        return exact[0] if exact else None
+    same = [q for q in items if re.fullmatch(f'Q-0*{number.group(1)}', str(q.get('id')))]
+    return same[0] if len(same) == 1 else None
+
+
 def cmd_answer(a, ctx):
     instance = find_instance(a, ctx)
     if a.file:
@@ -795,20 +863,20 @@ def cmd_answer(a, ctx):
         text = a.text
     if not text or not text.strip():
         raise Stop(f'Write the answer after the question number, for example: ork answer {a.question} "Yes, go ahead"')
-    match = [q for q in _questions(instance) if q.get('id') == a.question]
-    if not match:
+    question = find_question(_questions(instance), a.question)
+    if question is None:
         raise Stop(f'Question {a.question} was not found. See the open questions with: ork questions', 1)
-    if match[0].get('status') != 'open':
-        raise Stop(f'Question {a.question} was already answered or closed.', 1)
+    if question.get('status') != 'open':
+        raise Stop(f'Question {question["id"]} was already answered or closed.', 1)
     try:
         # Checked here too: a stopped engine reads the answer later, when nobody sees a refusal.
-        chosen, _ = resolve(match[0], text)
+        chosen, _ = resolve(question, text)
     except ValueError as ex:
         raise Stop(f'{ex} See the choices with: ork questions') from ex
     if chosen != text:
         ctx.write(f'Your choice: {chosen}')
         text = chosen
-    return request(ctx, instance, 'answer', {'question': a.question, 'text': text, 'lift_quarantine': False}, None,
+    return request(ctx, instance, 'answer', {'question': question['id'], 'text': text, 'lift_quarantine': False}, None,
                    'Your answer was saved.', 'Your answer was saved. It will be used when Orchestrator starts.')
 
 
@@ -819,8 +887,14 @@ def _level(line):
     return parts[3] if len(parts) > 3 and parts[3] in LEVEL_NAMES else None
 
 
+def _noise(line):
+    """A line that means nothing to a person (V48)."""
+    return line.split(None, 4)[4:] == [NOTIFIED]
+
+
 def _show(ctx, line):
-    ctx.write(line, _level(line))
+    if not _noise(line):
+        ctx.write(line, _level(line))
 
 
 def cmd_log(a, ctx):
@@ -840,7 +914,8 @@ def cmd_log(a, ctx):
                 for line in lines_backwards(f, position):
                     if len(lines) >= a.lines:
                         break
-                    lines.append(line)
+                    if not _noise(line):
+                        lines.append(line)
         except FileNotFoundError:
             ctx.write('No activity yet.')
         for line in reversed(lines):
@@ -900,12 +975,23 @@ def lines_backwards(f, end, block=65536):
 
 def last_error(instance):
     """Most recent ERROR line of the activity log since the last start (searched from the end), or None:
-    an error from before the last start is over (V28, V4UX-12)."""
+    an error from before the last start is over (V28, V4UX-12), and so is the error of a task that is now
+    finished (V48)."""
     path = instance / 'logs' / 'activity.log'
+    finished = {}
+
+    def over(line):
+        task = re.match(r'Task ([A-Za-z0-9][\w.-]*) ', (line.split(None, 4)[4:] or [''])[0])
+        if not task:
+            return False
+        tid = task.group(1)
+        if tid not in finished:
+            finished[tid] = _read(instance / 'state' / 'tasks' / f'{tid}.json', {}).get('status') == 'DONE'
+        return finished[tid]
     try:
         with open(path, 'rb') as f:
             for line in lines_backwards(f, os.fstat(f.fileno()).st_size):
-                if _level(line) == 'ERROR':
+                if _level(line) == 'ERROR' and not over(line):
                     return line
                 if _level(line) == 'INFO' and line.split(None, 4)[4:] == [STARTED]:
                     return None
@@ -928,12 +1014,36 @@ def disk_problem(ctx, instance, svc, state):
     return low_text(free, minimum) if minimum and free is not None and free < minimum else None
 
 
+def ended_suddenly(ctx, instance, state):
+    """Why the first line says more than "stopped", or None (V48). The engine removes RUNNING.lock whenever it ends
+    by itself: the file without a running engine means a crash, a killed program or a computer turned off."""
+    if state != 'stopped' or not (instance / 'RUNNING.lock').exists() or engine_state(instance, ctx) != 'stopped':
+        return None  # looked at again: an engine that starts now has just written the file
+    epoch = _read(instance / 'state' / 'heartbeat.json', {}).get('epoch')
+    when = f' Last sign of activity: {_when(epoch, ctx)}.' if type(epoch) in (int, float) else ''
+    return ('it did not stop normally (for example the computer was turned off, or the program was closed).' + when
+            + ' The saved work is kept.')
+
+
+def approvals_line(approvals):
+    """What the person has to do about the approvals that are waiting (V48)."""
+    from .menu import STAGES
+    ap = approvals[0]
+    if len(approvals) > 1:
+        what = f'{len(approvals)} approvals are waiting for you'
+    else:
+        what = (f"1 approval is waiting for you, task {ap['task']}: "
+                + STAGES.get(ap['stage'], f'approval for the step "{ap["stage"]}"'))
+    return f'To do: {what}. Give {"it" if len(approvals) == 1 else "them"} with: ork menu, then choice 4'
+
+
 def cmd_status(a, ctx):
     instance = find_instance(a, ctx)
     svc = _read(instance / 'state' / 'service.json', {})
     state = engine_state(instance, ctx)
     problem = disk_problem(ctx, instance, svc, state)
     disk = f'. {problem}' if problem else ''
+    sudden = ended_suddenly(ctx, instance, state)
     if state == 'running' and (svc.get('paused') or disk):
         ctx.write('Orchestrator: running, work is paused'
                   + (' (continue with: ork resume)' if svc.get('paused') else '') + disk, 'WARN')
@@ -941,6 +1051,9 @@ def cmd_status(a, ctx):
         ctx.write('Orchestrator: running', 'OK')
     elif state == 'starting':
         ctx.write('Orchestrator: starting' + disk, 'WARN')
+    elif sudden:
+        ctx.write(f'Orchestrator: stopped, but {sudden} Continue with: ork start'
+                  + disk.replace(WHAT_TO_DO, 'Free some space before you start it.'), 'WARN')
     else:
         ctx.write('Orchestrator: stopped (start it with: ork start)'
                   + disk.replace(WHAT_TO_DO, 'Free some space before you start it.'), 'WARN' if disk else None)
@@ -966,8 +1079,13 @@ def cmd_status(a, ctx):
                   else f'Tasks: {ready} ready for the first start')
 
     waiting = [q for q in _questions(instance) if q.get('status') == 'open']
+    from .menu import waiting_for_you
+    approvals = waiting_for_you(instance)[0][1]  # without those already given and not read yet
     if waiting:
-        ctx.write(f'Questions: {len(waiting)} waiting for your answer. See them with: ork questions', 'QUESTION')
+        ctx.write(f'Questions: {len(waiting)} waiting for your answer. See them with: ork questions'
+                  + (f'. {approvals_line(approvals)}' if approvals else ''), 'QUESTION')
+    elif approvals:
+        ctx.write(approvals_line(approvals), 'QUESTION')
     else:
         ctx.write('Questions: none')
 
@@ -1002,7 +1120,8 @@ def cmd_status(a, ctx):
     if not problems:
         ctx.write('AI limits: none reached')
 
-    error = last_error(instance) or (problem and 'not enough free space on the disk, see the first line')
+    error = (last_error(instance) or (problem and 'not enough free space on the disk, see the first line')
+             or (sudden and 'the last run ended suddenly, see the first line'))
     ctx.write(f'Last error: {error}' if error else 'Last error: none', 'ERROR' if error else None)
     if others:
         ctx.write(others_note(others), 'WARN')
@@ -1016,6 +1135,14 @@ GIT_FIX = {'win32': 'Install it with: winget install --id Git.Git -e (or from ht
 GIT_FIX_DEFAULT = 'Install it with your package manager, for example: sudo apt install git'
 AGENT_FIX = ('Install Claude Code (https://docs.claude.com/en/docs/claude-code) or Codex CLI '
              '(https://github.com/openai/codex), then sign in once.')
+# The program of one assistant (V48): the other program, installed alone, does not solve the problem.
+PROGRAM_FIX = {
+    'claude': 'Install Claude Code (https://docs.claude.com/en/docs/claude-code), then sign in once. Codex CLI alone '
+              'is not enough for this project.',
+    'codex': 'Install Codex CLI (https://github.com/openai/codex), then sign in once. Claude Code alone is not '
+             'enough for this project.',
+}
+PROGRAM_FIX_DEFAULT = 'Install that program, or correct the "command" of this assistant in {path}'
 
 
 def _writable(path):
@@ -1101,6 +1228,8 @@ def doctor_checks(ctx, instance=None, project_error=None):
             'Check the folder permissions, or ask the computer administrator.'
 
     if instance is None:
+        if git and ok:
+            yield from doctor.identity_checks(ctx, git)
         yield 'WARN', project_error or 'No project is selected.', 'Create a project with: ork new-project'
         return
     yield 'OK', f"Project: {project_name(instance)} (Orchestrator's files for it: {instance})", None
@@ -1119,6 +1248,9 @@ def doctor_checks(ctx, instance=None, project_error=None):
         yield from doctor.disk_checks(ctx, instance)
         return
     yield 'OK', 'Project settings are valid', None
+    # Only if an assistant does not have a name of its own ("git_identity") for the versions it saves (V48).
+    if git and ok and any(not agent.get('git_identity') for agent in cfg.agents.values()):
+        yield from doctor.identity_checks(ctx, git)
     yield from doctor.disk_checks(ctx, instance, cfg.data)
     problem = None if _read(instance / 'state' / 'service.json', {}).get('plan') else plan_problem(instance)
     if problem:
@@ -1129,7 +1261,8 @@ def doctor_checks(ctx, instance=None, project_error=None):
         command = agent.get('command') or []
         program = str(command[0]) if command else ''
         if program and not _available(ctx, program):
-            yield 'ERROR', f'The AI assistant "{aid}" needs the program "{program}", which was not found.', AGENT_FIX
+            yield 'ERROR', f'The AI assistant "{aid}" needs the program "{program}", which was not found.', \
+                PROGRAM_FIX.get(program) or PROGRAM_FIX_DEFAULT.format(path=instance / 'project.json')
     if (cfg.data.get('storage') or {}).get('mode', 'github') != 'github':
         return
     env = {**ctx.env, 'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never'}

@@ -23,6 +23,7 @@ from .procs import CommandNotFound, build_env, unique_dir
 from .questions import assistant
 from .state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, STEP_DEVELOP, STEP_INTEGRATE,
                     STEP_PUBLISH, STEP_REVIEW)
+from .storage import ENGINE_IDENTITY
 from .util import OrchestratorError, iso, safe_name, stamp, sha256_file, read_json, write_json, write_text_atomic
 from .validation import run_pre_steps, run_validation, validation_ok
 from .validation_progress import clear_progress, record_failure
@@ -41,6 +42,11 @@ SIGN_IN_TEXT = re.compile(LINE_START + r'(?:api error: 401\b|unexpected status 4
 NETWORK_TEXT = re.compile(LINE_START + r'(?:api error: connection error|(?:api error: )?unable to connect to api\b)')
 NOT_FOUND_TEXT = re.compile(r'(?i)(not found|not recognized|no such file)')
 NOT_FOUND_EXIT = (127, 9009)  # a launcher script whose program is missing (sh, cmd.exe)
+
+# git refuses a commit because it does not know who writes it (V48).
+WHO_ARE_YOU = re.compile(r'(?i)(identity unknown|tell me who you are|empty ident|auto-detect|invalid ident|'
+                         r'no (?:email|name) was given)')
+SET_IDENTITY = ('git config --global user.name "My Name"', 'git config --global user.email "my-computer"')
 
 
 def failure_kind(res):
@@ -456,10 +462,50 @@ class Pipeline:
         t.pop('coder_turn', None)
         return paths
 
-    def author_identity(self, t):
+    def author_identity(self, t, g, repo):
         """Git identity of who wrote the change: the roles may have changed since the work was done (V12)."""
         author = t.get('developed_by')
-        return self.cfg.agents[author if author in self.cfg.agents else self.cfg.role_agent('coder')].get('git_identity')
+        return self.commit_identity(author if author in self.cfg.agents else self.cfg.role_agent('coder'), g, repo)
+
+    def commit_identity(self, agent_id, g, repo):
+        """Who signs a commit (V48): the ``git_identity`` of the agent, else the person git knows on this computer
+        (None: git uses it by itself), else the engine. A name guessed by git from the computer is never used."""
+        identity = self.cfg.agents[agent_id].get('git_identity')
+        if identity:
+            return identity
+        known = all(g.rc(repo, '-c', 'user.useConfigOnly=true', 'var', name) == 0
+                    for name in ('GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'))
+        return None if known else ENGINE_IDENTITY
+
+    def undo_staging(self, t, repo, g):
+        """After a commit that git refused: nothing stays half saved, the files of the task are not touched.
+        False if the commit was made after all, or if the index cannot be cleaned now (V48)."""
+        journal = t.get('publish_journal')
+        try:
+            if not journal or g.sha(repo) != journal['prev']:
+                return False
+            g.unlock(repo)
+            g.run(repo, 'reset', '-q')
+        except (GitError, OSError):
+            return False  # the journal stays: the next attempt, or the answer to the question, tries again
+        t.pop('publish_journal')
+        return True
+
+    def commit_refused(self, tid, repo, ex):
+        """The question for a commit that git refused, with what to do in plain English (V48)."""
+        first, _, said = str(ex).partition('\n')
+        lines = [x.strip() for x in said.splitlines() if x.strip()]
+        if WHO_ARE_YOU.search(said):
+            why = 'git does not know your name and email address, or does not accept them.'
+            todo = ('open a new terminal window and type these two lines, with a name of your choice:\n'
+                    + '\n'.join(SET_IDENTITY) + '\nThen choose 1.')
+        else:
+            why = 'git said: ' + (lines[-1][:300] if lines else 'nothing.')
+            todo = 'check your computer with ork doctor, correct what it reports, then choose 1.'
+        return TaskBlocked('technical', f'The finished work of {tid} could not be saved as a new version: {why}\n'
+                           f'What to do: {todo}\nThe files are kept in {repo}. You do not have to change anything there.',
+                           {'context': first[:1000]}, topic='step_error',
+                           step='while its finished work was being saved')
 
     def fetch_base(self, repo, g, d, ib, rc, current):
         if rc.get('push', True):
@@ -476,7 +522,7 @@ class Pipeline:
         False if there is a conflict: the coder combines the two changes in the next step."""
         tid, ib = task['id'], task['integration_branch']
         self.fetch_base(repo, g, d, ib, self.repo_cfg(task), current)
-        ident = self.cfg.agents[self.cfg.role_agent('coder')].get('git_identity')
+        ident = self.commit_identity(self.cfg.role_agent('coder'), g, repo)
         pre = ['-c', f"user.name={ident['name']}", '-c', f"user.email={ident['email']}"] if ident else []
         # The settings of the computer must not change the form of the markers or reuse an old solution.
         pre += ['-c', 'merge.conflictStyle=merge', '-c', 'rerere.enabled=false']
@@ -607,7 +653,7 @@ class Pipeline:
             raise TaskBlocked('technical', 'Commit di merge diverso dai file verificati', topic='working_copy')
         trailer = self.repo_cfg(task).get('commit_trailer')
         message = [f"merge: {cj['branch']} in {tid}, both changes kept"] + ([trailer] if trailer else [])
-        cj['commit'] = g.commit_merge(repo, message, (cj['prev_head'], cj['merge_with']), self.author_identity(t))
+        cj['commit'] = g.commit_merge(repo, message, (cj['prev_head'], cj['merge_with']), self.author_identity(t, g, repo))
         window = self.cfg.data['develop']['report_window_chars']
         t['pending_coder_report'] = data['report'][-window:] if window > 0 else ''
         t.update(agent_status='DONE', mandate_changed=False)
@@ -1106,7 +1152,9 @@ class Pipeline:
             limit = vcfg.get('max_consecutive_failures', 3)
             self.ctx.log.warn('VALIDATOR', f"{tid}: validazione fallita ({failed['command']}); stagnazione {stagnant}/{limit}, fallimenti registrati {total} ({reason}). Log {failed.get('log')}",
                               task=tid, event='validation_failed', stagnation=stagnant,
-                              validation_failure_total=total, progress_reason=reason)
+                              validation_failure_total=total, progress_reason=reason,
+                              check={'name': failed.get('name'), 'command': str(failed['command'])[:500],
+                                     'exit': failed.get('exit'), 'tail': str(failed.get('tail') or '')[-1500:]})
             if stagnant >= limit:
                 progress = t['validation_progress']
                 if progress.get('diagnosis'):
@@ -1129,11 +1177,16 @@ class Pipeline:
         if paths:
             t['publish_journal'] = {'prev': t['expected_head'], 'paths': sorted(paths)}
             self.ctx.save_task(t)
-            g.run(repo, 'add', '--', *paths)
-            ident = self.author_identity(t)
-            msg = t.pop('summary', None) or f"{task.get('commit_prefix', 'feat')}: {task['id']} {task['title']}"[:200]
+            ident = self.author_identity(t, g, repo)
+            msg = t.get('summary') or f"{task.get('commit_prefix', 'feat')}: {task['id']} {task['title']}"[:200]
             trailer = self.repo_cfg(task).get('commit_trailer')
-            g.run(repo, 'commit', '-m', msg, *(['-m', trailer] if trailer else []), identity=ident)
+            try:
+                g.run(repo, 'add', '--', *paths)
+                g.run(repo, 'commit', '-m', msg, *(['-m', trailer] if trailer else []), identity=ident)
+            except GitError as ex:
+                self.undo_staging(t, repo, g)
+                raise self.commit_refused(tid, repo, ex) from ex
+            t.pop('summary', None)
             committed = sorted(g.diff_paths(repo, 'HEAD^', 'HEAD'))
             if committed != sorted(paths) or fingerprint(repo, paths) != before:
                 raise TaskBlocked('technical', 'Commit diverso dai file verificati', topic='working_copy')
@@ -1389,9 +1442,13 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if dest.exists():
             raise OrchestratorError('Report già presente; non sovrascrivo')
         dest.write_text(report, encoding='utf-8')
-        g.run(d, 'add', '--', rel.as_posix())
-        ident = self.cfg.agents[self.cfg.role_agent('reviewer')].get('git_identity')
-        g.run(d, 'commit', '-m', f'docs(review): gate {candidate[:12]}', identity=ident)
+        ident = self.commit_identity(self.cfg.role_agent('reviewer'), g, d)
+        try:
+            g.run(d, 'add', '--', rel.as_posix())
+            g.run(d, 'commit', '-m', f'docs(review): gate {candidate[:12]}', identity=ident)
+        except GitError:
+            g.restore(d, keep=())  # a report left half saved would stop all the next ones (V48)
+            raise
         if rc.get('push', True):
             self.promotion_guard(None)
             g.push(d, rb, [rb], rc.get('protected_branches', []))
@@ -1520,6 +1577,6 @@ def resume_checks(pipeline, task, t, keep_partial=True):
     perim = pipeline.perimeter(task)
     if any(not perim.allowed(x) or (repo / x).is_symlink() for x in g.diff_paths(repo, t['base'], t['expected_head'])):
         raise TaskBlocked('technical', 'Commit del task fuori perimetro', topic='out_of_scope')
-    if g.run(repo, 'diff', '--cached', '--name-only'):
-        raise TaskBlocked('technical', 'Index non pulito', topic='working_copy')
+    if g.run(repo, 'diff', '--cached', '--name-only') and not pipeline.undo_staging(t, repo, g):
+        raise TaskBlocked('technical', f'Index non pulito. Some files are half saved in this folder: {repo}', topic='working_copy')
     g.changed(repo, perim, prune=False)  # rifiuta file vietati, non scarta nulla

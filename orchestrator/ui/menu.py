@@ -15,11 +15,12 @@ import re
 import sys
 
 from ..core.config import ConfigError, load_config
-from ..core.plan import (AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autonomy_role, level_approvals, plan_hash,
-                         task_approvals, validate_plan)
+from ..core.plan import (AUTONOMY_IDS, AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autonomy_role, level_approvals,
+                         plan_hash, task_approvals, validate_plan)
 from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
 from . import commands
+from .activity import short_command
 from .commands import (Stop, _questions, _read, _when, computer_reason, engine_state, find_instance, identity,
                        one_line, others_running, plan_errors, project_name, settings_problem)
 
@@ -41,6 +42,18 @@ NEW_TASK_REASON = 'New task added from the menu'
 KEPT = {'github': 'GitHub (online)', 'gdrive': 'Google Drive', 'local': 'this computer'}
 WHOLE_PROJECT = '*'
 PATH_EXAMPLE = 'for example: src/ or docs/guide.md'
+
+
+def numbers_text(count):
+    """What to type to choose one of ``count`` things."""
+    return 'Type 1' if count == 1 else f'Type a number from 1 to {count}'
+
+
+def approval_name(ap):
+    """How an approval is called on the screen: a name written in the plan by a person is shown, the one the
+    engine gives to the approvals of the autonomy level says nothing to anybody (V48)."""
+    name = 'Approval' if ap['id'] == AUTONOMY_IDS.get(ap['stage']) else f"Approval {ap['id']}"
+    return f"{name} for task {ap['task']}"
 
 
 def pick(text, count):
@@ -198,12 +211,43 @@ def clean_paths(text):
     return out, None
 
 
+def shown_paths(patterns):
+    """The files of a task as the person typed them: without the ``path/*`` that ``clean_paths`` adds (V48)."""
+    if patterns == [WHOLE_PROJECT]:
+        return 'the whole project'
+    return ', '.join(p for p in patterns if not (p.endswith('/*') and p[:-2] in patterns))
+
+
 def next_task_id(plan):
     used = {str(t.get('id')).casefold() for t in plan.get('tasks') or [] if isinstance(t, dict)}
     n = len(used) + 1
     while f't{n:02d}' in used:
         n += 1
     return f'T{n:02d}'
+
+
+def assistant_name(cfg, aid):
+    """The program behind an assistant, by the name people know: "Claude (Claude Code)". The name used in
+    project.json is added when a person chose it (V48)."""
+    from .wizard import AGENTS
+    command = (cfg.agents.get(aid) or {}).get('command') or ['']
+    program = re.split(r'[\\/]', str(command[0]))[-1].lower()
+    program = re.sub(r'\.(exe|cmd|bat)$', '', program)
+    if program not in AGENTS:
+        return str(aid)
+    label = AGENTS[program]['label']
+    return label if aid in (program, f'{program}-coder', f'{program}-reviewer') else f'{label}, named "{aid}"'
+
+
+def check_text(step):
+    """An automatic check with the command it runs. The name is left out when it is the one of the wizard (V48)."""
+    from .wizard import CHECK_NAME, SYNTAX_CHECK
+    name, command = str(step.get('name') or CHECK_NAME), step.get('command') or []
+    if SYNTAX_CHECK in command:
+        shown = 'only that Python files have no syntax errors'
+    else:
+        shown = short_command(' '.join(map(str, command)) if isinstance(command, list) else str(command))
+    return shown if name == CHECK_NAME else f'{name} ({shown})'
 
 
 AUTONOMY_TEXT = {
@@ -263,13 +307,12 @@ class Menu:
         return text
 
     def confirm(self, prompt, default=False):
-        """With ``default`` True, Enter means yes and an unclear answer is asked again: what the person
-        typed so far is lost only by a clear no (V28, V4UX-10)."""
+        """Enter means ``default``. An unclear answer is never taken for a no: it is asked again (V28, V48)."""
         while True:
             answer = self.read(f'{prompt} Type y for yes, n for no [{"Y/n" if default else "n"}]: ').lower()
             if answer in ('y', 'yes') or (default and not answer):
                 return True
-            if not default or answer in ('n', 'no'):
+            if not answer or answer in ('n', 'no'):
                 self.say('Nothing was changed.')
                 return False
             self.say('Type y for yes or n for no.', 'ERROR')
@@ -378,11 +421,11 @@ class Menu:
         self.say(f"Name: {project.get('name') or project.get('id') or instance.name}")
         roles = cfg.data.get('roles') or {}
         if roles.get('coder'):
-            self.say(f"AI assistant that writes the code: {roles['coder']}")
+            self.say(f"AI assistant that writes the code: {assistant_name(cfg, roles['coder'])}")
         if roles.get('reviewer'):
-            self.say(f"AI assistant that checks the code: {roles['reviewer']}")
-        steps = [s.get('name') for s in cfg.data['validation']['steps'] if isinstance(s, dict)]
-        self.say('Automatic checks: ' + (', '.join(map(str, steps)) or 'none'))
+            self.say(f"AI assistant that checks the code: {assistant_name(cfg, roles['reviewer'])}")
+        steps = [check_text(s) for s in cfg.data['validation']['steps'] if isinstance(s, dict)]
+        self.say('Automatic checks: ' + ('; '.join(steps) or 'none'))
         storage = cfg.data.get('storage') or {}
         mode = storage.get('mode', 'github')
         self.say(f'Where the project is kept: {KEPT.get(mode, mode)}')
@@ -396,9 +439,13 @@ class Menu:
         self.say(f'Default project file: {self.ctx.settings}')
         self.say(f"To change the other settings, edit {instance / 'project.json'}. They apply after the current task; "
                  'the activity log says if one needs a restart.')
-        if self.read('Type 1 to change how much Orchestrator asks you, or press Enter to go back: ') == '1':
-            return self.change_autonomy(instance, level)
-        return 0
+        while True:
+            choice = self.read('Type 1 to change how much Orchestrator asks you, or press Enter to go back: ')
+            if not choice:
+                return 0
+            if choice == '1':
+                return self.change_autonomy(instance, level)
+            self.say(f'"{one_line(choice, 40)}" is not a choice here.', 'ERROR')
 
     def ask_autonomy(self, current):
         choices = [(lvl, f'{lvl}: {AUTONOMY_TEXT[lvl]}') for lvl in AUTONOMY_LEVELS]
@@ -443,7 +490,7 @@ class Menu:
             for q in sent_q:
                 self.say(f"Question {q.get('id')}: your answer was sent. Orchestrator reads it when it runs.")
             for ap in sent_ap:
-                self.say(f"Approval {ap['id']} for task {ap['task']}: sent. Orchestrator reads it when it runs.")
+                self.say(f"{approval_name(ap)}: sent. Orchestrator reads it when it runs.")
             if not questions and not approvals:
                 self.say('Nothing else is waiting for you.' if sent_q or sent_ap
                          else 'Nothing is waiting for you: no questions and no approvals.', 'OK')
@@ -462,7 +509,7 @@ class Menu:
                 return 0
             number = pick(choice, len(entries))
             if number is None:
-                self.say(f'"{one_line(choice, 40)}" is not in the list. Type a number from 1 to {len(entries)}.', 'ERROR')
+                self.say(f'"{one_line(choice, 40)}" is not in the list. {numbers_text(len(entries))}.', 'ERROR')
                 continue
             kind, item = entries[number - 1]
             if kind == 'question':
@@ -489,10 +536,18 @@ class Menu:
     def show_approval(self, n, ap):
         title = f' "{ap["title"]}"' if ap['title'] else ''
         what = STAGES.get(ap['stage'], f'approval for the step "{ap["stage"]}"')
-        self.say(f"{n}) Approval {ap['id']} for task {ap['task']}{title}", 'QUESTION')
+        self.say(f'{n}) {approval_name(ap)}{title}', 'QUESTION')
         self.say(f'   You are asked for {what}.', 'QUESTION')
-        if ap['role']:
-            self.say(f"   It must come from someone with the role \"{ap['role']}\".")
+        if ap['role'] and not self.may_approve(ap['role']):
+            self.say(f"   You cannot give it yourself: this project asks for a person with the role \"{ap['role']}\".")
+
+    def may_approve(self, role):
+        """False only if the person of this computer certainly does not have ``role``. Asks nothing."""
+        try:
+            cfg = load_config(self.project())
+            return cfg.human_has_role(cfg.resolve_human(None, None), role)
+        except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError):
+            return True  # not known: checked again when the approval is given
 
     def answer(self, q):
         options = [str(x) for x in q.get('alternatives') or []]
@@ -504,7 +559,8 @@ class Menu:
             if options and text.isdigit():
                 number = pick(text, len(options))
                 if number is None:
-                    self.say(f'There is no option {one_line(text, 40)}. Choose from 1 to {len(options)}, '
+                    self.say(f'There is no option {one_line(text, 40)}. Choose '
+                             f'{"1" if len(options) == 1 else f"from 1 to {len(options)}"}, '
                              'or write your answer in words.', 'ERROR')
                     continue
                 text = options[number - 1]
@@ -521,7 +577,7 @@ class Menu:
         if ap['role']:
             try:
                 cfg = load_config(instance)
-                who = identity(instance, None)
+                who = identity(instance, None, ctx=self.ctx)
                 allowed = cfg.human_has_role(who, ap['role'])
             except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError):
                 allowed = True  # the engine checks it again in any case
@@ -529,7 +585,7 @@ class Menu:
                 raise Stop(f"Your identity \"{who}\" does not have the role \"{ap['role']}\" needed for this "
                            f"approval. Ask someone with that role, or add the role to \"{who}\" under "
                            f"governance.humans in {instance / 'project.json'}.", 1)
-        if not self.confirm(f"Give {what} (task {ap['task']}, approval {ap['id']})?"):
+        if not self.confirm(f"Give {what} (task {ap['task']})?"):
             return 0
         check_approval(instance, ap)  # again: time passed while the person was reading
         return commands.request(
@@ -567,7 +623,7 @@ class Menu:
         except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
             raise Stop(f'The project settings have a problem. {settings_problem(ex)} '
                        'Check your computer with menu choice 9.') from ex
-        identity(instance, 'plan_approvers')  # clear message now, not after all the questions
+        identity(instance, 'plan_approvers', ctx=self.ctx)  # clear message now, not after all the questions
         check_ready_for_new_task(instance)
         installed, rev, sha = installed_plan(instance)
         disk_path = instance / 'plan.json'
@@ -639,14 +695,14 @@ class Menu:
         self.say(f'New task {task["id"]}: {title}')
         self.say(f'  What: {description}')
         self.say('  Done when: ' + '; '.join(criteria))
-        self.say('  May change: ' + ('the whole project' if paths == [WHOLE_PROJECT] else ', '.join(paths)))
+        self.say('  May change: ' + shown_paths(paths))
         self.say(f'  Urgency: {priority}')
         note = None if approvals else autonomy_note(cfg.data.get('autonomy'))
         if note:
             self.say('  ' + note)
         while True:
             given = plan_approvals(instance)[0]
-            names = ', '.join(f"{ap['id']} for task {ap['task']}" for ap in given)
+            names = ', '.join(approval_name(ap).removeprefix('Approval for ').removeprefix('Approval ') for ap in given)
             if given:
                 self.say('  Note: approvals count only for the plan they were given for. After this change you '
                          f'will be asked again for: {names}.', 'WARN')

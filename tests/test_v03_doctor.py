@@ -39,9 +39,12 @@ class Doctor(V03Case):
         self.assertIn('Everything needed is in place.', self.text)
         programs = [argv for argv, _ in self.run_calls]
         self.assertEqual(programs, [['/usr/bin/git', '--version'],
+                                    ['/usr/bin/git', '-c', 'user.useConfigOnly=true', 'var', 'GIT_AUTHOR_IDENT'],
+                                    ['/usr/bin/git', '-c', 'user.useConfigOnly=true', 'var', 'GIT_COMMITTER_IDENT'],
                                     ['/usr/bin/git', 'ls-remote', '--heads', 'https://github.com/example/app.git']])
-        self.assertEqual(self.run_calls[1][1]['env']['GIT_TERMINAL_PROMPT'], '0')
-        self.assertEqual(self.run_calls[1][1]['stdin'], subprocess.DEVNULL)
+        for _, options in self.run_calls[1:]:
+            self.assertEqual(options['env']['GIT_TERMINAL_PROMPT'], '0')
+            self.assertEqual(options['stdin'], subprocess.DEVNULL)
 
     def test_never_runs_ai_assistants(self):
         self.ork('doctor')

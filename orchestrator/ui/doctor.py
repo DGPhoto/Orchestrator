@@ -1,11 +1,40 @@
-"""Disk space part of ``ork doctor`` (V43): space used by the logs, and the offer to clean them.
+"""Parts of ``ork doctor``: the name git writes in the saved versions (V48), the space used by the logs and the
+offer to clean them (V43).
 
-``ctx`` is a ``commands.System``. The two functions are called by ``commands.cmd_doctor``.
+``ctx`` is a ``commands.System``.
 """
+import subprocess
+import tempfile
+
 from ..core import diskspace
+from ..core.pipeline import SET_IDENTITY
 from ..core.util import stamp
 
 RECENT_SECONDS = 3600           # younger logs can belong to a command that is still running
+
+
+def git_knows_person(ctx, git):
+    """True if git has a name and an email address for this person. The question is the one git asks itself
+    before a commit, without the values it could guess from the computer. Same rule as the engine."""
+    env = {**ctx.env, 'GIT_TERMINAL_PROMPT': '0'}
+    for name in ('GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'):
+        try:
+            out = ctx.run([git, '-c', 'user.useConfigOnly=true', 'var', name], capture_output=True, text=True,
+                          timeout=30, stdin=subprocess.DEVNULL, env=env, cwd=tempfile.gettempdir())
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return False
+        if out.returncode != 0:
+            return False
+    return True
+
+
+def identity_checks(ctx, git):
+    """Yield (level, message, fix) when git does not know who writes the versions."""
+    if not git_knows_person(ctx, git):
+        yield 'WARN', ('git does not know your name and email address. Until you set them, the saved versions of your '
+                       'projects are signed "Orchestrator".'), \
+            ('To use your own name, type these two commands (any name; the second value does not have to be a real '
+             'address): ' + '   and   '.join(SET_IDENTITY))
 
 
 def _files(n):
@@ -39,11 +68,16 @@ def offer_cleanup(ctx, instance):
     count, size = diskspace.usage(instance / 'logs' / 'git')
     if not count:
         return False
-    ctx.write(f'Clean the old logs of git commands ({diskspace.size_text(size)})? Logs that a question or a '
-              'message refers to are kept. Type y for yes, n for no [n]: ', end='')
-    if (ctx.stdin.readline() or '').strip().lower() not in ('y', 'yes'):
-        ctx.write('Nothing was changed.')
-        return False
+    while True:
+        ctx.write(f'Clean the old logs of git commands ({diskspace.size_text(size)})? Logs that a question or a '
+                  'message refers to are kept. Type y for yes, n for no [n]: ', end='')
+        answer = (ctx.stdin.readline() or '').strip().lower()
+        if answer in ('y', 'yes'):
+            break
+        if answer in ('', 'n', 'no'):
+            ctx.write('Nothing was changed.')
+            return False
+        ctx.write('Type y for yes or n for no.', 'ERROR')
     removed, freed = diskspace.clear_logs(instance, stamp(ctx.now() - RECENT_SECONDS))
     ctx.write(f'Removed {_files(removed)}: {diskspace.size_text(freed)} freed.', 'OK')
     return True

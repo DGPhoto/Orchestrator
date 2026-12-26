@@ -436,6 +436,12 @@ def project_folders(c, target):
     return unique
 
 
+def has_project(c, target):
+    """True if the person already has a project that this installation can know: nothing to ask about a
+    "first" one (V48). An empty or half-made folder is not a project."""
+    return any(os.path.isfile(str(folder / 'project.json')) for folder in project_places(c, target))
+
+
 def _same_folder(one, other):
     """Also through a link, or with capital letters that the disk does not tell apart (V47)."""
     try:
@@ -1679,7 +1685,9 @@ def after_install(s, target, manifest):
     s.say('')
     s.say('Orchestrator is installed in {}.'.format(target), 'OK')
     ork = 'ork' if manifest['path'] else '"{}"'.format(target / launcher_name(c))
-    if not s.opts.yes and s.confirm('Create your first project now?'):
+    if has_project(c, target):
+        s.say('Your projects are still there. To go on, type: {}'.format(ork))
+    elif not s.opts.yes and s.confirm('Create your first project now?'):
         c.executor.run(orch_command(c, 'new-project'), env=orch_env(s, target), cwd=str(target))
     else:
         s.say('When you are ready, create your first project with: {} new-project'.format(ork))
