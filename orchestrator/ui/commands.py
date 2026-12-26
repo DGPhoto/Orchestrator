@@ -584,13 +584,26 @@ def start_refusal(lines):
     return None
 
 
+def state_problem(instance):
+    """What to do if state/service.json is damaged, or None (also if it only cannot be read now) (V11)."""
+    try:
+        if isinstance(read_json(instance / 'state' / 'service.json', {}), dict):
+            return None
+    except OSError:
+        return None
+    except (ValueError, RecursionError):
+        pass
+    from supervisor_runtime.updates import message_damaged
+    return message_damaged()
+
+
 def start_problem(instance, approve, console):
-    """Operational diagnosis of a start that failed: settings, plan, then the engine's reason."""
+    """Operational diagnosis of a start that failed: settings, saved state, plan, then the engine's reason."""
     try:
         load_config(instance)
     except (ConfigError, OSError, UnicodeError, *STRUCTURE_ERRORS) as ex:
         return settings_problem(ex)
-    problem = plan_problem(instance) if approve else None
+    problem = state_problem(instance) or (plan_problem(instance) if approve else None)
     problem = problem or start_refusal(_tail(console, 20))
     if not problem and approve and not (instance / 'plan.json').exists():
         return f'{PLAN_FILE} is missing. {ADD_TASK}'

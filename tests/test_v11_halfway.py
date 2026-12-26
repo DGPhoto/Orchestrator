@@ -4,13 +4,16 @@ The parent never ends because of a line it cannot print, and never waits for an 
 Same world as test_v11_parent.py."""
 import contextlib
 import io
+import os
 import unittest
 from unittest.mock import patch
 
 from test_v11_trouble import NEW, OLD, Trouble  # noqa: I001  (sets up the test environment first)
 from orchestrator.core.recovery import recovery_denial
+from orchestrator.ui.commands import START_CONFIRM_SECONDS
+from supervisor_runtime import updates
 from supervisor_runtime.local import write
-from supervisor_runtime.parent import ProjectParent
+from supervisor_runtime.parent import ProjectParent, live_parent
 
 
 class FullDisk(io.StringIO):
@@ -198,6 +201,45 @@ class StoppedHalfway(Trouble):
         self.assertNotIn('--recover-only', self.engines['alpha'].command)
 
 
+class JournalWithWrongTypes(Trouble):
+    """X12, seen by the parent: it reads the journal by itself, before the updater puts it right."""
+    WRONG = ({'next_check': 'later'}, {'failed': 5}, {'phase': 'PENDING', 'pending': 'engine/4.0.0'},
+             {'phase': 'TRIAL', 'current': [1]}, {'phase': 'TRIAL', 'current': 'engine/4.0.0'},
+             {'phase': 'TRIAL', 'current': {'tag': [1], 'path': 1}, 'notify': True}, {'phase': [7]},
+             {'phase': 'ROLLBACK', 'previous': 3}, {'phase': 'PENDING', 'pending': {'tag': 1, 'path': 1}})
+
+    def wrong_journal(self, content):
+        write(self.root / updates.STATE_FILE, {'schema': 1, **content})
+
+    def test_the_engine_starts(self):
+        for n, wrong in enumerate(self.WRONG):
+            with self.subTest(wrong=wrong):
+                name = 'p%d' % n
+                self.wrong_journal(wrong)
+                self.start(name)
+                self.assertEqual(self.starts[-1], (name, OLD))
+                self.until(lambda: self.parents[name].phase == 'ACTIVE', 10)
+
+    def test_a_restart_with_a_journal_altered_meanwhile(self):
+        self.start('alpha')
+        self.turn(3)
+        for wrong in self.WRONG:
+            with self.subTest(wrong=wrong):
+                count = len(self.starts)
+                self.now += 700                 # not a short crash
+                self.engines['alpha'].end(1)
+                self.parents['alpha'].next_update = self.now + 10 ** 6  # the updater does not put it right first
+                self.wrong_journal(wrong)
+                self.until(lambda: len(self.starts) > count and self.parents['alpha'].phase == 'ACTIVE')
+
+    def test_the_file_of_a_parent(self):
+        self.start('alpha')
+        self.assertIsNotNone(live_parent(self.instance('alpha')))
+        write(self.instance('alpha') / 'manager' / 'parent.json',
+              {'phase': 'ACTIVE', 'pid': os.getpid(), 'engine': [1]})
+        self.assertIsNone(live_parent(self.instance('alpha')))
+
+
 class StateNotReadable(Trouble):
     """The engine ends with exit 2 while service.json cannot be read."""
 
@@ -213,22 +255,90 @@ class StateNotReadable(Trouble):
         self.engines['alpha'].end(2)
         self.turn(100)
         parent = self.parents['alpha']
+        return parent
+
+    def waits(self, parent):
         self.assertEqual((parent.phase, parent.result, len(self.starts)), ('BACKOFF', None, 1))
         self.assertEqual(self.log('alpha').count('cannot be read now'), 1, self.log('alpha'))
-        return parent
 
     def test_file_in_use_for_a_while(self):
         parent = self.unreadable(PermissionError(13, 'in use'))
+        self.waits(parent)
         self.wrong = False
         self.until(lambda: parent.phase == 'ACTIVE', 10)
 
     def test_damaged_file(self):
-        parent = self.unreadable(ValueError('damaged'))
-        self.wrong = False
-        self.until(lambda: parent.phase == 'ACTIVE', 10)
+        for error in (ValueError('damaged'), AttributeError('a list'), RecursionError()):
+            with self.subTest(error=error):
+                self.starts.clear()
+                parent = self.unreadable(error)
+                self.assertEqual((parent.result, len(self.starts)), (2, 1))
+                self.assertNotIn('by itself', self.log('alpha'))
+                self.assertEqual(self.log('alpha').count('is damaged'), 1, self.log('alpha'))
+                self.assertIn('run: ork start', self.log('alpha'))
+                (self.instance('alpha') / 'logs' / 'activity.log').unlink()
+
+    def damaged_after(self, code):
+        """The real rule of the engine on a file that is really damaged. Seconds until the parent ends."""
+        self.start('alpha')
+        self.turn(3)
+        parent = self.parents['alpha']
+        parent.denial = recovery_denial
+        self.engines['alpha'].end(code)
+        (self.instance('alpha') / 'state' / 'service.json').write_text('{', encoding='utf-8')
+        before = self.now
+        self.until(lambda: parent.result is not None, 20)
+        self.assertEqual((parent.result, len(self.starts)), (2, 1))
+        self.assertIn('is damaged', self.log('alpha'))
+        return self.now - before
+
+    def test_damaged_file_is_said_while_ork_start_waits(self):
+        self.assertLess(self.damaged_after(2), START_CONFIRM_SECONDS / 2)
+
+    def test_damaged_file_after_a_crash(self):
+        self.damaged_after(1)
+
+    def test_a_file_damaged_only_for_a_moment(self):
+        self.start('alpha')
+        self.turn(3)
+        looks = []
+
+        def denial(instance):
+            looks.append(1)
+            if len(looks) == 1:
+                raise ValueError('damaged')
+        self.parents['alpha'].denial = denial
+        self.engines['alpha'].end(2)
+        self.until(lambda: len(self.starts) == 2 and self.parents['alpha'].phase == 'ACTIVE', 20)
+
+    def test_a_stop_with_a_damaged_file(self):
+        self.start('alpha')
+        self.turn(3)
+        self.parents['alpha'].denial = recovery_denial
+        self.engines['alpha'].end(2)
+        (self.instance('alpha') / 'state' / 'service.json').write_text('[]', encoding='utf-8')
+        self.ask('alpha')
+        self.until(lambda: self.parents['alpha'].result is not None, 20)
+        self.assertEqual(self.parents['alpha'].result, 0)
+
+    def test_a_stop_not_readable_when_the_engine_ends_for_a_new_version(self):
+        self.start('alpha')
+        self.start('beta')
+        self.work = {'beta': ['b1']}
+        self.turn(3)
+        self.publish(NEW, 1)
+        parent = self.parents['alpha']
+        self.until(lambda: parent.phase == 'DRAIN')
+        self.engines['alpha'].end(0, stopped_by_operator=True)
+        with patch.object(parent, 'service', lambda: {}):
+            parent.step()
+        self.assertEqual(parent.phase, 'PARKED')
+        self.until(lambda: parent.result is not None, 5)
+        self.assertEqual((parent.result, [n for n, _ in self.starts].count('alpha')), (0, 1))
 
     def test_a_stop_is_obeyed(self):
         parent = self.unreadable(PermissionError(13, 'in use'))
+        self.waits(parent)
         self.ask('alpha')
         self.until(lambda: parent.result is not None, 5)
         self.assertEqual(parent.result, 0)

@@ -97,6 +97,12 @@ def message_unreadable():
             'Work will start again by itself as soon as it can be read.')
 
 
+def message_damaged():
+    return ('The saved state of this project (state/service.json) is damaged, so Orchestrator cannot work on it. '
+            'Put back a good copy of that file, for example from a backup, then run: ork start. '
+            'Do not delete the state folder; if you have no copy, ask for help with the technical log.')
+
+
 def message_rolled_back(version, previous, reason=''):
     why = ' (%s)' % reason if reason else ''
     return ('The update to %s did not work%s. Went back to version %s. '
@@ -142,7 +148,8 @@ def message_install_later(version, reason, next_check, now=None, tz=None):
 
 LEVELS = {'available': 'INFO', 'waiting': 'INFO', 'installing': 'INFO', 'updated': 'OK',
           'rolled_back': 'ERROR', 'retry_later': 'WARN', 'rejected': 'WARN', 'withdrawn': 'INFO',
-          'untried': 'INFO', 'detached': 'WARN', 'not_started': 'WARN', 'unreadable': 'WARN'}
+          'untried': 'INFO', 'detached': 'WARN', 'not_started': 'WARN', 'unreadable': 'WARN',
+          'damaged': 'ERROR'}
 
 
 @dataclass
@@ -151,7 +158,7 @@ class Result:
 
     kind: up_to_date | not_due | available | waiting | installing | trial | untried |
           updated | rolled_back | retry_later | rejected | withdrawn | locked | unsupported | idle
-          and, from parent.py, detached | not_started | unreadable
+          and, from parent.py, detached | not_started | unreadable | damaged
     message: text for activity.log ('' = nothing worth logging)
     """
     kind: str
@@ -277,12 +284,15 @@ def usable_pointer(root):
 
 
 def read_journal(root):
-    """The journal, only to look at; {} if it is missing, unreadable or of another schema."""
+    """The journal, only to look at; {} if it is missing, unreadable or of another schema. The versions in it
+    are records or None, whatever the file holds (V11, X12)."""
     try:
         data = _load(Path(root) / STATE_FILE)
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) and data.get('schema', SCHEMA) == SCHEMA else {}
+    if not isinstance(data, dict) or data.get('schema', SCHEMA) != SCHEMA:
+        return {}
+    return {**data, **{key: _record(data.get(key)) for key in ('current', 'previous', 'pending')}}
 
 
 def confirmed_engine(root):

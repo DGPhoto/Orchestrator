@@ -40,9 +40,9 @@ from .inuse import WAIT_SECONDS, EngineUse, held
 from .local import locked, pid_exists, read, write
 from .manager import BACKOFF, PROBATION_SECONDS, SHORT_CRASH
 from .releases import engine_env
-from .updates import (LOCK_FILE, SWITCH_LOCK, UNTRIED, WAIT, Result, confirmed_engine, message_detached,
-                      message_not_started, message_unreadable, read_journal, selected_engine, usable_record,
-                      version_name)
+from .updates import (LOCK_FILE, SWITCH_LOCK, UNTRIED, WAIT, Result, confirmed_engine, message_damaged,
+                      message_detached, message_not_started, message_unreadable, read_journal, selected_engine,
+                      usable_record, version_name)
 
 MARK = 'ork'                  # manager/state.json written here, not by the RC7 parent
 PARENT_FILE = 'parent.json'
@@ -56,6 +56,7 @@ ABORT_TELL_SECONDS = 20       # no message can be written to a new version to gi
 ACTIVE_TELL_SECONDS = 40      # the same for the message to begin. Both less than cli.PARENT_WAIT_SECONDS (60),
                               # after which an engine without an answer works by itself
 POSTPONE_SECONDS = 900        # an installation that cannot go on (a project cannot be checked) waits this long
+DAMAGED_LOOKS = 3             # looks at a damaged service.json, 2 seconds apart, before the parent ends and says so
 EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
 CARRIED_OUT = '.carried-out.json'  # a stop carried out that no saved state records (engine, V43)
 
@@ -84,6 +85,8 @@ def live_parent(instance):
         return None
     data = _dict(Path(instance) / 'manager' / PARENT_FILE)
     # A file that an earlier parent left, and this one could not replace, says nothing.
+    if not isinstance(data.get('engine') or {}, dict):
+        return None
     return data if data.get('phase') and pid_exists(data.get('pid')) else None
 
 
@@ -219,6 +222,7 @@ class ProjectParent:
         self.again = False              # how to start again if a start stops halfway: True as after a crash
         self.unstarted = 0              # starts in a row that stopped halfway
         self.unread = False             # already said that service.json cannot be read
+        self.damaged = 0                # looks in a row that found service.json damaged
         self.trouble = None             # last error of step() written in the log
         self.old_stop = None            # stop already in service.json when an engine was last started
         self.handled = set()            # requests already there when an engine was last started
@@ -312,17 +316,32 @@ class ProjectParent:
 
     def refusal(self):
         """(known, why an automatic restart is not allowed or None). known is False if the state of the project
-        cannot be read now: then nothing is decided, and it is looked at again later."""
+        cannot be read now: then nothing is decided, and it is looked at again later. A damaged file does not
+        repair itself (it is always written whole): ``damaged`` counts the looks, see hopeless()."""
         try:
             denial = self.denial(self.instance)
-        except (OSError, ValueError, AttributeError) as ex:     # AttributeError: not a JSON object
+        except (ValueError, AttributeError, RecursionError) as ex:  # AttributeError: not a JSON object
+            self.damaged += 1
+            self.note('state of the project damaged: ' + type(ex).__name__)
+            return False, None
+        except OSError as ex:
+            self.damaged = 0
             if not self.unread:
                 self.unread = True
                 self.note('state of the project not readable: ' + type(ex).__name__)
                 self.announce([Result('unreadable', message_unreadable())])
             return False, None
-        self.unread = False
+        self.unread, self.damaged = False, 0
         return True, denial
+
+    def hopeless(self):
+        """service.json is damaged: end, so that ``ork start`` and the log say what the person has to do. A
+        stop that waits is obeyed all the same."""
+        self.announce([Result('damaged', message_damaged())])
+        if self.stop_waits():
+            return self.finish(EXIT_STOPPED)
+        self.hold('state/service.json is damaged')
+        return self.finish(EXIT_CONFIG)
 
     # -- which version
     def target(self):
@@ -544,6 +563,8 @@ class ProjectParent:
             self.hold('%d consecutive short crashes' % self.failures)
             return self.finish(EXIT_CRASH)
         delay = BACKOFF[min(self.failures - 1, len(BACKOFF) - 1)]
+        if self.damaged:                # not a reason to wait long: look again at the next steps
+            delay = 0
         self.phase, self.limit = 'BACKOFF', self.monotonic() + delay
         self.save()
         self.note('the engine ended unexpectedly (exit %s): starting again in %d s' % (code, delay))
@@ -674,6 +695,9 @@ class ProjectParent:
             self.not_started(ex)
 
     def leave_parked(self):
+        if self.stopped_by_person():    # service.json could not be read when the engine ended
+            self.note('stopped by the operator: no restart')
+            return self.finish(EXIT_STOPPED)
         asked = self.requests() - self.handled
         with self.switch(0) as got:
             if got is None:
@@ -697,6 +721,8 @@ class ProjectParent:
             return
         if self.requests() or late:
             known, denial = self.refusal()  # for example a request that waits: the person decides
+            if self.damaged and (self.damaged >= DAMAGED_LOOKS or self.requests()):
+                return self.hopeless()
             if denial or (not known and self.requests()):
                 self.note('automatic restart refused: ' + (denial or 'a request waits'))
                 return self.finish(EXIT_STOPPED)

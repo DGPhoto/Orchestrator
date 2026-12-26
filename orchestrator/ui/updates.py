@@ -300,7 +300,7 @@ class Announcer:
     """Writes the results of the updater in the log of every project that is running. The wait for a step, or for
     a project that tries the version, is said once for each version, not at every look, and only in the
     project's own log: the parent of every other project sees it and says it too."""
-    OWN = ('waiting', 'untried', 'detached', 'not_started', 'unreadable')
+    OWN = ('waiting', 'untried', 'detached', 'not_started', 'unreadable', 'damaged')
 
     def __init__(self, projects, own=None, clock=time.time, tz=None):
         self.projects, self.own, self.clock, self.tz = projects, own, clock, tz

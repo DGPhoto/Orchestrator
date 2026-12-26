@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_v03_support import V03Case  # noqa: I001  (sets up the test environment first)
+from test_v03_support import FakeProc, V03Case  # noqa: I001  (sets up the test environment first)
 from test_v04_menu import Keys
 from test_v06_wizard import WizardCase
 from test_v11a_updater import FakeSource
@@ -392,6 +392,27 @@ class LookAtProjects(V03Case):
         same = [updates.Shared(self.root / n, 'Demo', True, '', True, True) for n in 'ab']
         with patch.object(projects, 'states', return_value=same):
             self.assertEqual([p.name for p in projects()], ['Demo', 'Demo (2)'])
+
+
+class StartWithDamagedState(V03Case):
+    """The parent ends because state/service.json is damaged: ``ork start`` says what to do."""
+
+    def test_the_reason_and_the_action_are_said(self):
+        for text in ('{', '[]'):
+            with self.subTest(text=text):
+                path = self.instance / 'state' / 'service.json'
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(text, encoding='utf-8')
+                self.proc = FakeProc(code=2)
+                self.assertEqual(self.ork('start', '--no-log-window'), 1)
+                self.assertIn('Orchestrator could not start.', self.text)
+                self.assertIn('state/service.json) is damaged', self.text)
+                self.assertIn('then run: ork start', self.text)
+
+    def test_a_good_state_is_not_blamed(self):
+        self.proc = FakeProc(code=2)
+        self.assertEqual(self.ork('start', '--no-log-window'), 1)
+        self.assertNotIn('damaged', self.text)
 
 
 class Texts(unittest.TestCase):
