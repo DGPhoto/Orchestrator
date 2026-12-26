@@ -83,6 +83,13 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   attende una nuova consegna; la sorveglianza continua del ramo viene dopo. Il terzo ruolo come passo separato è
   rinviato a quando servirà.
 
+- **D20.** Le notifiche (R10) comprendono anche l'**email**, con livello configurabile (INFO, WARN o ERROR: si
+  ricevono gli eventi di quel livello e dei livelli più gravi). Note di Claude: invio con la sola libreria standard
+  (SMTP con TLS), password mai nel `project.json` né nei log (file locale con permessi ristretti o variabile
+  d'ambiente), email di prova dalla procedura guidata e da `doctor`, raggruppamento degli eventi ripetuti per non
+  inondare la casella, nessun contenuto sensibile (codice, segreti, log grezzi) nel testo, solo riassunto e comando da
+  eseguire; un errore di invio non ferma mai il lavoro.
+
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
 - **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
