@@ -77,7 +77,7 @@ class Adopted(Reload):
         self.assertEqual(sorted(svc.config.agents), ['beta', 'gamma'])
         self.assertIs(svc.pipeline.cfg, svc.config)
         changes = self.events('config_reloaded')[0]['data']['changes']
-        for text in ('agents.alpha: removed', 'agents.gamma: added', 'roles.coder: alpha -> gamma'):
+        for text in ('agents.alpha: removed', 'agents.gamma: added', 'roles.author: alpha -> gamma'):
             self.assertIn(text, changes)
         self.run_ticks(svc, 6)
         self.assertEqual(self.tstate(svc, 'T1')['status'], DONE)
@@ -478,7 +478,7 @@ class Refused(Reload):
     def test_invalid_values(self):
         svc = self.service()
         for text, change in (
-                ('roles.coder', lambda d: d['agents'].pop('alpha')),
+                ('roles.author', lambda d: d['agents'].pop('alpha')),
                 ('capabilities', lambda d: d['agents']['alpha'].update(capabilities='code')),
                 ('git_identity', lambda d: d['agents']['alpha'].update(git_identity={'name': 'X'})),
                 ('nope', lambda d: d['agents']['alpha'].update(adapter='nope')),

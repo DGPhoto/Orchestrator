@@ -15,7 +15,7 @@ MISSING = {'no provider': {}, 'empty provider': {'codex': {}},
 
 class MissingReading(V15ACase):
     def coder(self, use, **kwargs):
-        return self.run_policy(use, settings(**STOP), **kwargs).decisions['coder']
+        return self.run_policy(use, settings(**STOP), **kwargs).decisions['author']
 
     def test_open_question_stays_open_and_can_be_answered(self):
         for name, use in MISSING.items():
@@ -59,38 +59,38 @@ class MissingReading(V15ACase):
 
     def test_removed_limit_ends_the_block(self):
         self.coder(usage(codex_week=92))
-        self.assertEqual(self.run_policy({}, settings()).decisions['coder'].action, qp.CONTINUE)
+        self.assertEqual(self.run_policy({}, settings()).decisions['author'].action, qp.CONTINUE)
 
 
 class AnswerMatchesOptions(V15ACase):
     def test_fallback_available_later_can_be_chosen(self):
         cfg = settings(**STOP)
-        first = self.run_policy(usage(codex_week=92, claude_session=95), cfg).decisions['coder']
+        first = self.run_policy(usage(codex_week=92, claude_session=95), cfg).decisions['author']
         self.assertEqual([o['id'] for o in first.options], ['wait', 'raise'])
         later = SESSION_RESET + 60
-        held = self.run_policy(usage(codex_week=92), cfg, now=later).decisions['coder']
+        held = self.run_policy(usage(codex_week=92), cfg, now=later).decisions['author']
         self.assertEqual((held.action, held.options[0]['id']), (qp.HOLD, 'switch'))
         self.assertTrue(qp.record_choice(self.state, 'coder', 'switch', now=later))
-        self.assertEqual(self.run_policy(usage(codex_week=92), cfg, now=later).decisions['coder'].use_agent,
+        self.assertEqual(self.run_policy(usage(codex_week=92), cfg, now=later).decisions['author'].use_agent,
                          'claude-coder')
 
     def test_fallback_changed_in_the_configuration(self):
         roles = {'coder': 'codex-coder', 'reviewer': 'codex-spare'}
         self.run_policy(usage(codex_week=92), settings(**STOP), roles=roles)
         cfg = settings(stop_at_percent=90, coder_fallback='claude-reviewer')
-        held = self.run_policy(usage(codex_week=92), cfg, roles=roles).decisions['coder']
+        held = self.run_policy(usage(codex_week=92), cfg, roles=roles).decisions['author']
         self.assertIn('"claude-reviewer"', held.options[0]['label'])
         qp.record_choice(self.state, 'coder', 'switch', now=NOW)
-        self.assertEqual(self.run_policy(usage(codex_week=92), cfg, roles=roles).decisions['coder'].use_agent,
+        self.assertEqual(self.run_policy(usage(codex_week=92), cfg, roles=roles).decisions['author'].use_agent,
                          'claude-reviewer')
 
     def test_raise_covers_a_window_blocked_after_the_question(self):
         cfg = settings(**STOP)
         self.run_policy(usage(codex_week=92), cfg)
         both = usage(codex_week=92, codex_session=95)
-        self.assertEqual(self.run_policy(both, cfg).decisions['coder'].action, qp.HOLD)
+        self.assertEqual(self.run_policy(both, cfg).decisions['author'].action, qp.HOLD)
         qp.record_choice(self.state, 'coder', 'raise', now=NOW)
-        self.assertEqual(self.run_policy(both, cfg).decisions['coder'].action, qp.CONTINUE)
+        self.assertEqual(self.run_policy(both, cfg).decisions['author'].action, qp.CONTINUE)
 
     def test_raise_must_exceed_the_use_and_leaves_the_question_open(self):
         self.run_policy(usage(codex_week=92), settings(**STOP))
@@ -100,14 +100,14 @@ class AnswerMatchesOptions(V15ACase):
         self.assertTrue(qp.record_choice(self.state, 'coder', 'raise', now=NOW, raise_to=95))
         # A higher limit configured afterwards is not lowered by the older answer.
         cfg = settings(stop_at_percent=98)
-        self.assertEqual(self.run_policy(usage(codex_week=96), cfg).decisions['coder'].action, qp.CONTINUE)
+        self.assertEqual(self.run_policy(usage(codex_week=96), cfg).decisions['author'].action, qp.CONTINUE)
 
     def test_answer_belongs_to_the_provider_it_was_given_for(self):
         self.run_policy(usage(codex_week=92), settings(**STOP))
         qp.record_choice(self.state, 'coder', 'wait', now=NOW)
-        roles = {**ROLES, 'coder': 'claude-coder'}
+        roles = {**ROLES, 'author': 'claude-coder'}
         result = self.run_policy(usage(codex_week=92, claude_week=93), settings(**STOP), roles=roles)
-        self.assertEqual(result.decisions['coder'].action, qp.ASK)
+        self.assertEqual(result.decisions['author'].action, qp.ASK)
 
 
 class UnreadableState(V15ACase):
@@ -135,7 +135,7 @@ class UnreadableState(V15ACase):
     def test_momentary_error_is_retried(self):
         self.denied(2)
         result = self.run_policy(usage(codex_week=92), settings(**STOP))
-        self.assertEqual(result.decisions['coder'].action, qp.WAIT)
+        self.assertEqual(result.decisions['author'].action, qp.WAIT)
         self.assertEqual((result.saved, result.state_read), (True, True))
 
     def test_lasting_error_never_overwrites_the_answers(self):
@@ -143,7 +143,7 @@ class UnreadableState(V15ACase):
         result = self.run_policy(usage(codex_week=92), settings(**STOP))
         self.assertEqual(self.state.read_bytes(), self.before)
         self.assertEqual((result.saved, result.state_read), (False, False))
-        self.assertFalse(result.decisions['coder'].may_start)
+        self.assertFalse(result.decisions['author'].may_start)
         with self.assertRaises(OSError):
             qp.record_choice(self.state, 'reviewer', 'wait', now=NOW)
         self.assertEqual(self.state.read_bytes(), self.before)
@@ -162,7 +162,7 @@ class DamagedState(V15ACase):
                 self.state.write_text(json.dumps(content), encoding='utf-8')
                 result = self.run_policy({}, settings(**STOP))
                 self.assertTrue(result.saved)
-                self.assertEqual(result.decisions['coder'].action, qp.CONTINUE)
+                self.assertEqual(result.decisions['author'].action, qp.CONTINUE)
                 self.assertEqual(json.loads(self.state.read_text(encoding='utf-8')), qp.empty_state())
 
     def test_unwritable_text_and_deep_nesting(self):
@@ -176,7 +176,7 @@ class DamagedState(V15ACase):
 
     def test_huge_usage_numbers_are_ignored(self):
         use = {'codex': {'week': window(10 ** 400, WEEK_RESET), 'session': window(95, 10 ** 400)}}
-        self.assertEqual(self.run_policy(use, settings(**STOP)).decisions['coder'].action, qp.CONTINUE)
+        self.assertEqual(self.run_policy(use, settings(**STOP)).decisions['author'].action, qp.CONTINUE)
 
 
 if __name__ == '__main__':

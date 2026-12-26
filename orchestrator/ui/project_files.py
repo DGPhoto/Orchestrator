@@ -36,7 +36,7 @@ KNOWN = {'project.json', 'plan.json', 'supervisor.json', 'templates', 'state', '
 KNOWN_PATTERN = re.compile(r'(backup-\d{8}T[0-9A-Za-z-]*|(project|plan)\.json\.\d+\.tmp|'
                            + STAGING_NAME.pattern + ')')
 SYSTEM_FILES = {'.DS_Store', 'desktop.ini', 'Thumbs.db'}
-NEW_FILES = ('templates/coder.md', 'templates/reviewer.md', 'plan.json', 'project.json')
+NEW_FILES = ('templates/author.md', 'templates/reviewer.md', 'plan.json', 'project.json')
 # Folders that hold a person's documents: a project is a folder inside them, never the whole of them.
 PERSONAL = ('Documents', 'Desktop', 'Downloads', 'Pictures', 'Music', 'Videos', 'Movies', 'Public', 'Library',
             'AppData', 'OneDrive', 'Dropbox', 'Google Drive', 'My Drive', 'iCloudDrive')

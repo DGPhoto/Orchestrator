@@ -27,6 +27,20 @@ merge. The notes for users, with the known limits and what comes in rc2, are in
 - **Safer work**: a pause when the disk is almost full, clean-up of old git logs, secrets refused in `env.set`, stronger
   recovery of requests, questions and processes after a sudden stop.
 
+### The role `coder` is now `author`
+
+The AI assistant that does the work is called **author**, because Orkestrator is not only for code.
+
+- Nothing to do: `coder` is still accepted in `project.json` (`roles`), in `plan.json` (`required_roles`) and in the
+  options `--coder` and `--coders` (now `--author` and `--authors`). Orkestrator never rewrites your files.
+- If you want the new name, replace `roles.coder` with `roles.author`. Tasks under way go on, and the checks and reviews
+  already done stay valid. If both names are there with different values, the settings are refused: keep `author`.
+- New projects use `author`, also for `templates/author.md` and the assistant names such as `claude-author`. Existing
+  names of files, assistants, branches and logs do not change.
+- Scripts that read messages: the setting is now shown as `roles.author`, whatever name is in the file.
+- An earlier version does not know `author`: before going back to it, write `coder` again. See
+  [V50](docs/V4-V50.md).
+
 ### Updating from 3.x
 
 What stays the same:

@@ -80,7 +80,7 @@ class Wizard(ProjectCase):
         self.create()
         output = self.shown
         for wanted in ('2. Where your project is kept', 'Project folder [~/My first project]:', '3. AI assistants',
-                       '4. Coders at the same time', '5. How much Orkestrator asks you', '6. Automatic check'):
+                       '4. Authors at the same time', '5. How much Orkestrator asks you', '6. Automatic check'):
             self.assert_printed('first-project', wanted, output,
                                 end=-1 if wanted.startswith('2.') else None)  # its answer is in the next screen
 

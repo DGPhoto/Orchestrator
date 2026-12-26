@@ -28,13 +28,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .roles import ROLE_NAMES as ROLES, canonical_keys, canonical_role, two_names
 from .util import write_json
 
 STATE_VERSION = 1
 DEFAULT_WARN_AT = (50, 75)
 AUTONOMOUS = 'autonomous'
-ROLES = ('coder', 'reviewer')
-FALLBACK_KEYS = {'coder': 'coder_fallback', 'reviewer': 'reviewer_fallback'}
+FALLBACK_KEYS = {'author': 'author_fallback', 'reviewer': 'reviewer_fallback'}
+EARLIER_FALLBACK = 'coder_fallback'   # accepted for author_fallback (V50)
 
 # Decision actions for a role.
 CONTINUE = 'continue'  # below the limit: work normally
@@ -72,10 +73,11 @@ _MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct',
 class QuotaSettings:
     warn_at_percent: tuple = DEFAULT_WARN_AT
     stop_at_percent: float = None
-    coder_fallback: str = None
+    author_fallback: str = None
     reviewer_fallback: str = None
 
     def fallback(self, role):
+        role = canonical_role(role)
         return getattr(self, FALLBACK_KEYS[role], None) if role in FALLBACK_KEYS else None
 
 
@@ -117,6 +119,10 @@ def parse_settings(raw):
         raw = {}
     if not isinstance(raw, dict):
         return QuotaSettings(), ['quota: expected a section with settings']
+    key = FALLBACK_KEYS['author']
+    raw, differ = canonical_keys(raw, key, EARLIER_FALLBACK)
+    if differ:
+        errors.append(f'quota.{key}: ' + two_names(f'quota.{key}', f'quota.{EARLIER_FALLBACK}'))
     warn = DEFAULT_WARN_AT
     if 'warn_at_percent' in raw:
         value = raw['warn_at_percent']
@@ -151,19 +157,20 @@ def provider_label(provider, labels=None):
 def check_roles(roles, agents, settings, labels=None):
     """Check the roles and the fallbacks. Return (errors, warnings), both English sentences.
 
-    roles: {'coder': agent_id, 'reviewer': agent_id}; agents: {agent_id: provider}.
-    The coder and the reviewer must stay distinct agents, fallbacks included; sharing the same
+    roles: {'author': agent_id, 'reviewer': agent_id}; agents: {agent_id: provider}.
+    The author and the reviewer must stay distinct agents, fallbacks included; sharing the same
     provider is allowed but the review is less independent (warning).
     """
     errors, warnings = [], []
-    coder, reviewer = roles.get('coder'), roles.get('reviewer')
-    if coder and coder == reviewer:
-        errors.append('The coder and the reviewer must be two different AI agents.')
-    elif coder and reviewer and _same_provider(agents, coder, reviewer):
-        warnings.append(f'The coder and the reviewer both use {provider_label(agents[coder], labels)}: '
+    roles, _ = canonical_keys(roles)
+    author, reviewer = roles.get('author'), roles.get('reviewer')
+    if author and author == reviewer:
+        errors.append('The author and the reviewer must be two different AI agents.')
+    elif author and reviewer and _same_provider(agents, author, reviewer):
+        warnings.append(f'The author and the reviewer both use {provider_label(agents[author], labels)}: '
                         'the review is less independent.')
     for role in ROLES:
-        other = 'reviewer' if role == 'coder' else 'coder'
+        other = 'reviewer' if role == 'author' else 'author'
         fallback, key = settings.fallback(role), FALLBACK_KEYS[role]
         if not fallback:
             continue
@@ -172,9 +179,9 @@ def check_roles(roles, agents, settings, labels=None):
         elif fallback == roles.get(role):
             errors.append(f'quota.{key}: the fallback must be a different AI agent than the {role}.')
         elif fallback in (roles.get(other), settings.fallback(other)):
-            errors.append(f'quota.{key}: the coder and the reviewer must stay two different AI agents.')
+            errors.append(f'quota.{key}: the author and the reviewer must stay two different AI agents.')
         elif roles.get(other) and _same_provider(agents, fallback, roles[other]):
-            warnings.append(f'If the {role} switches to "{fallback}", the coder and the reviewer both use '
+            warnings.append(f'If the {role} switches to "{fallback}", the author and the reviewer both use '
                             f'{provider_label(agents[fallback], labels)}: the review is less independent.')
     return errors, warnings
 
@@ -281,7 +288,7 @@ def _clean_state(data):
                         continue
                     clean = {'resets_at': entry['resets_at'], 'limit': entry['limit']}
                 state[section].setdefault(provider, {})[window] = clean
-    asked = data.get('asked')
+    asked, _ = canonical_keys(data.get('asked'))   # saved under the earlier name of the role (V50)
     for role, entry in (asked.items() if isinstance(asked, dict) else ()):
         if (role in ROLES and isinstance(entry, dict) and _text(entry.get('provider'))
                 and _time(entry.get('until')) and isinstance(entry.get('windows'), dict)):
@@ -291,7 +298,7 @@ def _clean_state(data):
                 'windows': {w: r for w, r in entry['windows'].items() if w in _WINDOW_LABELS and _time(r)},
                 'fallback': fallback if _text(fallback) else None,
                 'at': entry['at'] if _num(entry.get('at')) else 0}
-    choices = data.get('choices')
+    choices, _ = canonical_keys(data.get('choices'))
     for role, entry in (choices.items() if isinstance(choices, dict) else ()):
         if (role in ROLES and isinstance(entry, dict) and entry.get('choice') in (CHOICE_SWITCH, CHOICE_WAIT)
                 and _time(entry.get('until'))):
@@ -434,7 +441,7 @@ class Decision:
     resume_at: float = None        # epoch: automatic resume after the reset
     message: str = ''              # English, for the activity log / question
     options: list = field(default_factory=list)   # for ASK/HOLD: [{'id', 'label'}]
-    warnings: list = field(default_factory=list)  # e.g. coder and reviewer on the same provider
+    warnings: list = field(default_factory=list)  # e.g. author and reviewer on the same provider
 
     @property
     def may_start(self):
@@ -532,7 +539,7 @@ def _decide(role, state, usage, agents, roles, settings, autonomy, now, tz, take
     text, resume = _describe_block(provider, blocking, now, tz, labels)
     decision.provider, decision.windows, decision.resume_at = provider, [b[0] for b in blocking], resume
     when = format_reset(resume, now, tz)
-    other = 'reviewer' if role == 'coder' else 'coder'
+    other = 'reviewer' if role == 'author' else 'author'
 
     fallback = settings.fallback(role)
     if not (fallback and fallback in agents and fallback != agent and fallback not in taken
@@ -544,7 +551,7 @@ def _decide(role, state, usage, agents, roles, settings, autonomy, now, tz, take
         decision.action, decision.use_agent = SWITCH, target
         decision.message = f'{text}. The {role} now uses "{target}" until then.'
         if roles.get(other) and _same_provider(agents, target, roles[other]):
-            decision.warnings.append(f'The coder and the reviewer now both use {provider_label(agents[target], labels)}: '
+            decision.warnings.append(f'The author and the reviewer now both use {provider_label(agents[target], labels)}: '
                                      'the review is less independent.')
         return decision
 
@@ -588,10 +595,11 @@ def _decide(role, state, usage, agents, roles, settings, autonomy, now, tz, take
 def compute(state, *, usage, agents, roles, settings, autonomy=None, now, tz=None, labels=None):
     """Pure core of `evaluate`: changes `state` in place and returns an Evaluation.
 
-    agents: {agent_id: provider}; roles: {'coder': agent_id, 'reviewer': agent_id};
+    agents: {agent_id: provider}; roles: {'author': agent_id, 'reviewer': agent_id};
     settings: QuotaSettings; autonomy: 'autonomous' | 'balanced' | 'supervised' | None;
     labels: {provider: name shown to the user}.
     """
+    roles, _ = canonical_keys(roles)
     _prune(state, now)
     clean = normalize_usage(usage, now)
     notices = _collect_notices(state, clean, settings.warn_at_percent, now, tz, labels)
@@ -652,6 +660,7 @@ def apply_choice(state, role, choice, *, now, raise_to=100):
     """
     if choice not in (CHOICE_SWITCH, CHOICE_WAIT, CHOICE_RAISE):
         raise ValueError(f'unknown choice: {choice}')
+    role = canonical_role(role)
     _prune(state, now)
     asked = state['asked'].get(role)
     if not asked or asked['until'] <= now:

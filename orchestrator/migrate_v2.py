@@ -175,7 +175,7 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
             n['regate_sha'] = s.get('nochange_regate_sha')
             ph = s.get('phase')
             if ph == 'develop' and (s.get('quota_until') or 0) > time.time():
-                sid = cfg.role_agent('coder')
+                sid = cfg.role_agent('author')
                 until = max(s['quota_until'], svc.services.get(sid).get('until') or 0)
                 svc.services.temporary(sid, WAITING_QUOTA, 'Waiting for the usage limit, taken from v2', until, [900], t['id'])
             if ph == 'done':

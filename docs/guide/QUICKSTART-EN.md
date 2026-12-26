@@ -417,12 +417,12 @@ If the folder already has files, they become the first version of the project.
 
 ### Step 3: the AI assistants
 
-One assistant writes the code (the *coder*), another one checks it (the *reviewer*). The
-suggestion is ChatGPT (Codex) as coder and Claude as reviewer:
+One assistant writes the code (the *author*), another one checks it (the *reviewer*). The
+suggestion is ChatGPT (Codex) as author and Claude as reviewer:
 
 ```text
 3. AI assistants
-   One assistant writes the code (coder), another one checks it (reviewer).
+   One assistant writes the code (author), another one checks it (reviewer).
 Found: ChatGPT (Codex)
 Found: Claude (Claude Code) (make sure you signed in once: claude, then type /login)
 Which assistant writes the code?
@@ -448,12 +448,12 @@ No AI assistant was found on this computer. Orkestrator needs at least one to wr
 Then run this again: ork new-project (or menu choice 8). No project was created.
 ```
 
-### Step 4: how many coders
+### Step 4: how many authors
 
 ```text
-4. Coders at the same time
-   More coders finish sooner, but use up your AI subscription faster. One reviewer checks all their work.
-How many coders should work at the same time?
+4. Authors at the same time
+   More authors finish sooner, but use up your AI subscription faster. One reviewer checks all their work.
+How many authors should work at the same time?
   1) 1 (default)
   2) 2 (uses the subscription faster)
   3) 3 (uses the subscription faster)
@@ -502,7 +502,7 @@ Your new project:
   Name: My first project
   Project folder (this computer): ~/My first project (new)
   Writes the code: ChatGPT (Codex)   Checks the code: Claude (Claude Code)
-  Coders at the same time: 1
+  Authors at the same time: 1
   How much it asks you: balanced, also asks your approval before each finished task goes into your project.
   Automatic check: only a very basic check, that Python files have no syntax errors
   Orkestrator's files for this project: ~/Orkestrator/instances/my-first-project
@@ -589,7 +589,7 @@ that says what to write. Paths outside the project (like `C:\` or `..`) and hidd
 
 When you add a task while Orkestrator is running, the activity may show
 `WARN Please check the plan.` This only means that two tasks may change the same files; with
-one coder they are done one after the other.
+one author they are done one after the other.
 
 <!-- section: start-stop -->
 ## 6. Start and stop
@@ -952,7 +952,7 @@ the exact command).
 
 - How much Orkestrator asks you: menu choice 7, then `1`.
 - The automatic updates: menu choice 7, then `2`, or section 13.
-- The assistants, the number of coders and the automatic check: this version has no command for them. The settings
+- The assistants, the number of authors and the automatic check: this version has no command for them. The settings
   screen names a file (`project.json`) that a technical person can change for you. Without help, create the project
   again, as explained here. The new list of tasks starts empty.
 
@@ -1049,7 +1049,8 @@ GitHub they are also stored online.
 - **Task:** one piece of work, described in plain words.
 - **Plan:** the list of tasks.
 - **AI assistant:** a program (Codex or Claude Code) that writes or checks code for you.
-- **Coder / reviewer:** the assistant that writes the code / the one that checks it.
+- **Author / reviewer:** the assistant that writes the code / the one that checks it. Settings made with an
+  earlier version say `coder` instead of `author`: they work as they are.
 - **Automatic check:** a test run on every change before the review.
 - **Approval:** your permission, asked according to the autonomy level.
 - **Autonomy:** how often Orkestrator asks you (`autonomous`, `balanced`, `supervised`).

@@ -80,7 +80,8 @@
             "type": "array"
           },
           "required_roles": {
-            "type": "array"
+            "type": "array",
+            "description": "Roles that project.json must define: author (coder, its earlier name, is accepted) and reviewer."
           },
           "required_services": {
             "type": "array"

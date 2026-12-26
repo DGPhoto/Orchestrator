@@ -16,7 +16,7 @@ SESSION_RESET = NOW + 3 * 3600   # Mon 16:00 local
 AGENTS = {'claude-reviewer': 'claude-code', 'codex-coder': 'codex',
           'claude-coder': 'claude-code', 'codex-spare': 'codex'}
 LABELS = {'claude-code': 'Claude', 'codex': 'Codex'}   # given by the caller, unknown to the core
-ROLES = {'coder': 'codex-coder', 'reviewer': 'claude-reviewer'}
+ROLES = {'author': 'codex-coder', 'reviewer': 'claude-reviewer'}
 
 
 def window(used, reset):

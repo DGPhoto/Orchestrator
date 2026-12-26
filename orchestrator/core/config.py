@@ -12,6 +12,7 @@ from pathlib import Path
 from .util import OrchestratorError, safe_name
 from . import storage as _storage
 from .plan import AUTONOMY_LEVELS
+from .roles import AUTHOR, EARLIER_AUTHOR, ROLE_NAMES, canonical_keys, canonical_role, two_names
 from .procs import secret_like_name
 
 # Marker read by `ork doctor` (V33): the reason a name is refused in env.set.
@@ -75,7 +76,6 @@ class ReloadBlocked(ConfigError):
     file): they are checked again without a new edit (V12)."""
 
 
-ROLE_NAMES = ('coder', 'reviewer')
 VERDICTS = ('APPROVED', 'CHANGES_REQUIRED', 'VERIFICATION_PENDING', 'STOP')
 
 DEFAULTS = {
@@ -223,6 +223,10 @@ class ProjectConfig:
         self.raw = data
         self.root = Path(root)
         self.data = _merge(DEFAULTS, data)
+        # V50: `coder` is read as `author`; the file and `raw` stay as they are.
+        roles, self.two_authors = canonical_keys(self.data.get('roles'))
+        if roles is not None:
+            self.data['roles'] = roles
         # V05: senza `storage` nulla cambia; con local/gdrive il remoto è la copia locale dell'istanza.
         self.storage_errors = _storage.apply_defaults(self.data, self.root)
         governance = self.data['governance']
@@ -247,7 +251,7 @@ class ProjectConfig:
             raise ConfigError(f'Repository not configured: {rid}')
 
     def role_agent(self, role):
-        return self.data['roles'].get(role)
+        return self.data['roles'].get(canonical_role(role))
 
     def resolve_human(self, who=None, role_group=None):
         governance = self.data['governance']
@@ -485,17 +489,21 @@ class ProjectConfig:
             if int(a.get('max_sessions', 1)) < 1:
                 errors.append(_problem(f'agents.{aid}.max_sessions', f'agents.{aid}.max_sessions >= 1'))
         roles = d.get('roles') or {}
+        if self.two_authors:
+            errors.append(_problem(f'roles.{AUTHOR} (roles.{EARLIER_AUTHOR}, its earlier name, has a different value: '
+                                   f'keep only roles.{AUTHOR})',
+                                   f'roles.{AUTHOR}: ' + two_names(f'roles.{AUTHOR}', f'roles.{EARLIER_AUTHOR}')))
         for r in ROLE_NAMES:
             if r not in roles:
                 errors.append(_problem(f'roles.{r}', f'roles.{r} is required'))
             elif roles[r] not in agents:
                 errors.append(f'roles.{r}: agent {roles[r]} is not configured')
-        if roles.get('coder') in agents and 'code' not in agents[roles['coder']]['capabilities']:
-            errors.append(_problem(f"agents.{roles['coder']}.capabilities", 'the coder must have the capability "code"'))
+        if roles.get(AUTHOR) in agents and 'code' not in agents[roles[AUTHOR]]['capabilities']:
+            errors.append(_problem(f"agents.{roles[AUTHOR]}.capabilities", 'the author must have the capability "code"'))
         if roles.get('reviewer') in agents and 'review' not in agents[roles['reviewer']]['capabilities']:
             errors.append(_problem(f"agents.{roles['reviewer']}.capabilities", 'the reviewer must have the capability "review"'))
-        if roles.get('coder') and roles.get('coder') == roles.get('reviewer'):
-            errors.append(_problem('roles.reviewer', 'the coder and the reviewer must be two different agents (independent review)'))
+        if roles.get(AUTHOR) and roles.get(AUTHOR) == roles.get('reviewer'):
+            errors.append(_problem('roles.reviewer', 'the author and the reviewer must be two different agents (independent review)'))
         w = d['workers']
         for field in ('development', 'validation'):
             if int(w.get(field, 1)) < 1:

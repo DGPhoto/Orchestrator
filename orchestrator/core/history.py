@@ -406,7 +406,7 @@ def open_session(instance, options=None, clock=None, *, tz=None, home=None, comm
                  boot=None, max_bytes=None, keep_archives=None):
     """Start a session and return its id (``S-YYYYMMDD-HHMMSS-xxxx``, UTC).
 
-    ``options`` are the session options to apply again with ``--resume`` (autonomy, number of coders,
+    ``options`` are the session options to apply again with ``--resume`` (autonomy, number of authors,
     log window, ...). ``command`` is the command line that started the session (without ``ork``).
     The id is returned even if the history cannot be written (a warning is shown)."""
     now = _now(clock)

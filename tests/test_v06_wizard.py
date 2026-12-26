@@ -79,16 +79,16 @@ class WizardCase(V03Case):
 
     def assert_complete(self, instance):
         cfg = load_config(instance)  # the engine's own validation
-        coder, reviewer = cfg.data['roles']['coder'], cfg.data['roles']['reviewer']
+        coder, reviewer = cfg.data['roles']['author'], cfg.data['roles']['reviewer']
         self.assertNotEqual(coder, reviewer)
         self.assertEqual(json.loads((instance / 'plan.json').read_text(encoding='utf-8')),
                          {'schema_version': 1, 'tasks': []})
-        for rel in ('templates/coder.md', 'templates/reviewer.md'):
+        for rel in ('templates/author.md', 'templates/reviewer.md'):
             text = (instance / rel).read_text(encoding='utf-8')
             self.assertIn('{{task_id}}', text)
             self.assertTrue(text.isascii())  # English text
             self.assertNotIn('Sei ', text)
-        self.assertEqual(cfg.agents[coder]['instructions'], {'code': 'templates/coder.md'})
+        self.assertEqual(cfg.agents[coder]['instructions'], {'code': 'templates/author.md'})
         self.assertEqual(cfg.agents[reviewer]['instructions'], {'review': 'templates/reviewer.md'})
         self.assertEqual(home.default_instance(self.system().settings), instance)
         return cfg
@@ -114,12 +114,12 @@ class StorageTimesAgents(WizardCase):
                     cfg = self.assert_complete(instance)
                     roles = cfg.data['roles']
                     if len(found) == 2:
-                        self.assertEqual((roles['coder'], roles['reviewer']), ('codex', 'claude'))
+                        self.assertEqual((roles['author'], roles['reviewer']), ('codex', 'claude'))
                     else:
                         # A single program: two separate assistants.
-                        self.assertEqual((roles['coder'], roles['reviewer']),
-                                         (f'{found[0]}-coder', f'{found[0]}-reviewer'))
-                        self.assertEqual(cfg.agents[roles['coder']]['command'][0], found[0])
+                        self.assertEqual((roles['author'], roles['reviewer']),
+                                         (f'{found[0]}-author', f'{found[0]}-reviewer'))
+                        self.assertEqual(cfg.agents[roles['author']]['command'][0], found[0])
                         self.assertEqual(cfg.agents[roles['reviewer']]['command'][0], found[0])
                     mode = cfg.data['storage']['mode']
                     self.assertEqual(mode, storage)
@@ -170,7 +170,7 @@ class Interactive(WizardCase):
                     '2', '3', '', '')                # 2 coders, supervised, suggested check, create
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         cfg = self.assert_complete(self.engine_instances / 'my-app')
-        self.assertEqual(cfg.data['roles'], {'coder': 'codex', 'reviewer': 'claude'})
+        self.assertEqual(cfg.data['roles'], {'author': 'codex', 'reviewer': 'claude'})
         self.assertEqual(cfg.data['workers']['development'], 2)
         self.assertEqual(cfg.agents['codex']['max_sessions'], 2)
         self.assertEqual(cfg.agents['claude']['max_sessions'], 1)
@@ -185,12 +185,12 @@ class Interactive(WizardCase):
     def test_choose_coder_and_reviewer(self):
         keys = Keys('My app', '2', '', 'y', '2', '1', '', '', '', '')  # Claude codes, Codex checks
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
-        self.assertEqual(self.project().data['roles'], {'coder': 'claude', 'reviewer': 'codex'})
+        self.assertEqual(self.project().data['roles'], {'author': 'claude', 'reviewer': 'codex'})
 
     def test_same_program_for_both_stays_two_assistants(self):
         keys = Keys('My app', '2', '', 'y', '2', '2', '', '', '', '')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
-        self.assertEqual(self.project().data['roles'], {'coder': 'claude-coder', 'reviewer': 'claude-reviewer'})
+        self.assertEqual(self.project().data['roles'], {'author': 'claude-author', 'reviewer': 'claude-reviewer'})
         self.assertIn('as two separate assistants', self.text)
 
     def test_nothing_is_created_without_the_final_yes(self):
@@ -397,7 +397,7 @@ class Choices(WizardCase):
         args = ('--name', 'My app', '--storage', 'local', '--yes')
         self.assertEqual(self.new(*args, '--coder', 'claude', '--coders', '3', '--autonomy', 'autonomous'), 0)
         cfg = self.project()
-        self.assertEqual(cfg.data['roles'], {'coder': 'claude', 'reviewer': 'codex'})
+        self.assertEqual(cfg.data['roles'], {'author': 'claude', 'reviewer': 'codex'})
         self.assertEqual(cfg.data['workers']['development'], 3)
         self.assertEqual(cfg.agents['claude']['max_sessions'], 3)
         self.assertEqual(cfg.data['autonomy'], 'autonomous')
@@ -413,20 +413,20 @@ class Choices(WizardCase):
         self.assertIn('Claude (Claude Code) was not found', self.text)
 
     def test_coder_and_reviewer_are_never_the_same_assistant(self):
-        self.assertEqual(wizard.agent_ids('codex', 'codex'), ('codex-coder', 'codex-reviewer'))
-        answers = {'id': 'x', 'name': 'X', 'autonomy': 'balanced', 'coders': 1, 'coder': 'codex', 'reviewer': 'codex',
+        self.assertEqual(wizard.agent_ids('codex', 'codex'), ('codex-author', 'codex-reviewer'))
+        answers = {'id': 'x', 'name': 'X', 'autonomy': 'balanced', 'authors': 1, 'author': 'codex', 'reviewer': 'codex',
                    'check_name': 'checks', 'check': ['python', '-V'], 'storage': 'local', 'project_dir': '/tmp/x'}
         data = wizard.build_project(answers)
-        self.assertNotEqual(data['roles']['coder'], data['roles']['reviewer'])
+        self.assertNotEqual(data['roles']['author'], data['roles']['reviewer'])
         # The wizard refuses to build settings where both jobs go to one assistant...
         with unittest.mock.patch.object(wizard, 'agent_ids', return_value=('codex', 'codex')):
             with self.assertRaises(ValueError):
                 wizard.build_project(answers)
         # ...and the engine refuses them too.
-        data['roles']['reviewer'] = data['roles']['coder']
+        data['roles']['reviewer'] = data['roles']['author']
         with self.assertRaises(ConfigError) as ctx:
             ProjectConfig(data, self.root)
-        self.assertIn('the coder and the reviewer must be two different agents', str(ctx.exception))
+        self.assertIn('the author and the reviewer must be two different agents', str(ctx.exception))
 
     def test_unsigned_codex_is_reported(self):
         self.codex_signed_in = False

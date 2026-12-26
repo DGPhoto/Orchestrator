@@ -229,7 +229,7 @@ class FromInstallationToAFinishedTask(V07Case):
         instance = Path(seen['instance']).resolve()
         self.assertEqual(instance, self.target / 'instances' / 'my-app')
         self.assertEqual(seen['storage']['mode'], 'local')
-        self.assertNotEqual(seen['roles']['coder'], seen['roles']['reviewer'])
+        self.assertNotEqual(seen['roles']['author'], seen['roles']['reviewer'])
         for url in seen['urls']:
             self.assertTrue(Path(url).resolve().is_relative_to(instance), url)
 

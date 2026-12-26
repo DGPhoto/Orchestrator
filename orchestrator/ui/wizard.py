@@ -10,9 +10,9 @@ The wizard asks, in this order, with a default and a one-line explanation for ea
      cannot be used it goes on with a folder on this computer or stops with clear steps (V28). An
      empty repository gets a first version (the files of a folder, or a short README) so the engine
      can start;
-  3. the AI assistants: which one writes the code and which one checks it. Coder and reviewer are
+  3. the AI assistants: which one writes the code and which one checks it. Author and reviewer are
      always two separate assistants, even when they use the same program;
-  4. how many coders work at the same time (1-3);
+  4. how many authors work at the same time (1-3);
   5. the autonomy level (``autonomy`` in project.json);
   6. the automatic check run on every change. It is tried once on a copy of the files (V48).
 Nothing is written, created online or published before the final confirmation. Files of the person
@@ -60,11 +60,11 @@ MAX_ADDRESS_TRIES = 3
 PUBLIC_WARNING = 'Everyone on the internet will be able to see this project.'
 GITHUB_LATER = ('To move to GitHub later: run ork new-project again, choose GitHub, and give this project folder when '
                 'you are asked for the files you already have.')
-MAX_CODERS = 3
+MAX_AUTHORS = 3
 DEFAULT_BRANCH = 'main'
 CHECK_NAME = 'checks'
 TRY_CHECK_SECONDS = 120         # the check is tried once in the wizard, no longer than this
-TEMPLATES = {'coder': 'templates/coder.md', 'reviewer': 'templates/reviewer.md'}
+TEMPLATES = {'author': 'templates/author.md', 'reviewer': 'templates/reviewer.md'}
 STORAGE_TEXT = {
     'github': 'GitHub (recommended): a private online copy of your project, with its whole history.',
     'gdrive': 'Google Drive: your project folder inside Google Drive, history kept on this computer.',
@@ -81,7 +81,7 @@ AGENTS = {
                'login': 'claude, then type /login'},
 }
 AGENT_ORDER = ('codex', 'claude')
-PREFERRED = {'coder': 'codex', 'reviewer': 'claude'}
+PREFERRED = {'author': 'codex', 'reviewer': 'claude'}
 README = '# {name}\n\nThis project is developed with Orkestrator.\n'
 # Syntax check without writing any file (compileall would leave __pycache__ folders in the project).
 SYNTAX_CHECK = ('import ast, pathlib, sys\n'
@@ -151,6 +151,16 @@ Evidence:
 
 # --- options (non-interactive mode) ---------------------------------------------------------------
 
+class SameOption(argparse.Action):
+    """An option with an earlier name (V50): giving it twice with different values is an error."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) not in (None, values):
+            raise argparse.ArgumentError(self, 'two names of the same option, given with different values: '
+                                               f'keep only {self.option_strings[0]}')
+        setattr(namespace, self.dest, values)
+
+
 def add_options(sp):
     sp.add_argument('--name', help='project name; with it the wizard asks nothing')
     sp.add_argument('--storage', choices=('github', 'gdrive', 'local'),
@@ -160,9 +170,11 @@ def add_options(sp):
     sp.add_argument('--github-url', metavar='URL', help='address of the GitHub repository')
     sp.add_argument('--create-github-repo', action='store_true', help='create the repository with gh')
     sp.add_argument('--public', action='store_true', help='with --create-github-repo: public instead of private')
-    sp.add_argument('--coder', choices=AGENT_ORDER, help='AI assistant that writes the code')
+    sp.add_argument('--author', '--coder', action=SameOption, choices=AGENT_ORDER,
+                    help='AI assistant that writes the code (--coder is the earlier name)')
     sp.add_argument('--reviewer', choices=AGENT_ORDER, help='AI assistant that checks the code')
-    sp.add_argument('--coders', type=int, metavar='N', help='how many tasks can be written at the same time')
+    sp.add_argument('--authors', '--coders', action=SameOption, type=int, metavar='N',
+                    help='how many tasks can be written at the same time (--coders is the earlier name)')
     sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS, help='how often your permission is asked')
     sp.add_argument('--validation', metavar='COMMAND', help='command run on every change')
     sp.add_argument('--auto-update', choices=('on', 'off'), help='let Orkestrator install its new versions by itself')
@@ -565,7 +577,7 @@ def try_check(ctx, command, files):
 
 
 READ_STDIN = 'Read the instructions on standard input.'
-# {program: (command of the coder, command of the reviewer)}. The coder changes files only in the folder
+# {program: (command of the author, command of the reviewer)}. The author changes files only in the folder
 # it works in; the reviewer changes nothing (V28, V4UX-18).
 #   codex   the sandbox of the program: workspace-write / read-only (as in the examples of the engine);
 #   claude  acceptEdits: file changes are accepted in the working folder, anything else that needs a
@@ -587,35 +599,35 @@ def agent_config(cli, role, sessions):
     """Settings of one AI assistant. A review is always read-only; the assistant that only reviews has no
     command that can change files."""
     write, read = AGENT_COMMANDS[cli]
-    agent = {'adapter': ADAPTERS[cli], 'command': list(write if role == 'coder' else read),
+    agent = {'adapter': ADAPTERS[cli], 'command': list(write if role == 'author' else read),
              'commands': {'review': list(read)}}
     agent['capabilities'] = ['code', 'review']
     agent['max_sessions'] = sessions
-    agent['instructions'] = {'code': TEMPLATES['coder']} if role == 'coder' else {'review': TEMPLATES['reviewer']}
+    agent['instructions'] = {'code': TEMPLATES['author']} if role == 'author' else {'review': TEMPLATES['reviewer']}
     return agent
 
 
-def agent_ids(coder, reviewer):
+def agent_ids(author, reviewer):
     """Two different assistants, also when both use the same program."""
-    if coder != reviewer:
-        return coder, reviewer
-    return f'{coder}-coder', f'{reviewer}-reviewer'
+    if author != reviewer:
+        return author, reviewer
+    return f'{author}-author', f'{reviewer}-reviewer'
 
 
 def build_project(answers):
-    """project.json for the answers. Raises ValueError if coder and reviewer would be the same assistant."""
-    coder_id, reviewer_id = agent_ids(answers['coder'], answers['reviewer'])
-    if coder_id == reviewer_id:
-        raise ValueError('coder and reviewer must be two different assistants')
-    coders = answers['coders']
+    """project.json for the answers. Raises ValueError if author and reviewer would be the same assistant."""
+    author_id, reviewer_id = agent_ids(answers['author'], answers['reviewer'])
+    if author_id == reviewer_id:
+        raise ValueError('author and reviewer must be two different assistants')
+    authors = answers['authors']
     data = {
         'schema_version': 1,
         'project': {'id': answers['id'], 'name': answers['name']},
         'autonomy': answers['autonomy'],
-        'workers': {'development': coders},
-        'agents': {coder_id: agent_config(answers['coder'], 'coder', coders),
+        'workers': {'development': authors},
+        'agents': {author_id: agent_config(answers['author'], 'author', authors),
                    reviewer_id: agent_config(answers['reviewer'], 'reviewer', 1)},
-        'roles': {'coder': coder_id, 'reviewer': reviewer_id},
+        'roles': {'author': author_id, 'reviewer': reviewer_id},
         'validation': {'steps': [{'name': answers['check_name'], 'command': answers['check']}]},
         'governance': {'humans': {'human': {'roles': ['operator']}}, 'plan_approvers': ['operator'],
                        'question_routing': {'default': 'operator'}},
@@ -750,7 +762,7 @@ class Wizard:
         self.step_name()
         self.step_storage()
         self.step_agents(agents)
-        self.step_coders()
+        self.step_authors()
         self.step_autonomy()
         self.step_check()
         self.step_updates()
@@ -1225,7 +1237,7 @@ class Wizard:
     def step_agents(self, agents):
         found = [cli for cli in AGENT_ORDER if cli in agents]
         if not self.scripted:
-            self.explain(3, 'AI assistants', 'One assistant writes the code (coder), another one checks it '
+            self.explain(3, 'AI assistants', 'One assistant writes the code (author), another one checks it '
                                              '(reviewer).')
         for cli in found:
             info = agents[cli]
@@ -1235,43 +1247,43 @@ class Wizard:
             elif info['signed_in'] is None and info['works']:
                 note += f" (make sure you signed in once: {AGENTS[cli]['login']})"
             self.say(f"Found: {AGENTS[cli]['label']}{note}", 'OK' if info['works'] else 'WARN')
-        coder_default = PREFERRED['coder'] if PREFERRED['coder'] in found else found[0]
-        others = [c for c in found if c != coder_default]
+        author_default = PREFERRED['author'] if PREFERRED['author'] in found else found[0]
+        others = [c for c in found if c != author_default]
         reviewer_default = PREFERRED['reviewer'] if PREFERRED['reviewer'] in others else (others or found)[0]
         labels = [(cli, AGENTS[cli]['label']) for cli in found]
         if self.scripted:
-            coder = self.opt('coder') or coder_default
-            reviewer = self.opt('reviewer') or (reviewer_default if coder == coder_default
-                                               else next((c for c in found if c != coder), coder))
-            for cli in (coder, reviewer):
+            author = self.opt('author') or author_default
+            reviewer = self.opt('reviewer') or (reviewer_default if author == author_default
+                                               else next((c for c in found if c != author), author))
+            for cli in (author, reviewer):
                 if cli not in found:
                     raise Stop(f'{AGENTS[cli]["label"]} was not found on this computer.', 1)
         else:
             if len(found) == 1:
                 self.say(f"Only {AGENTS[found[0]]['label']} was found: it works as two separate assistants, one "
                          'writes the code and the other one checks it.')
-            coder = self.choose('Which assistant writes the code?', labels, coder_default)
+            author = self.choose('Which assistant writes the code?', labels, author_default)
             reviewer = self.choose('Which assistant checks the code?', labels,
-                                   reviewer_default if coder == coder_default
-                                   else next((c for c in found if c != coder), coder))
-            if coder == reviewer and len(found) > 1:
+                                   reviewer_default if author == author_default
+                                   else next((c for c in found if c != author), author))
+            if author == reviewer and len(found) > 1:
                 self.say('The same program does both jobs, as two separate assistants. A different program '
                          'usually checks the work more independently.', 'WARN')
-        self.answers.update(coder=coder, reviewer=reviewer)
+        self.answers.update(author=author, reviewer=reviewer)
 
-    # 4) coders at the same time
-    def step_coders(self):
+    # 4) authors at the same time
+    def step_authors(self):
         if self.scripted:
-            count = 1 if self.opt('coders') is None else self.opt('coders')
-            if not 1 <= count <= MAX_CODERS:
-                raise Stop(f'--coders: write a number from 1 to {MAX_CODERS}.', 2)
+            count = 1 if self.opt('authors') is None else self.opt('authors')
+            if not 1 <= count <= MAX_AUTHORS:
+                raise Stop(f'--authors: write a number from 1 to {MAX_AUTHORS}.', 2)
         else:
-            self.explain(4, 'Coders at the same time', 'More coders finish sooner, but use up your AI '
-                                                      'subscription faster. One reviewer checks all their work.')
-            count = int(self.choose('How many coders should work at the same time?',
+            self.explain(4, 'Authors at the same time', 'More authors finish sooner, but use up your AI '
+                                                       'subscription faster. One reviewer checks all their work.')
+            count = int(self.choose('How many authors should work at the same time?',
                                     [(str(n), str(n) + (' (uses the subscription faster)' if n > 1 else ''))
-                                     for n in range(1, MAX_CODERS + 1)], '1'))
-        self.answers['coders'] = count
+                                     for n in range(1, MAX_AUTHORS + 1)], '1'))
+        self.answers['authors'] = count
 
     # 5) autonomy
     def step_autonomy(self):
@@ -1400,9 +1412,9 @@ class Wizard:
         else:
             where = 'Google Drive' if ans['storage'] == 'gdrive' else 'this computer'
             self.say(f"  Project folder ({where}): {ans['project_dir']}" + (' (new)' if self.create_dir else ''))
-        self.say(f"  Writes the code: {AGENTS[ans['coder']]['label']}   Checks the code: "
+        self.say(f"  Writes the code: {AGENTS[ans['author']]['label']}   Checks the code: "
                  f"{AGENTS[ans['reviewer']]['label']}")
-        self.say(f"  Coders at the same time: {ans['coders']}")
+        self.say(f"  Authors at the same time: {ans['authors']}")
         self.say(f"  How much it asks you: {ans['autonomy']}, {AUTONOMY_TEXT[ans['autonomy']]}")
         self.say(f"  Automatic check: {ans['check_text'][:100]}")
         self.say(f"  Orkestrator's files for this project: {ans['instance']}")
@@ -1445,7 +1457,7 @@ class Wizard:
         return self.finished(dest)
 
     def texts(self):
-        return {TEMPLATES['coder']: CODER_TEMPLATE, TEMPLATES['reviewer']: REVIEWER_TEMPLATE,
+        return {TEMPLATES['author']: CODER_TEMPLATE, TEMPLATES['reviewer']: REVIEWER_TEMPLATE,
                 'plan.json': json.dumps({'schema_version': 1, 'tasks': []}, indent=2) + '\n',
                 'project.json': json.dumps(build_project(self.answers), indent=2, ensure_ascii=False) + '\n'}
 

@@ -23,7 +23,7 @@ class ArrivedMeanwhile(V32Case):
     """X02: the destination is checked again, and held, after the answers."""
 
     def test_file_created_at_the_last_question_survives(self):  # plan.json is the verifier's proof
-        for i, name in enumerate(('plan.json', 'project.json', 'notes.txt', 'templates/coder.md')):
+        for i, name in enumerate(('plan.json', 'project.json', 'notes.txt', 'templates/author.md')):
             with self.subTest(name):
                 instance = self.engine_instances / f'demo-{i}'
                 target = instance / name
@@ -291,7 +291,7 @@ class DiskErrors(V32Case):
         return patch.object(Path, 'write_text', write_text)
 
     def test_write_error_leaves_nothing_and_can_be_repeated(self):  # reviewer.md is the verifier's proof
-        for name in ('coder.md', 'reviewer.md'):
+        for name in ('author.md', 'reviewer.md'):
             with self.subTest(name):
                 with self.failing_write(name):
                     self.assert_clean_stop(self.new(*self.LOCAL), 1)
@@ -338,7 +338,7 @@ class DiskErrors(V32Case):
     def test_leftovers_of_a_computer_switched_off_do_not_block(self):
         staging = self.demo / ('.orchestrator-new-' + '0' * 16)
         (staging / 'templates').mkdir(parents=True)
-        (staging / 'templates' / 'coder.md').write_text('half', encoding='utf-8')
+        (staging / 'templates' / 'author.md').write_text('half', encoding='utf-8')
         (self.demo / 'instance.lock').touch()
         self.assertEqual(self.new(*self.LOCAL), 0, self.text)
         self.assertFalse(staging.exists())

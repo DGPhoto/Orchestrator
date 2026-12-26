@@ -85,7 +85,7 @@ class NothingUncertainIsRemoved(V32Case):
 
     def test_file_changed_before_an_interruption_is_kept(self):
         def publish(dest):
-            (dest.staging / 'templates' / 'coder.md').write_text('keep', encoding='utf-8')
+            (dest.staging / 'templates' / 'author.md').write_text('keep', encoding='utf-8')
             raise KeyboardInterrupt
         with patch.object(project_files.Destination, 'publish', publish):
             self.assertEqual(self.new(*self.LOCAL), 130)
@@ -302,7 +302,7 @@ class RepeatableAfterAnError(V32Case):
 
         def unlink(path, *a, **kw):
             if isinstance(path, str) and '.orchestrator-new-' in path and path.endswith(
-                    os.sep + os.path.join('templates', 'coder.md')):
+                    os.sep + os.path.join('templates', 'author.md')):
                 raise PermissionError(errno.EACCES, 'in use', path)
             return real(path, *a, **kw)
         with patch('os.unlink', unlink):

@@ -141,7 +141,7 @@ class PlainEnglish(V03Case):
         (self.instance / 'project.json').write_text('{}', encoding='utf-8')
         self.assertEqual(self.ork('doctor'), 1)
         self.assertPlain(self.text)
-        for key in ('project.id', 'repositories', 'agents', 'roles.coder'):
+        for key in ('project.id', 'repositories', 'agents', 'roles.author'):
             self.assertIn(key, self.text)
 
     def test_broken_json_points_to_the_place(self):

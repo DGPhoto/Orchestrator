@@ -130,7 +130,7 @@ class NamesOfTheSettings(Case):
             (lambda d: d['agents'][coder].update(capabilities=[]), f'agents.{coder}.capabilities'),
             (lambda d: d['agents'][reviewer].update(capabilities=[]), f'agents.{reviewer}.capabilities'),
             (lambda d: d['roles'].update(reviewer=coder), 'roles.reviewer'),
-            (lambda d: d['roles'].pop('coder'), 'roles.coder'),
+            (lambda d: d['roles'].pop('coder'), 'roles.author'),
             (lambda d: d.update(schema_version=2), 'schema_version'),
             (lambda d: d.update(project={}), 'project.id'),
             (lambda d: d['agents'].update({'my agent': d['agents'][coder]}), 'agents'),

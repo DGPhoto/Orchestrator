@@ -9,6 +9,7 @@ import fnmatch
 import json
 import re
 
+from .roles import AUTHOR, EARLIER_AUTHOR, canonical_role
 from .util import OrchestratorError, canonical_json, sha256_bytes
 
 
@@ -74,7 +75,18 @@ def plan_text(plan):
     return json.dumps(plan, indent=2, ensure_ascii=False) + '\n'
 
 
+def same_role_names(task):
+    """The task with one name for the role of the author in ``required_roles``: the earlier one, so that the
+    fingerprints already saved stay valid and the new name alone is not a change of the task (V50)."""
+    roles = task.get('required_roles') if isinstance(task, dict) else None
+    if not isinstance(roles, list) or AUTHOR not in roles:
+        return task
+    return {**task, 'required_roles': [EARLIER_AUTHOR if r == AUTHOR else r for r in roles]}
+
+
 def plan_hash(plan):
+    if isinstance(plan, dict) and isinstance(plan.get('tasks'), list):
+        plan = {**plan, 'tasks': [same_role_names(t) for t in plan['tasks']]}
     return sha256_bytes(canonical_json(plan).encode('utf-8'))
 
 
@@ -272,7 +284,7 @@ def validate_plan(plan, config=None, workers=1, previous=None):
                 if not known or (names not in (None, 'default') and (not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in known for n in names) or len(set(names)) != len(names))):
                     errors.append(f'{tid}: the selection of checks is empty or not valid')
             for svc in t.get('required_roles', []):
-                if svc not in config.data.get('roles', {}):
+                if canonical_role(svc) not in config.data.get('roles', {}):
                     errors.append(f'{tid}: role not configured {svc}')
     # cicli
     graph = {t.get('id'): [d for d in t.get('depends_on', []) if d in idset] for t in tasks}
@@ -300,10 +312,14 @@ def validate_plan(plan, config=None, workers=1, previous=None):
     return errors, warnings
 
 
+def _comparable(plan):
+    return {tid: same_role_names(t) for tid, t in tasks_by_id(plan).items()}
+
+
 def compare_revisions(old, new, done_ids):
     """Errori se la nuova revisione altera il significato di task completati o li rimuove."""
     errors = []
-    old_t, new_t = tasks_by_id(old), tasks_by_id(new)
+    old_t, new_t = _comparable(old), _comparable(new)
     for tid in done_ids:
         if tid not in old_t:
             continue
@@ -317,7 +333,7 @@ def compare_revisions(old, new, done_ids):
 
 
 def delta(old, new):
-    old_t, new_t = tasks_by_id(old or {'tasks': []}), tasks_by_id(new)
+    old_t, new_t = _comparable(old or {'tasks': []}), _comparable(new)
     added = sorted(set(new_t) - set(old_t))
     removed = sorted(set(old_t) - set(new_t))
     changed = {}

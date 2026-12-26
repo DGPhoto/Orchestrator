@@ -87,7 +87,7 @@ class Notes(unittest.TestCase):
 
     def test_later_functions_are_only_in_the_list_of_rc2(self):
         later = ('--resume', 'ork progress', 'ork report', 'More than one project at a time', 'second review',
-                 'Changing the coder', 'Sharing the work between subscriptions')
+                 'Changing the author', 'Sharing the work between subscriptions')
         before, coming = read('docs/V4-RELEASE-NOTES.md').split('## Coming in 4.0 rc2')
         for words in later:
             self.assertIn(words, coming)

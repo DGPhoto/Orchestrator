@@ -62,7 +62,7 @@ These are planned and **not** in this version. Typing one of these commands only
 - `ork start --resume`, to continue an earlier work session from a list, and the history of the sessions.
 - `ork progress` and `ork report`, to see and share how the work is going.
 - More than one project at a time.
-- Changing the coder and the reviewer of a running project, and warnings when a subscription is almost used up.
+- Changing the author and the reviewer of a running project, and warnings when a subscription is almost used up.
 - Sharing the work between subscriptions, so that none is used up before the others.
 - A second review by another AI assistant.
 - Small improvements of the installation.

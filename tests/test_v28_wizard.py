@@ -257,7 +257,7 @@ class AgentCommands(Case):
                                   '--reviewer', reviewer), 0, self.text)
         cfg = self.project(f'{coder}-{reviewer}')
         out = []
-        for role, mode in (('coder', 'code'), ('reviewer', 'review')):
+        for role, mode in (('author', 'code'), ('reviewer', 'review')):
             aid = cfg.data['roles'][role]
             agent = cfg.agents[aid]
             adapter = REGISTRY[agent['adapter']](aid, agent, {})

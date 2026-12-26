@@ -46,7 +46,7 @@ from .util import (Clock, LockBusy, OrchestratorError, ProcessLock, iso, pid_ali
 
 EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
 CARRIED_OUT = '.carried-out.json'  # end of the name of a stop carried out that no saved state records (V43)
-AGENT_STEPS = {STEP_DEVELOP: 'coder', STEP_REVIEW: 'reviewer'}
+AGENT_STEPS = {STEP_DEVELOP: 'author', STEP_REVIEW: 'reviewer'}
 SECONDS_KEY = {STEP_DEVELOP: 'development_seconds', STEP_PUBLISH: 'validation_seconds',
                STEP_REVIEW: 'review_seconds', STEP_INTEGRATE: 'integration_seconds'}
 
@@ -744,7 +744,7 @@ class Service:
         for aid, agent in candidate.agents.items():
             if agent != self.config.agents.get(aid):
                 make_adapter(aid, agent, candidate.data['env'], self.clock)
-        for role, mode in (('coder', 'code'), ('reviewer', 'review')):
+        for role, mode in (('author', 'code'), ('reviewer', 'review')):
             path = candidate.instructions_path(role, mode)
             if path is None or path == self.config.instructions_path(role, mode):
                 continue
@@ -761,9 +761,9 @@ class Service:
                     if aid in candidate.agents and agent['adapter'] != candidate.agents[aid]['adapter']}
         if roles_changed:
             for t in self.store.tasks().values():
-                # Work of an earlier version has no author recorded: until now it was of the coder.
+                # Work of an earlier version has no author recorded: until now it was of the author in charge.
                 if t.get('started') and t.get('status') != DONE and not t.get('developed_by'):
-                    t['developed_by'] = old.role_agent('coder')
+                    t['developed_by'] = old.role_agent('author')
                     self.store.save_task(t)
         self.config = candidate
         self.pipeline.cfg = candidate
@@ -1215,7 +1215,7 @@ class Service:
             states[tid] = s
 
     def quota_hold(self, s, step, probe=True):
-        """Hold while the coder has less than `min_remaining_percent` left.
+        """Hold while the author has less than `min_remaining_percent` left.
         ``probe=False``: only a wait already recorded, no question to the AI service."""
         if step != STEP_DEVELOP or (s or {}).get('protocol_recovery') is not None:
             return None

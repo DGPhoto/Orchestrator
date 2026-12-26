@@ -212,10 +212,13 @@
     },
     "roles": {
       "type": "object",
-      "required": [
-        "coder",
-        "reviewer"
-      ]
+      "required": ["reviewer"],
+      "anyOf": [{"required": ["author"]}, {"required": ["coder"]}],
+      "properties": {
+        "author": {"type": "string", "description": "Agent that does the work."},
+        "coder": {"type": "string", "description": "Earlier name of author, still accepted. If both are present they must be equal."},
+        "reviewer": {"type": "string", "description": "Agent that checks the work: never the same as author."}
+      }
     },
     "workers": {
       "type": "object"

@@ -236,7 +236,7 @@ def assistant_name(cfg, aid):
     if program not in AGENTS:
         return str(aid)
     label = AGENTS[program]['label']
-    return label if aid in (program, f'{program}-coder', f'{program}-reviewer') else f'{label}, named "{aid}"'
+    return label if aid in (program, *(f'{program}-{role}' for role in ('author', 'coder', 'reviewer'))) else f'{label}, named "{aid}"'
 
 
 def check_text(step):
@@ -420,8 +420,8 @@ class Menu:
         project = cfg.data.get('project') or {}
         self.say(f"Name: {project.get('name') or project.get('id') or instance.name}")
         roles = cfg.data.get('roles') or {}
-        if roles.get('coder'):
-            self.say(f"AI assistant that writes the code: {assistant_name(cfg, roles['coder'])}")
+        if roles.get('author'):
+            self.say(f"AI assistant that writes the code: {assistant_name(cfg, roles['author'])}")
         if roles.get('reviewer'):
             self.say(f"AI assistant that checks the code: {assistant_name(cfg, roles['reviewer'])}")
         steps = [check_text(s) for s in cfg.data['validation']['steps'] if isinstance(s, dict)]
