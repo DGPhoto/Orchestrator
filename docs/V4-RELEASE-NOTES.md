@@ -1,5 +1,7 @@
 # Orkestrator 4.0 rc1 — release notes
 
+Version `4.0.0-rc1`, a release candidate: try it on projects of which you have a copy.
+
 Orkestrator is the new name of the product. Everything you read says Orkestrator; your projects, their files and your
 settings stay where they are.
 
@@ -20,7 +22,18 @@ settings stay where they are.
 - **Updates** with `ork update`, also automatic if you choose so.
 - **Protection of your files**: backups, no silent overwriting, temporary and lock files are left alone.
 
-## Updating from an earlier version
+## Updating from version 3
+
+Projects of version 3 work with version 4: nothing is converted, and the commands of version 3 still exist.
+
+- Stop version 3 and make a backup copy of the folder of your project settings.
+- Install version 4 in a **new** folder: the installer does not write over the version 3 program.
+- Open the project with `ork start --instance "FOLDER"`. The first time, Orkestrator may ask who you are.
+- Every step, and the way back to version 3, are in section 14 of the guide
+  ([English](guide/QUICKSTART-EN.md), [Italiano](guide/GUIDA-RAPIDA-IT.md)). What stays the same and what changes is in
+  the [changelog](../CHANGELOG.md).
+
+## Updating from a trial version of 4.0
 
 - Install over the present installation. It is found and updated where it is, also in a folder with the earlier name:
   nothing has to be moved, and `ork doctor` names that folder.
@@ -30,7 +43,8 @@ settings stay where they are.
   Linux.
 - Scripts that call `orchestrator` must call `ork` or `orkestrator`. `python -m orchestrator` works as before.
 - The project now lives at `https://github.com/DGPhoto/Orkestrator.git`. An installation that uses the earlier address
-  moves to this one by itself; an address chosen by you is kept.
+  moves to this one by itself; an address chosen by you is kept. The repository was
+  renamed from `github.com/dgphoto/orchestrator`: that address redirects to the new one.
 - Questions and logs written by an earlier version keep their words; new ones are in English.
 
 ## Known limits
@@ -49,3 +63,6 @@ These are planned and **not** in this version. Typing one of these commands only
 - `ork progress` and `ork report`, to see and share how the work is going.
 - More than one project at a time.
 - Changing the coder and the reviewer of a running project, and warnings when a subscription is almost used up.
+- Sharing the work between subscriptions, so that none is used up before the others.
+- A second review by another AI assistant.
+- Small improvements of the installation.

@@ -197,3 +197,5 @@ ricontrolla che l'istanza sia ancora un'istanza Orkestrator e ancora ferma.
 - Versione `4.0.0-rc1`, CHANGELOG, note di aggiornamento da 3.x, test end-to-end ermetico:
   installazione in cartella temporanea → `new-project` in modo `local` con agenti finti → `start` →
   un task completato → cartella di progetto aggiornata → `stop`.
+- Dettagli e verifiche manuali sui tre sistemi in `docs/V4-V09.md`; note per l'utente in `docs/V4-RELEASE-NOTES.md`.
+- Nessun tag in questo task: lo crea l'operatore dopo la review.
