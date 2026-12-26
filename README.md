@@ -1,5 +1,9 @@
 # Orkestrator
 
+<p align="center">
+  <img src="assets/orkestrator-logo.png" alt="Orkestrator — orc orchestra conductor" width="320">
+</p>
+
 ## Start here
 
 New to Orkestrator, or never used a command line? Follow the step-by-step guide for beginners,
