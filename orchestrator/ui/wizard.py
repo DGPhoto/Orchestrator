@@ -43,7 +43,7 @@ from ..core.plan import AUTONOMY_LEVELS, DEFAULT_AUTONOMY
 from ..core.procs import cmd_command
 from ..core.storage import ENGINE_IDENTITY, folder_name, scan
 from ..core.util import OrchestratorError
-from . import commands, gitobjects, home, project_files
+from . import commands, gitobjects, home, project_files, updates
 from .activity import check_reason, useful_lines
 from .commands import GIT_FIX, GIT_FIX_DEFAULT, Stop, engine_state, one_line, others_running, project_name
 from .project_files import LinkFound, inside, plain_error, shown_names, typed_path
@@ -164,6 +164,8 @@ def add_options(sp):
     sp.add_argument('--coders', type=int, metavar='N')
     sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS)
     sp.add_argument('--validation', metavar='COMMAND', help='command run on every change')
+    sp.add_argument('--auto-update', choices=('on', 'off'), help='let Orchestrator install its new versions by itself')
+    sp.add_argument('--update-channel', choices=updates.CHANNELS, help='versions to install by itself')
     sp.add_argument('--instance-dir', metavar='FOLDER', help='where Orchestrator keeps this project')
     sp.add_argument('--yes', action='store_true', help='confirm folder creation and replacements')
     sp.add_argument('--publish-files', action='store_true',
@@ -686,6 +688,7 @@ class Wizard:
         self.manifest = None
         self.sign_in_offered = False
         self.online = ''  # what already exists online if the creation stops halfway
+        self.updates = None         # (auto or None, channel or None) for ork settings
         self.told = False           # Ctrl+C: what exists was already said, or the project was created
 
     def opt(self, name):
@@ -749,6 +752,7 @@ class Wizard:
         self.step_coders()
         self.step_autonomy()
         self.step_check()
+        self.step_updates()
         if not self.summary():
             self.say('Nothing was created.')
             return 0
@@ -1355,6 +1359,35 @@ class Wizard:
         return command if command and command[0].strip() else []
 
     # summary and creation
+    # Orchestrator itself: asked once for the whole installation, not for each project (V11)
+    def step_updates(self):
+        auto, channel = self.opt('auto_update'), self.opt('update_channel')
+        if auto or channel:
+            self.updates = (auto and auto == 'on', channel)
+            return
+        policy = updates.read_policy(self.ctx.engine)
+        if self.scripted or policy is None or policy.chosen:
+            return
+        self.say('')
+        self.say('Updates of Orchestrator', 'INFO')
+        self.say('   A new version is installed only when no work is in progress, and removed if it does not work. '
+                 'You can change this later in Project settings.')
+        self.updates = updates.ask_updates(self.io, updates.choice_of(policy))
+
+    def save_updates(self):
+        """The project exists: nothing here can undo it."""
+        engine = self.ctx.engine
+        try:
+            if not updates.ensure_settings(engine, self.ctx.python, self.ctx.which('git')):
+                if self.updates:
+                    self.say(updates.NOT_INSTALLED, 'WARN')
+            elif self.updates:
+                policy = updates.change_settings(engine, auto=self.updates[0], channel=self.updates[1], asked=True)
+                self.say('Automatic updates of Orchestrator: ' + updates.policy_text(policy))
+        except OSError as ex:
+            self.say(f'The choice about the updates of Orchestrator could not be saved: {plain_error(ex)}. '
+                     'Set it with: ork settings', 'WARN')
+
     def summary(self):
         ans = self.answers
         self.say('')
@@ -1543,6 +1576,7 @@ class Wizard:
         self.say('')
         self.say(f"The project \"{ans['name']}\" was created" + (' and is now your default project.' if default else '.'),
                  'OK')
+        self.save_updates()
         if ans['storage'] != 'github' and not self.ctx.which('git'):
             self.say('git is missing: Orchestrator needs it to keep the versions. '
                      + GIT_FIX.get(self.ctx.platform, GIT_FIX_DEFAULT), 'WARN')

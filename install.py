@@ -47,6 +47,11 @@ MANIFEST = '.orchestrator-install.json'
 INSTALL_LOCK = '.orchestrator-install.lock'      # held while the installation changes the engine folder
 KEPT = 'kept-files'                              # files the installation did not make are moved here
 PYTHON_FILE = 'launchers/python-path'            # the Python checked by the installation, for the launchers
+UPDATE_SETTINGS = 'supervisor.json'              # automatic updates: settings (V11, orchestrator/ui/updates.py)
+UPDATE_FOLDER = 'updates'                        # automatic updates: downloaded versions and records
+# Made by the automatic updates in UPDATE_FOLDER: the only names that a removal deletes there.
+UPDATE_RECORDS = re.compile(r'(current|update-state)\.json(\.damaged-\d+|\.\d+\.tmp)?|(update|switch|uses)\.lock')
+UPDATE_ENGINES = re.compile(r'\d+\.\d+\.\d+(-rc\d+)?-[0-9a-f]{40,64}|\.(stage|trash)-.*')
 # What the installation copies into the engine folder. Anything else there is left alone.
 ENGINE_ITEMS = ('orchestrator', 'supervisor_runtime', 'schemas', 'launchers', 'examples', 'docs',
                 'README.md', 'CHANGELOG.md', 'LICENSE', 'install.py', 'install.cmd', 'install.command')
@@ -975,6 +980,93 @@ def refresh_root_launchers(c, target, files, kept):
     return items
 
 
+# --- automatic updates (V11) -----------------------------------------------------------------
+
+class UpdatesHeld:
+    """While the files of the installation change, no automatic update can act. ``ork update`` may be running
+    with no project open, so the locks of the projects are not enough."""
+
+    def __init__(self, target, action):
+        self.folder, self.action, self.lock = target / UPDATE_FOLDER, action, None
+
+    def __enter__(self):
+        if self.folder.is_dir():
+            from supervisor_runtime.local import Lock
+            from supervisor_runtime.updates import LOCK_FILE
+            lock = Lock(self.folder / LOCK_FILE)
+            if not lock.acquire():
+                raise Refused('Orchestrator is installing an update by itself in {}. Wait a few minutes, then run '
+                              'the {} again. Nothing was changed.'.format(self.folder.parent, self.action), EXIT_BUSY)
+            self.lock = lock
+        return self
+
+    def release(self):
+        if self.lock is not None:
+            self.lock.release()
+            self.lock = None
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+def set_up_updates(s, target):
+    """The version just installed is the one to start, and the settings have the right paths for this computer.
+    What the person chose (on or off, which versions) is kept. Call it inside ``UpdatesHeld``."""
+    from orchestrator.ui import updates
+    from supervisor_runtime.updates import forget_selection
+    c = s.c
+    if (target / UPDATE_FOLDER).is_dir():
+        forget_selection(target / UPDATE_FOLDER, locked=True)
+    path = target / UPDATE_SETTINGS
+    previous = None
+    if path.is_file():
+        if updates.read_policy(target).damaged:
+            os.replace(str(path), str(path.with_name(path.name + '.damaged')))
+            s.say('The settings of the automatic updates could not be read: they were made again. Check them with: '
+                  'ork settings', 'WARN')
+        else:
+            previous = json.loads(path.read_text(encoding='utf-8-sig'))
+    updates.write_json(path, updates.new_settings(target, c.python, c.which('git'), previous))
+
+
+def remove_updates(target):
+    """Removal: the downloaded versions, their records and the settings. Any other file stays."""
+    folder = target / UPDATE_FOLDER
+    for path in (target / UPDATE_SETTINGS, target / (UPDATE_SETTINGS + '.damaged')):
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    engines = folder / 'engines'
+    if engines.is_dir() and not engines.is_symlink():
+        for child in list(engines.iterdir()):
+            if UPDATE_ENGINES.fullmatch(child.name) and not child.is_symlink():
+                remove_tree(child)
+    for name in ('mirror.git', 'uses'):
+        if (folder / name).is_dir() and not (folder / name).is_symlink():
+            remove_tree(folder / name)
+    for child in list(folder.iterdir()):
+        if UPDATE_RECORDS.fullmatch(child.name) and child.is_file():
+            child.unlink()
+    for path in (engines, folder):
+        try:
+            path.rmdir()                                # only if nothing else is left
+        except OSError:
+            pass
+
+
+def remove_tree(path):
+    """Windows: the files that git keeps are read-only, and must be made writable before deleting them."""
+    def again(function, name, _error):
+        try:
+            os.chmod(name, stat.S_IWRITE | stat.S_IREAD)
+            function(name)
+        except OSError:
+            pass
+    shutil.rmtree(str(path), onerror=again)
+
+
 # --- shortcuts -------------------------------------------------------------------------------
 
 def _ps_quote(text):
@@ -1515,11 +1607,12 @@ def install(s):
             check_target(c, kind, target)
             previous = read_manifest(target) or {}
             names = managed_names(kind, previous)
-            with ProjectsHeld(c, target, 'installation', check=kind != 'new'):
+            with ProjectsHeld(c, target, 'installation', check=kind != 'new'), UpdatesHeld(target, 'installation'):
                 check_overlap(target, names, project_places(c, target), 'installation')
                 if kind == 'update':
                     confirm_replacing(s, target, names, previous)
                 manifest = install_files(s, target, kind, previous, version)
+                set_up_updates(s, target)
                 finish_install(s, target, manifest, previous)
     except BaseException:
         if lock.created:                                # nothing was installed: no empty folder left
@@ -1836,7 +1929,7 @@ def remove_installation(s, target, manifest):
         names |= set(_names(manifest.get('items'))) | set(ENGINE_ITEMS)
     inventory = read_inventory(manifest)
     kept = None
-    with ProjectsHeld(c, target, 'removal'):
+    with ProjectsHeld(c, target, 'removal'), UpdatesHeld(target, 'removal') as updating:
         check_overlap(target, names, project_places(c, target), 'removal')
         s.say('This removes Orchestrator from {}, its icons and its entry in your command list (PATH).'
               .format(target))
@@ -1853,6 +1946,11 @@ def remove_installation(s, target, manifest):
             kept = retire(c, target, names, inventory or {})
         except OSError as ex:
             s.say('Could not remove every file of Orchestrator: {}'.format(ex), 'WARN')
+        updating.release()                              # Windows cannot delete a lock file that is held
+        try:
+            remove_updates(target)
+        except OSError as ex:
+            s.say('Could not remove every downloaded version of Orchestrator: {}'.format(ex), 'WARN')
         try:
             (target / MANIFEST).unlink()
         except OSError:

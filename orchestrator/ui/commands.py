@@ -1334,6 +1334,13 @@ HELP = """Orchestrator commands:
 Every command uses your default project; add --instance FOLDER to use another project folder."""
 
 
+# Shown after HELP, whose exact text is also in the guides (docs/guide).
+HELP_UPDATES = """New versions of Orchestrator:
+  ork update          Look for a new version and install it now (--check: only look)
+  ork settings        Show or change the automatic updates
+                      (--auto-update on|off --update-channel stable|preview)"""
+
+
 def cmd_version(a, ctx):
     v = ctx.version_info
     ctx.write(f'Orchestrator {__version__} (Python {v[0]}.{v[1]}.{v[2]})')
@@ -1342,6 +1349,7 @@ def cmd_version(a, ctx):
 
 def cmd_help(a, ctx):
     ctx.write(HELP)
+    ctx.write(HELP_UPDATES)
     return 0
 
 
@@ -1367,6 +1375,16 @@ def cmd_task(a, ctx):
         return 1
 
 
+def cmd_update(a, ctx):
+    from .updates import cmd_update as run
+    return run(a, ctx)
+
+
+def cmd_settings(a, ctx):
+    from .updates import cmd_settings as run
+    return run(a, ctx)
+
+
 def cmd_new_project(a, ctx):
     from .wizard import cmd_new_project as run_wizard
     return run_wizard(a, ctx)
@@ -1377,6 +1395,7 @@ COMMANDS = {
     'log': cmd_log, 'questions': cmd_questions, 'answer': cmd_answer, 'doctor': cmd_doctor,
     'version': cmd_version, 'help': cmd_help,
     'menu': cmd_menu, 'new-project': cmd_new_project, 'task': cmd_task,
+    'update': cmd_update, 'settings': cmd_settings,
 }
 DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
@@ -1401,6 +1420,10 @@ def parser():
     sp.add_argument('--wait', type=float, default=600, metavar='SECONDS')
     for name in ('pause', 'resume', 'status', 'questions', 'doctor', 'version', 'help', 'menu'):
         add(name)
+    add('update').add_argument('--check', action='store_true')
+    sp = add('settings')
+    sp.add_argument('--auto-update', choices=('on', 'off'))
+    sp.add_argument('--update-channel', choices=('stable', 'preview'))
     from .wizard import add_options
     add_options(add('new-project'))
     add('task').add_argument('action', nargs='?', choices=('add',), default='add')

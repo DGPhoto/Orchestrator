@@ -16,7 +16,23 @@ from pathlib import Path, PurePath
 from ..core.util import write_json
 
 SETTINGS_FILE = 'settings.json'
-ENGINE_DIR = Path(__file__).resolve().parents[2]
+UPDATE_SETTINGS = 'supervisor.json'   # in the installation folder: automatic updates (V11)
+UPDATE_FOLDER = 'updates'             # in the installation folder: downloaded versions and update records
+
+
+def installation_folder(code):
+    """The installation that the engine in ``code`` belongs to: the folder itself, or, for a version that was
+    downloaded into ``<installation>/updates/engines/<version>``, that installation (V11)."""
+    code = Path(code)
+    if code.parent.name == 'engines' and code.parent.parent.name == UPDATE_FOLDER:
+        base = code.parent.parent.parent
+        if (base / UPDATE_SETTINGS).is_file() and (base / 'orchestrator' / '__init__.py').is_file():
+            return base
+    return code
+
+
+CODE_DIR = Path(__file__).resolve().parents[2]   # the engine this code belongs to
+ENGINE_DIR = installation_folder(CODE_DIR)       # the installation: launchers, projects, settings of the updates
 
 
 def settings_dir(platform=None, env=None, home=None):

@@ -19,7 +19,7 @@ from ..core.plan import (AUTONOMY_IDS, AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autono
                          plan_hash, task_approvals, validate_plan)
 from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
-from . import commands
+from . import commands, updates
 from .activity import short_command
 from .commands import (Stop, _questions, _read, _when, computer_reason, engine_state, find_instance, identity,
                        one_line, others_running, plan_errors, project_name, settings_problem)
@@ -439,13 +439,29 @@ class Menu:
         self.say(f'Default project file: {self.ctx.settings}')
         self.say(f"To change the other settings, edit {instance / 'project.json'}. They apply after the current task; "
                  'the activity log says if one needs a restart.')
+        policy = updates.read_policy(self.ctx.engine)
+        if policy:
+            self.say('Automatic updates of Orchestrator (all projects): ' + updates.policy_text(policy))
         while True:
-            choice = self.read('Type 1 to change how much Orchestrator asks you, or press Enter to go back: ')
+            choice = self.read('Type 1 to change how much Orchestrator asks you, '
+                               + ('2 to change the automatic updates, ' if policy else '')
+                               + 'or press Enter to go back: ')
             if not choice:
                 return 0
             if choice == '1':
                 return self.change_autonomy(instance, level)
+            if choice == '2' and policy:
+                return self.change_updates(policy)
             self.say(f'"{one_line(choice, 40)}" is not a choice here.', 'ERROR')
+
+    def change_updates(self, policy):
+        current = updates.choice_of(policy)
+        auto, channel = updates.ask_updates(self, current)
+        if (auto, channel) == current and not policy.damaged:
+            self.say('Nothing was changed.')
+            return 0
+        return updates.cmd_settings(argparse.Namespace(auto_update='on' if auto else 'off', update_channel=channel),
+                                    self.ctx)
 
     def ask_autonomy(self, current):
         choices = [(lvl, f'{lvl}: {AUTONOMY_TEXT[lvl]}') for lvl in AUTONOMY_LEVELS]

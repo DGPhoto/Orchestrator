@@ -10,8 +10,16 @@ from pathlib import Path
 _TAG = re.compile(r'^engine/(\d+)\.(\d+)\.(\d+)(?:-rc(\d+))?$')
 
 
+class NotReady(Exception):
+    """The release could not be examined now (computer too slow or busy): worth another try."""
+
+
+class GitMissing(OSError):
+    """The git program is not on this computer."""
+
+
 def version_key(tag):
-    m = _TAG.fullmatch(tag or '')
+    m = _TAG.fullmatch(tag) if isinstance(tag, str) else None
     if not m:
         raise ValueError('unsupported engine tag: ' + str(tag))
     a, b, c, rc = m.groups()
@@ -54,6 +62,13 @@ def select_latest(records, channel):
     return max(usable, key=lambda r: version_key(r['tag']), default=None)
 
 
+def engine_env(directory, env=None):
+    """Environment to run ``python -m orchestrator`` from ``directory``: that engine comes before any other."""
+    env = dict(os.environ if env is None else env)
+    env['PYTHONPATH'] = os.pathsep.join([str(directory)] + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else []))
+    return env
+
+
 class ReleaseChannel:
     def __init__(self, root, repository, python, git='git', channel='preview'):
         if channel not in CHANNELS:
@@ -70,32 +85,64 @@ class ReleaseChannel:
         env = os.environ.copy()
         env['GIT_TERMINAL_PROMPT'] = '0'
         env['GCM_INTERACTIVE'] = 'never'
-        return subprocess.run([self.git, *args], cwd=cwd, env=env, check=True,
-                              capture_output=True, encoding='utf-8', timeout=timeout).stdout.strip()
+        env['LC_ALL'] = 'C'  # updates.classify_error reads the reason of a failure in the words of git
+        try:
+            return subprocess.run([self.git, *args], cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL,
+                                  capture_output=True, encoding='utf-8', errors='replace',
+                                  timeout=timeout).stdout.strip()
+        except FileNotFoundError as ex:
+            if shutil.which(self.git) is None:
+                raise GitMissing(ex.errno, 'git was not found') from ex
+            raise
 
     def git_dir(self, *args, timeout=30):
         return self.command('--git-dir', str(self.mirror), *args, timeout=timeout)
 
-    def poll(self):
+    def _new_mirror(self):
+        shutil.rmtree(self.mirror, ignore_errors=True)
+        self.command('init', '--bare', str(self.mirror))
+        self.git_dir('remote', 'add', 'origin', self.repository)
+
+    def refresh(self):
+        """Make the release tags of the mirror the same as those of the repository now: new tags are added,
+        moved tags followed, withdrawn tags removed (V11, X11). Nothing changes if the repository does not
+        answer. The mirror is only a copy: one left incomplete by a sudden stop is made again."""
         self.root.mkdir(parents=True, exist_ok=True)
-        if not self.mirror.exists():
-            self.command('init', '--bare', str(self.mirror))
-            self.git_dir('remote', 'add', 'origin', self.repository)
-        if self.git_dir('remote', 'get-url', 'origin') != self.repository:
-            raise ValueError('mirror origin differs from configured repository')
-        self.git_dir('fetch', '--tags', 'origin', timeout=60)
-        tags = self.git_dir('for-each-ref', '--format=%(refname:strip=2)', 'refs/tags/engine/').splitlines()
-        tags = [t for t in tags if _TAG.fullmatch(t) and allowed(t, self.channel)]
-        if not tags:
+        try:
+            origin = self.git_dir('remote', 'get-url', 'origin') if self.mirror.exists() else None
+        except subprocess.CalledProcessError:
+            origin = None
+        if origin is None:
+            self._new_mirror()
+        elif origin != self.repository:  # the address in the settings is the trusted one
+            self.git_dir('remote', 'set-url', 'origin', self.repository)
+        self.git_dir('fetch', '--prune', '--no-tags', 'origin', '+refs/tags/engine/*:refs/tags/engine/*', timeout=60)
+
+    def _names(self):
+        names = self.git_dir('for-each-ref', '--format=%(refname:strip=2)', 'refs/tags/engine/').splitlines()
+        return [t for t in names if _TAG.fullmatch(t)]
+
+    def _record(self, tag):
+        """{'tag', 'sha'}, or None for a tag that is not there or does not point to a commit: one tag
+        published by mistake never hides the others (V11, X16)."""
+        try:
+            return {'tag': tag, 'sha': self.resolve(tag)}
+        except (subprocess.CalledProcessError, ValueError):
             return None
-        tag = max(tags, key=version_key)
-        return {'tag': tag, 'sha': self.resolve(tag)}
+
+    def poll(self):
+        self.refresh()
+        names = [t for t in self._names() if allowed(t, self.channel)]
+        for tag in sorted(names, key=version_key, reverse=True):
+            record = self._record(tag)
+            if record:
+                return record
+        return None
 
     def tags(self):
         """Fetch and list every engine tag as {'tag', 'sha'} records (all channels)."""
-        self.poll()  # fetch + origin check
-        names = self.git_dir('for-each-ref', '--format=%(refname:strip=2)', 'refs/tags/engine/').splitlines()
-        return [{'tag': t, 'sha': self.resolve(t)} for t in names if _TAG.fullmatch(t)]
+        self.refresh()
+        return [r for r in map(self._record, self._names()) if r]
 
     def resolve(self, tag):
         sha = self.git_dir('rev-parse', '--verify', 'refs/tags/' + tag + '^{commit}')
@@ -104,35 +151,47 @@ class ReleaseChannel:
         return sha
 
     def stage(self, record):
+        """Unpack a release. ValueError: the release itself is wrong, another try gives the same answer."""
         tag, sha = record['tag'], record['sha']
         version_key(tag)
         if not re.fullmatch(r'[0-9a-f]{40,64}', sha):
             raise ValueError('invalid Git object id')
         # Only the commit a release tag points to may be staged: never a
         # branch tip or an untagged commit, even if its id was supplied.
-        if self.resolve(tag) != sha:
+        found = self._record(tag)
+        if not found or found['sha'] != sha:
             raise ValueError('release tag does not point to the requested commit')
         self.engines.mkdir(parents=True, exist_ok=True)
         dest = self.engines / (tag.split('/')[1] + '-' + sha)
-        if not dest.exists():
-            with tempfile.TemporaryDirectory(prefix='.stage-', dir=self.engines) as tmp:
-                tmp = Path(tmp)
-                archive, extracted = tmp / 'engine.zip', tmp / 'content'
-                self.git_dir('archive', '--format=zip', '--output=' + str(archive), sha, timeout=60)
-                extracted.mkdir()
-                with zipfile.ZipFile(archive) as z:
-                    z.extractall(extracted)
-                self.check_version(extracted, tag)
-                extracted.rename(dest)
-        else:
-            self.check_version(dest, tag)
+        if dest.exists():
+            try:
+                self.check_version(dest, tag)
+                return {**record, 'path': str(dest.resolve())}
+            except ValueError:  # files lost or changed after it was unpacked: unpack it again
+                dest.rename(self.engines / ('.trash-' + os.urandom(4).hex() + '-' + dest.name))
+        with tempfile.TemporaryDirectory(prefix='.stage-', dir=self.engines) as tmp:
+            tmp = Path(tmp)
+            archive, extracted = tmp / 'engine.zip', tmp / 'content'
+            self.git_dir('archive', '--format=zip', '--output=' + str(archive), sha, timeout=60)
+            extracted.mkdir()
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(extracted)
+            self.check_version(extracted, tag)
+            extracted.rename(dest)
         return {**record, 'path': str(dest.resolve())}
 
     def check_version(self, directory, tag):
         if not (directory / 'orchestrator' / '__init__.py').is_file():
             raise ValueError('engine package missing')
-        result = subprocess.run([self.python, '-B', '-m', 'orchestrator', '--version'],
-                                cwd=directory, capture_output=True, encoding='utf-8',
-                                check=True, timeout=30)
+        try:
+            result = subprocess.run([self.python, '-B', '-m', 'orchestrator', '--version'],
+                                    cwd=directory, env=engine_env(directory), stdin=subprocess.DEVNULL,
+                                    capture_output=True, encoding='utf-8', errors='replace', timeout=30)
+        except subprocess.TimeoutExpired as ex:
+            raise NotReady('the new version did not answer in time') from ex
+        if result.returncode < 0:
+            raise NotReady('the new version was interrupted')
+        if result.returncode:
+            raise ValueError('the new version does not start')
         if result.stdout.strip() != tag.split('/')[1]:
             raise ValueError('tag/version mismatch')

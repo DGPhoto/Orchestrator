@@ -1,15 +1,43 @@
-# RC7 local parent — installation and operation
+# Local parent — installation and operation
+
+## Version 4: nothing to configure (V11)
+
+With version 4 use "ork start". The installation (install.py) writes
+supervisor.json in its own folder, with the paths of the computer, and
+"ork start" runs the engine with a parent that installs the new versions
+between two steps of the work:
+
+    ork update              look for a new version and install it now
+    ork update --check      only look
+    ork settings            show the automatic updates
+    ork settings --auto-update on|off --update-channel stable|preview
+
+examples/generic/supervisor.json shows that file. Only published
+"engine/*" tags are installed: "stable" takes engine/X.Y.Z, "preview"
+also engine/X.Y.Z-rcN. Results are in the activity log ("ork log").
+Protect the tags as explained below: whoever can write them can run code
+on every computer that updates itself. How it works: docs/V4-V11.md.
+
+To move a project from the RC7 parent to "ork start": stop the engine,
+close the parent with Ctrl+C, then "ork start". The RC7 journal of the
+project is kept as manager/state-rc7.json.
+
+The rest of this document is about the RC7 parent started by hand
+(python -m supervisor_runtime), which still works as before.
+
+## RC7 parent: before the installation
 
 Development candidate. Do not install before exact-SHA independent review,
 full native tests and human approval. The supervisor is installed once
 in a separate checkout; engine archives are separate from that checkout
 and the existing instance.
 
-## Configuration
+## RC7 parent: configuration
 
-Copy examples/generic/supervisor.json to a local file outside task clones.
-Set absolute instance path (existing auto-v3), runtime storage (a sibling
-directory), repository URL and exact Python/Git executable paths. Keep
+Write a supervisor.json outside task clones, one for each project, with:
+"instance" (absolute path of the existing instance), "runtime" (storage, a
+sibling directory), "repository" (URL), "python" and "git" (executable
+paths), "release_poll_seconds", "health_seconds", "drain_seconds". Keep
 the instance absolute path unchanged so the existing HMAC key is reused.
 No credentials in the config. Run in the operator's existing login session;
 confirm git fetch and the installed agent CLI authentication work there.
@@ -49,7 +77,7 @@ activation. RC7 trusts these tags, without signatures.
 5. Check manager/state.json phase ACTIVE, correct tag/SHA, matching fresh
    heartbeat and real task progress. Existing CLI diagnostics must be run
    from the active engine directory recorded in manager/state.json.
-6. Only after disposable Windows validation, make avvia-v3.ps1 launch
+6. Only after disposable Windows validation, make your start script launch
    the stable parent. Do not set up a Windows service or scheduled task.
 
 ## Operations

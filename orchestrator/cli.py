@@ -40,8 +40,9 @@ from .core.config import STRUCTURE_ERRORS, ConfigError, IdentityError, load_conf
 from .core.eventlog import format_event, match, read_events
 from .core.plan import plan_hash, validate_plan
 from .core import controlauth
-from .core.util import acquire_stable, iso, is_locked, read_json, stamp, write_json
+from .core.util import acquire_stable, iso, is_locked, pid_alive, read_json, stamp, write_json
 from .ui.commands import Stop
+from .ui.home import installation_folder
 
 ENGINE_ROOT = Path(__file__).resolve().parent.parent   # the installation this code runs from
 
@@ -285,7 +286,7 @@ def _engine_with_use(a, instance, p):
     not replace or remove the engine files while it runs (V20, X09). ``supervise`` passes its use to the
     ``start`` processes it launches."""
     from .core.util import INSTALL_USE_ENV, InstallationBusy, InstallationUse
-    use = InstallationUse(ENGINE_ROOT, instance, a.cmd)
+    use = InstallationUse(installation_folder(ENGINE_ROOT), instance, a.cmd)
     try:
         use.acquire()
     except InstallationBusy as ex:
@@ -305,9 +306,50 @@ def _engine_with_use(a, instance, p):
         use.release()
 
 
+PARENT_WAIT_SECONDS = 60.0
+
+
+def join_parent(svc, token, sleep=time.sleep, monotonic=time.monotonic):
+    """The engine has started, for ``ork start`` (V11): tell the parent process and begin no work until it agrees.
+    From then on the parent can ask for a stop between two steps (core/managed.py, check_drain). False: the
+    parent gave this version up. A parent that ended meanwhile never keeps the work from starting."""
+    from .core import managed
+    write_json(svc.instance / 'manager' / 'ready.json',
+               {'nonce': token, 'pid': os.getpid(), 'version': __version__, 'epoch': time.time()})
+    end = monotonic() + PARENT_WAIT_SECONDS
+    while monotonic() < end:
+        try:
+            state = managed.state(svc.instance)
+        except (OSError, ValueError):
+            state = {}
+        if isinstance(state, dict) and state.get('nonce') == token:
+            if state.get('phase') != 'ACTIVE':
+                return False
+            svc.manager_token = token
+            return True
+        sleep(0.1)
+    return True
+
+
+def forget_ended_parent(instance):
+    """A parent that ended suddenly (computer turned off) left the file by which it spoke to its engine: a direct
+    start would be refused because of it."""
+    path = instance / 'manager' / 'state.json'
+    try:
+        if read_json(path, {}).get('parent') == 'ork' and not pid_alive(
+                read_json(instance / 'manager' / 'parent.json', {}).get('pid')):
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def _engine(a, instance, p):
     if a.cmd == 'supervise':
-        from .supervisor import supervise
+        from .ui.updates import supervise_managed
+        code = supervise_managed(ENGINE_ROOT, instance, a.approve_plan and a.who)
+        if code is not None:
+            return code
+        from .supervisor import supervise  # not an installation that updates itself
         return supervise(instance, a.approve_plan and a.who)
     from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, Service, StartupRefused
     try:
@@ -321,6 +363,8 @@ def _engine(a, instance, p):
     try:
         if a.recover_only and a.approve_plan:
             p.error('--recover-only cannot install a plan')
+        if not a.parent_token:
+            forget_ended_parent(instance)
         svc.start(a.who if a.approve_plan else None, recover_only=a.recover_only,
                   managed_token=a.managed_token)
     except InstanceBusy as ex:
@@ -332,6 +376,9 @@ def _engine(a, instance, p):
     except Exception as ex:  # errori transitori (file bloccati, rete): il supervisore riprova
         svc.log.error('ORCHESTRATOR', f'Avvio non riuscito: {type(ex).__name__}: {ex}', event='start_failed')
         return EXIT_CRASH
+    if a.parent_token and not join_parent(svc, a.parent_token):
+        svc.shutdown()  # nothing was started: the parent goes back to the version before
+        return EXIT_CRASH
     return svc.run_forever()
 
 
@@ -339,6 +386,10 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ['ork']:
         # Simple commands of the ork launchers (start, stop, status, log, doctor...).
+        from .ui.updates import run_selected_version
+        code = run_selected_version(ENGINE_ROOT, argv)
+        if code is not None:
+            return code
         from .ui.commands import main as orch_main
         return orch_main(argv[1:])
     p = argparse.ArgumentParser(prog='orchestrator', description='Orchestratore generico per lo sviluppo assistito da agenti')
@@ -352,6 +403,7 @@ def main(argv=None):
     sp = sub.add_parser('start')
     sp.add_argument('--recover-only', action='store_true')
     sp.add_argument('--managed-token', help=argparse.SUPPRESS)
+    sp.add_argument('--parent-token', help=argparse.SUPPRESS)
     sp.add_argument('--approve-plan', action='store_true')
     who(sp)
     sp = sub.add_parser('supervise')

@@ -8,6 +8,7 @@ projects; one ready-made source inspects a single project (instance) folder.
 Only the standard library; no engine imports. Anything that cannot be read
 or understood counts as "maybe busy": an update is never activated on a guess.
 """
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,19 +64,17 @@ class ActivityGate:
         projects = []
         for index, source in enumerate(self.sources):
             name = getattr(source, 'name', None) or 'source-%d' % (index + 1)
+            items = []
             try:
                 answer = source()
+                if answer is None:
+                    continue
+                if isinstance(answer, ProjectActivity) or not hasattr(answer, '__iter__'):
+                    answer = (answer,)
+                for item in answer:  # a lazy source can also fail here, after some answers (V11, X13)
+                    items.append(item)
             except Exception as ex:  # never activate because a probe crashed
-                projects.append(ProjectActivity(str(name), None, 'could not be checked: ' + type(ex).__name__))
-                continue
-            if answer is None:
-                continue
-            if isinstance(answer, ProjectActivity):
-                answer = (answer,)
-            try:
-                items = list(answer)
-            except TypeError:
-                items = [ProjectActivity(str(name), None, 'unexpected answer')]
+                items.append(ProjectActivity(str(name), None, 'could not be checked: ' + type(ex).__name__))
             for item in items:
                 if not isinstance(item, ProjectActivity):
                     item = ProjectActivity(str(name), None, 'unexpected answer')
@@ -88,12 +87,40 @@ class ActivityGate:
         return self.report().idle
 
 
+def step_doubt(instance):
+    """Why the heartbeat of a running engine does not prove that no step is in progress, or None (V11, X08).
+
+    ``jobs`` must be there and be a list, and no saved task may still have a step assigned: the engine
+    records it in the task before the step starts and clears it when the result is saved.
+    OSError or ValueError: the files could not be read.
+    """
+    hb = read(Path(instance) / 'state' / 'heartbeat.json', {})
+    jobs = hb.get('jobs') if isinstance(hb, dict) else None
+    if not isinstance(jobs, list):
+        return 'the list of steps in progress is missing'
+    tasks = Path(instance) / 'state' / 'tasks'
+    try:
+        names = os.listdir(tasks)
+    except FileNotFoundError:
+        return None
+    for name in sorted(names):
+        if not name.endswith('.json'):
+            continue
+        task = read(tasks / name, {})
+        if not isinstance(task, dict):
+            return 'task %s could not be read' % name[:-5]
+        if task.get('job'):
+            return 'a step of task %s may be in progress' % name[:-5]
+    return None
+
+
 class InstanceActivity:
     """Source for one project folder (instance) run by this engine.
 
     Busy when: worker processes are registered; the engine runs and its fresh
     heartbeat lists jobs; or the RC7 parent is in the middle of a switch.
-    Unknown when the engine runs but its heartbeat is missing or stale.
+    Unknown when the engine runs but its heartbeat is missing, stale, incomplete
+    or contradicted by a saved task (see step_doubt).
     Idle when the engine is not running and nothing is registered, or when it
     runs with a fresh heartbeat and no jobs.
     """
@@ -135,7 +162,10 @@ class InstanceActivity:
         age = self.clock() - epoch if isinstance(epoch, (int, float)) else None
         if age is None or not 0 <= age < self.fresh_seconds:
             return ProjectActivity(self.name, None, 'no recent heartbeat')
-        jobs = hb.get('jobs') or []
-        if jobs:
+        jobs = hb.get('jobs')
+        if isinstance(jobs, list) and jobs:
             return ProjectActivity(self.name, True, 'working on ' + ', '.join(str(j) for j in jobs))
+        doubt = step_doubt(self.instance)
+        if doubt:
+            return ProjectActivity(self.name, None, doubt)
         return ProjectActivity(self.name, False, 'running, no step in progress')
