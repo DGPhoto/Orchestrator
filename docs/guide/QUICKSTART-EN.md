@@ -50,10 +50,15 @@ the download page for you. On Windows it also offers `winget install Python.Pyth
 
 ### Step 2: run the installer
 
-1. Download the Orkestrator zip file from its GitHub release page and extract it
-   (right-click, "Extract all" on Windows; double-click on macOS).
-2. Start the installer:
-   - **Windows:** double-click `install.cmd`.
+1. Download the Orkestrator zip file from its GitHub release page and extract it:
+   - **Windows:** right-click the zip file, choose **Extract All**, then **Extract**. Do not start `install.cmd`
+     from inside the zip: it cannot work there, and it tells you to extract the files first.
+   - **macOS:** double-click the zip file.
+   - **Linux:** right-click the zip file and choose "Extract".
+2. Open the extracted folder and start the installer:
+   - **Windows:** double-click `install.cmd`. Windows may warn you, because the file was downloaded from the Internet:
+     - **"Windows protected your PC":** click **More info**, then **Run anyway**.
+     - **"Open File - Security Warning":** click **Run**.
    - **macOS:** double-click `install.command`. The first time, macOS may say that it cannot open
      it, because it was downloaded from the Internet. Then:
      1. In Finder, right-click (or Control-click) `install.command` and choose **Open**.
@@ -61,6 +66,10 @@ the download page for you. On Windows it also offers `winget install Python.Pyth
      3. On macOS 15 or newer there may be no **Open** button: click **Done**, then open
         **System Settings → Privacy & Security**, scroll down to the message about `install.command`
         and click **Open Anyway**. Then double-click `install.command` again.
+
+     macOS may also ask whether **Terminal** can access files in your **Downloads** folder, and later in your
+     **Desktop** folder (for the icon). Click **Allow** (**OK** on older versions): without Downloads the installer
+     cannot read its own files. If you refused, see "macOS says" below.
    - **Linux:** open a terminal in the extracted folder and type `python3 install.py`.
 3. Answer the questions. Press Enter to accept the suggested folder (`Orkestrator` in
    your personal programs folder on Windows, `~/Orkestrator` on macOS and Linux).
@@ -68,8 +77,8 @@ the download page for you. On Windows it also offers `winget install Python.Pyth
 What you see (Linux; Windows and macOS are similar):
 
 ```text
-Orkestrator 3.0.0-rc8 installation
 Install Orkestrator in this folder (press Enter to accept): [~/Orkestrator]
+
 == Engine files
 Copied Orkestrator to ~/Orkestrator.
 
@@ -93,6 +102,8 @@ OK     Python 3.12.3
 OK     git is installed
 OK     AI assistants found: claude, codex
 OK     Settings folder can be written (~/.config/orchestrator)
+WARN   git does not know your name and email address. Until you set them, the saved versions of your projects are signed "Orkestrator".
+       Fix: To use your own name, type these two commands (any name; the second value does not have to be a real address): git config --global user.name "My Name"   and   git config --global user.email "my-computer"
 WARN   No project is selected.
        Fix: Create a project with: ork new-project
 
@@ -106,9 +117,12 @@ When you are ready, create your first project with: ork new-project
 Answer **y** to the command list (PATH) question: then you can type `ork` in any new terminal
 window. `ork` and `orkestrator` are the same command, short and full name.
 
-**On macOS only**, the installer may also show this step, because the downloaded files carry a
-"downloaded from the internet" mark. Answer **y**: the mark is removed only from the Orkestrator
-files, and then `ork` and the Orkestrator icon open with a double-click.
+`WARN` lines do not stop anything. The one about git is normal on a computer where git was never set up: the work
+goes on without it, and section 10 ("git does not know your name") explains it.
+
+**On macOS only**, the installer can also show the next step. It usually does not appear. It is there only if the
+installed files still carry the mark "downloaded from the internet". Answer **y**: the mark is removed only from
+the Orkestrator files, and then `ork` and the Orkestrator icon open with a double-click.
 
 ```text
 == Opening Orkestrator with a double-click (macOS)
@@ -132,7 +146,11 @@ If it goes wrong:
   (<https://docs.claude.com/en/docs/claude-code>) or Codex CLI (<https://github.com/openai/codex>),
   then sign in once (step 4).
 - **"ork" is not found afterwards:** close the terminal window and open a new one. The command list
-  is read only when a window opens.
+  is read only when a window opens. On Windows close **every** open terminal window first: a new tab of an open
+  window may not find it yet.
+- **macOS says `Operation not permitted`, or the icon is missing:** open **System Settings → Privacy & Security →
+  Files and Folders**, turn on **Downloads Folder** and **Desktop Folder** for Terminal, then double-click
+  `install.command` again. Orkestrator works without the icon too.
 
 ### Step 3: check your computer
 
@@ -149,13 +167,19 @@ OK     Python 3.12.3
 OK     git is installed
 OK     AI assistants found: claude, codex
 OK     Settings folder can be written (~/.config/orchestrator)
+WARN   git does not know your name and email address. Until you set them, the saved versions of your projects are signed "Orkestrator".
+       Fix: To use your own name, type these two commands (any name; the second value does not have to be a real address): git config --global user.name "My Name"   and   git config --global user.email "my-computer"
 WARN   No project is selected.
        Fix: Create a project with: ork new-project
 
 This computer is ready, but something is still to do: follow the "Fix" lines above.
 ```
 
-`WARN No project is selected` is normal now: you create the project in section 4.
+`WARN No project is selected` is normal now: you create the project in section 4. The other `WARN` is about the name
+that signs your versions: see section 10.
+
+When you already have a project, `ork doctor` also checks it. At the end it may offer to clean old logs
+(`Clean the old logs of git commands`): press Enter to leave them as they are.
 
 If it goes wrong: every problem has a `Fix:` line under it. Do what it says, then type
 `ork doctor` again. For example, on a computer without AI assistants:
@@ -200,12 +224,13 @@ Orkestrator menu (no project found: choose 8 to create one)
 Choose a number and press Enter:
 ```
 
-Type a number and press Enter. Each choice first says in one line what it does. Choices that
-change something ask for confirmation (`Type y for yes, n for no`). `0` closes the menu;
-Orkestrator keeps working in the background if it was started.
+Type a number and press Enter. Each choice first says in one line what it does. **Start (1) begins at once.** Stopping,
+sending an answer, giving an approval, saving a task and changing how much you are asked need your confirmation
+(`Type y for yes, n for no`). `0` closes the menu; Orkestrator keeps working in the background if it was started.
 
-When a project exists, the first line shows its name and choice 4 shows how many questions
-and approvals are waiting for you, for example `4) Questions and approvals (1)`.
+When a project exists, the first line shows it and choice 4 shows how many questions and approvals are waiting for you,
+for example `4) Questions and approvals (1)`. Until the first start you see the short name of the project
+(`my-first-project`), afterwards its full name (`My first project`).
 
 If it goes wrong: if you type something that is not in the list, the menu says so in red and
 shows the list again:
@@ -262,11 +287,14 @@ There are three possible places:
   is kept. The AI assistants still send project files and task text to their online services: see
   section 11.
 
-Whatever you choose, your project folder always holds the latest approved version of your
-program as normal files.
+Where you find your program:
 
-**With GitHub**, the wizard helps you create the online space (called a *repository*). The exact
-questions may differ slightly from the screens below; answer as the screen says. If the GitHub tool
+- with **Google Drive** or **a folder on this computer**, your project folder always holds the latest approved
+  version as normal files;
+- with **GitHub** there is **no project folder on this computer**: the latest approved version is on the GitHub page of
+  the repository. To get a copy, open that page in your browser, click **Code**, then **Download ZIP**.
+
+**With GitHub**, the wizard helps you create the online space (called a *repository*). If the GitHub tool
 `gh` is installed and signed in, it offers to create a private repository for you. Otherwise it says
 how to get `gh` (you can also go on without it), opens the GitHub page in your browser and tells you
 what to fill in:
@@ -332,7 +360,7 @@ anything goes online**. It lists exactly which of your files will be put in the 
 These files of yours will be put online:
   From the folder: ~/MyApp
   To: a new private repository "my-second-project" on your GitHub account
-  Files: 2 (1 KB)
+  Files: 2 (1 KB), exactly as they are now: the rules of git (.gitignore, end of lines) do not leave any out nor change them
     app.py
     notes.txt
   Everybody who can open that repository will be able to read them.
@@ -347,7 +375,10 @@ The project "My second project" was created and is now your default project.
 ```
 
 Read the list. Answer **y** only if every file may be seen by whoever can open the repository; never
-put passwords or personal data in it (section 11). With a public repository the warning says
+put passwords or personal data in it (section 11).
+
+If you chose **Everybody (public)**, the wizard asks once more `Do you really want a public project?`, and the
+warning under the list says
 `Everybody on the Internet will be able to read them.` Answer **n** and nothing is created or put
 online: the wizard ends with `Nothing was created.` Move the files that must not go online out of
 the folder, then run `ork new-project` again.
@@ -369,7 +400,9 @@ then try again) and `GitHub could not be reached. Check the internet connection 
 
 You have three tries. If no address works, or you type `1` at the question, the wizard asks
 `How do you want to go on without GitHub?`: keep the project in a folder on this computer for now
-(you can move it to GitHub later), or stop and set up GitHub first. Nothing is created when you stop.
+or stop and set up GitHub first. Nothing is created when you stop. To move a project from a folder to GitHub later,
+run `ork new-project` again, choose GitHub, and give the project folder when you are asked for the files you already
+have. The new project starts with those files; the list of tasks starts empty.
 
 **With a folder on this computer** (the example below continues with this choice):
 
@@ -454,6 +487,16 @@ Which check should run?
   1) Suggested: only a very basic check, that Python files have no syntax errors (default)
   2) My own command
 Choose a number from 1 to 2, or press Enter for the default:
+Trying the check once, on a copy of your files...
+The check works.
+
+Updates of Orkestrator
+   A new version is installed only when no work is in progress, and removed if it does not work. You can change this later in Project settings.
+Should Orkestrator install its new versions by itself, between two pieces of work?
+  1) Yes, only finished versions (recommended) (default)
+  2) Yes, also trial versions, which may have more problems
+  3) No, I will do it myself with: ork update
+Choose a number from 1 to 3, or press Enter for the default:
 
 Your new project:
   Name: My first project
@@ -466,6 +509,7 @@ Your new project:
 Create the project? Type y for yes, n for no [Y/n]:
 
 The project "My first project" was created and is now your default project.
+Automatic updates of Orkestrator: on, stable (finished versions only)
 
 Your project has no tasks yet. Describe the first piece of work now? Type y for yes, n for no [Y/n]: n
 Next steps:
@@ -474,7 +518,13 @@ Next steps:
 ```
 
 If your folder already has tests, the suggestion is to run them instead. The suggested check is
-very basic: it only finds typing mistakes in Python files.
+very basic: it only finds typing mistakes in Python files. The wizard tries the check once on a copy of your files. If
+it does not pass, the wizard says why and lets you choose another one.
+
+The question about the updates of Orkestrator is asked only once, with your first project (section 13).
+
+The screen says that you can change the check later. In this version there is no command for that: section 10 ("I want to
+change a choice") says what you can do.
 
 At the end the wizard offers to describe the first task right away. In this guide the answer is
 `n`, so that you can first read section 5; answering `y` asks the same questions as section 5.
@@ -555,7 +605,7 @@ What you see the first time (on Linux without a desktop window system):
 ```text
 The project plan will be approved and installed at the first start.
 Starting Orkestrator...
-Orkestrator is running in the background (process 3751616).
+Orkestrator is running in the background (process 1632000).
 Could not open a log window on this computer. To follow the activity, open a new terminal window and run: ork log --instance "~/Orkestrator/instances/my-first-project"
 Stop it with: ork stop
 ```
@@ -563,6 +613,9 @@ Stop it with: ork stop
 On Windows, macOS and Linux desktops a second window opens with the activity, and the message
 is `The activity log opened in a new window.` Orkestrator works in the background: you can close
 the terminal window. With `ork start --no-log-window` no window is opened.
+
+On Windows, if you see `Keep this window open, or start Orkestrator from a normal Command Prompt.`, do not close that
+terminal window while Orkestrator works.
 
 ### See what is happening
 
@@ -577,6 +630,12 @@ Tasks: 0 done, 1 in progress, 0 blocked, 0 waiting
 Questions: none
 AI limits: none reached
 Last error: none
+```
+
+When something waits for you, the line `Questions:` changes into what you have to do:
+
+```text
+To do: 1 approval is waiting for you, task T01: permission to put the finished work into the project. Give it with: ork menu, then choice 4
 ```
 
 ### Pause and continue
@@ -607,7 +666,7 @@ Orkestrator stopped.
 
 ```text
 Stopping now. Unfinished work is kept for later.
-Waiting.....
+Waiting.......
 Orkestrator stopped.
 ```
 
@@ -630,25 +689,25 @@ ork log
 ```
 
 ```text
-2026-12-23 00:15:43 +01:00  INFO      Orkestrator started.
-2026-12-23 00:15:43 +01:00  OK        The project folder is empty: the project starts from zero.
-2026-12-23 00:15:43 +01:00  INFO      The project folder is ready.
-2026-12-23 00:15:43 +01:00  OK        The plan was installed.
-2026-12-23 00:15:44 +01:00  INFO      Task T01 — Selected for work.
-2026-12-23 00:15:44 +01:00  INFO      Task T01 — Starting work on changes.
-2026-12-23 00:15:44 +01:00  INFO      Orkestrator is running.
-2026-12-23 00:15:45 +01:00  INFO      Task T01 — The task is ready for work.
-2026-12-23 00:15:45 +01:00  INFO      Task T01 — Work started.
-2026-12-23 00:15:46 +01:00  INFO      Task T01 — Changes are ready for checks.
-2026-12-23 00:15:49 +01:00  INFO      Task T01 — Preparing changes for review.
-2026-12-23 00:15:50 +01:00  INFO      Task T01 — Checks started.
-2026-12-23 00:15:50 +01:00  OK        Task T01 — All checks passed.
-2026-12-23 00:15:50 +01:00  OK        Task T01 — Changes were submitted for review.
-2026-12-23 00:15:54 +01:00  INFO      Task T01 — Preparing for review.
-2026-12-23 00:15:57 +01:00  INFO      Task T01 — Review started.
-2026-12-23 00:15:58 +01:00  OK        Task T01 — The reviewer approved the changes.
-2026-12-23 00:16:00 +01:00  QUESTION  Task T01 "Say hello" — Work is on hold. Your answer is needed. See the questions with: ork questions, or the menu, option 4.
-2026-12-23 00:16:00 +01:00  INFO      Waiting for an answer. See the questions with: ork questions, or the menu, option 4.
+2026-12-26 12:45:54 +01:00  INFO      Orkestrator started.
+2026-12-26 12:45:54 +01:00  OK        The project folder is empty: the project starts from zero.
+2026-12-26 12:45:54 +01:00  INFO      The project folder is ready.
+2026-12-26 12:45:54 +01:00  OK        The plan was installed.
+2026-12-26 12:45:54 +01:00  INFO      Task T01 — Selected for work.
+2026-12-26 12:45:54 +01:00  INFO      Task T01 — Starting work on changes.
+2026-12-26 12:45:54 +01:00  INFO      Orkestrator is running.
+2026-12-26 12:45:55 +01:00  INFO      Task T01 — The task is ready for work.
+2026-12-26 12:45:55 +01:00  INFO      Task T01 — Work started.
+2026-12-26 12:46:02 +01:00  INFO      Task T01 — Changes are ready for checks.
+2026-12-26 12:46:05 +01:00  INFO      Task T01 — Preparing changes for review.
+2026-12-26 12:46:05 +01:00  INFO      Task T01 — Checks started.
+2026-12-26 12:46:05 +01:00  OK        Task T01 — All checks passed.
+2026-12-26 12:46:06 +01:00  OK        Task T01 — Changes were submitted for review.
+2026-12-26 12:46:10 +01:00  INFO      Task T01 — Preparing for review.
+2026-12-26 12:46:11 +01:00  INFO      Task T01 — Review started.
+2026-12-26 12:46:11 +01:00  OK        Task T01 — The reviewer approved the changes.
+2026-12-26 12:46:15 +01:00  QUESTION  Task T01 "Say hello" — Work is on hold. Your answer is needed. See the questions with: ork questions, or the menu, option 4.
+2026-12-26 12:46:15 +01:00  INFO      Waiting for an answer. See the questions with: ork questions, or the menu, option 4.
 Following the activity. Press Ctrl+C to close.
 ```
 
@@ -682,16 +741,21 @@ A question from the AI assistant:
 ```text
 1 question(s) waiting for your answer:
 
-Q-001  Task T02  (asked 2026-12-23 00:16:46 +01:00)
-   Should the greeting use the first name or the full name?
+Q-001  Task T02  (asked 2026-12-26 12:46:36 +01:00)
+   The AI working on this task needs a decision from you.
+   This task is on hold until you answer. Its work so far is saved, and other tasks continue.
+   It asks: Should the greeting use the first name or the full name?
    Choices:
-   - First name
-   - Full name
+   1. First name
+   2. Full name
    Suggested answer: First name
-   Answer with: ork answer Q-001 "your answer"
+   Answer with: ork answer Q-001 1   (the number of your choice, or your own words in quotes)
+   Details: Done.
 ```
 
 ### Answer
+
+Type the number of your choice, or your own words in quotes:
 
 ```sh
 ork answer Q-001 "First name"
@@ -704,8 +768,8 @@ Your answer was saved.
 The work continues by itself:
 
 ```text
-2026-12-23 00:17:16 +01:00  OK        Task T02 — Your answer was saved.
-2026-12-23 00:17:17 +01:00  INFO      Task T02 — Work is back on the schedule.
+2026-12-26 12:46:41 +01:00  OK        Task T02 — Your answer was saved.
+2026-12-26 12:46:41 +01:00  INFO      Task T02 — Work is back on the schedule.
 ```
 
 You can also answer from the menu, choice 4: type the number of the question, then the number of
@@ -742,32 +806,36 @@ Your approval was saved.
 Nothing is waiting for you: no questions and no approvals.
 ```
 
-A moment later the activity confirms, and the new file is in your project folder:
+A moment later the activity confirms, and the new file is in your project folder (with GitHub the second line does
+not appear: the new version is on the GitHub page):
 
 ```text
-2026-12-23 00:16:16 +01:00  OK        Task T01 finished and merged.
-2026-12-23 00:16:20 +01:00  OK        The project folder now has the latest approved version.
-2026-12-23 00:16:20 +01:00  OK        All planned work is complete.
+2026-12-26 12:46:22 +01:00  OK        Task T01 finished and merged.
+2026-12-26 12:46:25 +01:00  OK        The project folder now has the latest approved version.
+2026-12-26 12:46:25 +01:00  OK        All planned work is complete.
 ```
 
 ### When you changed files by hand
 
-If you change files in the project folder yourself, Orkestrator overwrites nothing and asks:
+If you change files in the project folder yourself, Orkestrator overwrites nothing and asks. It looks at the folder
+every 5 minutes, so the question can take a while to appear. In the menu, choice 4, you see (this is the first part of
+the question):
 
 ```text
-1) Question Q-002 about the whole project (asked 2026-12-23 00:18:58 +01:00)
+1) Question Q-003 about the whole project (asked 2026-12-26 12:59:07 +01:00)
    Files in the project folder were changed by hand. Nothing was overwritten.
    Choose what to do:
    1 import: keep my changes as a new version (saved without a review)
    2 discard: restore the approved version, a copy of my changes is kept
    3 pause: leave everything as it is and pause all work
    Files: hello.py
+   Folder: ~/My first project
 ```
 
 Choose 1 if you made the changes on purpose:
 
 ```text
-2026-12-23 00:19:20 +01:00  OK        Your changes in the project folder were saved as a new version.
+2026-12-26 12:59:14 +01:00  OK        Your changes in the project folder were saved as a new version.
 ```
 
 If it goes wrong:
@@ -776,7 +844,7 @@ If it goes wrong:
 - `Write the answer after the question number, for example: ork answer Q-001 "Yes, go ahead"`:
   you forgot the answer. Put it in quotes.
 - If Orkestrator is stopped, your answer is kept and used when it starts:
-  `Your answer was saved. It will be used when Orkestrator starts.`
+  `Your answer was saved. It will be used when Orkestrator starts.` If it is refused then, `ork log` shows the reason.
 
 <!-- section: excluded-files -->
 ## 9. Temporary and lock files are left alone
@@ -842,18 +910,19 @@ missing:
 
 ```text
 ERROR  The AI assistant "codex" needs the program "codex", which was not found.
+       Fix: Install Codex CLI (https://github.com/openai/codex), then sign in once. Claude Code alone is not enough for this project.
 ```
 
 Install it and sign in once (section 2, step 4). If it disappears while Orkestrator is working,
 the task stops with a question about a missing command; fix the assistant, then answer the
-question (for example "Try again").
+question (for example `I have installed it: try again.`).
 
 **Subscription limit reached.** AI subscriptions have usage limits. Orkestrator waits and tries
 again by itself; you do not need to do anything:
 
 ```text
-2026-12-23 00:20:58 +01:00  WARN      Task T03 — The AI subscription limit was reached. Next attempt at 2026-12-23 00:35:58 +01:00.
-2026-12-23 00:20:58 +01:00  INFO      Waiting for the AI subscription limit to reset.
+2026-12-26 12:51:39 +01:00  WARN      Task T03 — The AI subscription limit was reached. Next attempt at 2026-12-26 13:07:05 +01:00.
+2026-12-26 12:51:39 +01:00  INFO      Waiting for the AI subscription limit to reset.
 ```
 
 `ork status` shows it too: `AI codex: subscription limit reached. Next attempt at ...`.
@@ -861,12 +930,17 @@ again by itself; you do not need to do anything:
 **A question is waiting.** Work on that task is on hold until you answer. `ork status` shows
 `Questions: 1 waiting for your answer`; see section 8.
 
-**The computer was switched off during the work.** Nothing is lost. Start again with `ork start`.
-The activity says:
+**The computer was switched off during the work.** Nothing is lost. `ork status` says:
 
 ```text
-2026-12-23 00:21:22 +01:00  WARN      A previous session ended unexpectedly.
-2026-12-23 00:21:22 +01:00  INFO      Orkestrator started.
+Orkestrator: stopped, but it did not stop normally (for example the computer was turned off, or the program was closed). Last sign of activity: 2026-12-26 12:51:39 +01:00. The saved work is kept. Continue with: ork start
+```
+
+Start again with `ork start`. The activity says:
+
+```text
+2026-12-26 12:51:42 +01:00  WARN      A previous session ended unexpectedly.
+2026-12-26 12:51:42 +01:00  INFO      Orkestrator started.
 ```
 
 and the interrupted work continues from where it was.
@@ -874,9 +948,17 @@ and the interrupted work continues from where it was.
 **No log window opens.** Type `ork log` in a terminal window (the message after `ork start` shows
 the exact command).
 
-**A new version of Orkestrator.** Orkestrator installs its new versions by itself, between two pieces of work,
-if you said yes when you created the project. To look for one now, type `ork update`. To see or change this choice,
-type `ork settings`.
+**I want to change a choice made when I created the project.**
+
+- How much Orkestrator asks you: menu choice 7, then `1`.
+- The automatic updates: menu choice 7, then `2`, or section 13.
+- The assistants, the number of coders and the automatic check: this version has no command for them. The settings
+  screen names a file (`project.json`) that a technical person can change for you. Without help, create the project
+  again: stop Orkestrator (`ork stop`), run `ork new-project`, type the **same name**, answer `y` to `Replace it?`, and
+  choose the **same project folder** (with GitHub, paste the address of the same repository). Your program stays as it
+  is; the old settings, tasks and history go to a backup folder, and the list of tasks starts empty.
+
+**A new version of Orkestrator.** See section 13.
 
 **"No project is selected."** Create one with `ork new-project`, or menu choice 8.
 
@@ -907,6 +989,11 @@ Orkestrator commands:
   ork version         Show the version
   ork help            Show this help
 Every command uses your default project; add --instance FOLDER to use another project folder.
+New versions of Orkestrator:
+  ork update          Look for a new version and install it now (--check: only look)
+  ork settings        Show or change the automatic updates
+                      (--auto-update on|off --update-channel stable|preview)
+More about one command: ork COMMAND --help, for example: ork start --help
 ```
 
 <!-- section: privacy -->
@@ -943,3 +1030,182 @@ GitHub they are also stored online.
 - **git:** the tool Orkestrator uses inside to keep every version. You do not need to learn it; at most
   you tell it a name once (section 10).
 - **PATH (command list):** the list of folders where the computer looks for commands such as `ork`.
+
+<!-- section: update -->
+## 13. Update or remove Orkestrator
+
+### Automatic updates
+
+If you said yes when you created your first project, Orkestrator installs its new versions by itself, between two
+pieces of work. If a new version does not work, it goes back to the one before. The activity tells you:
+
+```text
+2026-12-26 13:03:34 +01:00  OK        Updated to 4.0.1.
+```
+
+See the present choice, or switch the automatic updates off or on:
+
+```sh
+ork settings
+ork settings --auto-update off
+ork settings --auto-update on
+```
+
+### Update now
+
+```sh
+ork update
+```
+
+What you see when there is a new version:
+
+```text
+Looking for a new version...
+A new version 4.0.1 is available, it will be installed after the current task.
+Installing version 4.0.1. Checking that it works.
+```
+
+A new version is confirmed only after a project has worked with it, so the message `Updated to` comes after the next
+`ork start`. When there is nothing new you see `You have the latest version`. `ork update --check` only looks.
+
+If it goes wrong: with `Nothing was changed: a piece of work is in progress.` there is nothing to do if the automatic
+updates are on; otherwise try again later.
+
+### Update with the installer
+
+You can always update by hand, for example when `ork update` cannot reach the Internet or this guide tells you to
+install again:
+
+1. Stop Orkestrator: `ork stop`.
+2. Download the new zip file and extract it, as in section 2.
+3. Start `install.cmd` (Windows), `install.command` (macOS) or `python3 install.py` (Linux) in the new folder and
+   accept the suggested folder: it is the one of your installation.
+
+You see `Your projects and settings were kept.` Files that you added or changed inside the program folder are not lost:
+they are moved to the folder `kept-files` there.
+
+If it goes wrong: the installer refuses while Orkestrator works (`Orkestrator is running from ...`). Type `ork stop`, then
+start the installer again.
+
+### Remove Orkestrator
+
+1. Stop Orkestrator: `ork stop`.
+2. Open a terminal window in the extracted folder of the download (download the zip again if you deleted it):
+   - **Windows:** open the folder in File Explorer, click the address bar, type `cmd` and press Enter.
+   - **macOS:** open Terminal, type `cd` and a space, drag the folder into the window and press Enter.
+   - **Linux:** right-click inside the folder and choose "Open in Terminal".
+3. Type `py install.py --uninstall` on Windows, `python3 install.py --uninstall` on macOS and Linux.
+
+```text
+This removes Orkestrator from ~/Orkestrator, its icons and its entry in your command list (PATH).
+Your projects are kept.
+Remove Orkestrator now? [y/n] y
+Removed the icon ~/.local/share/applications/orkestrator.desktop
+Removed Orkestrator from the command list in ~/.bashrc
+Removed Orkestrator from the command list in ~/.profile
+Orkestrator was removed.
+Your projects were kept in:
+  ~/Orkestrator/instances/my-second-project
+Project settings and history are still in ~/Orkestrator/instances. Delete that folder yourself if you no longer need it.
+Your project folders with your programs were not touched.
+```
+
+Your projects are **not** deleted. Your program stays in its project folder (or on GitHub). The settings, tasks and
+history of your projects stay in the folder `instances`: install Orkestrator again in the same place to use them again.
+
+### Options of the installer
+
+For special cases, add these words after `install.py`:
+
+| Option | What it does |
+|---|---|
+| `--target FOLDER` | use this folder for Orkestrator, without asking |
+| `--yes` | answer yes to every question |
+| `--no-path` | do not change the command list (PATH) |
+| `--no-shortcuts` | do not add icons |
+| `--no-third-party` | never install other software (git, AI assistants), only explain how |
+| `--uninstall` | remove Orkestrator; your projects are kept |
+
+<!-- section: earlier-version -->
+## 14. If you used version 3
+
+Skip this section if Orkestrator is new for you. Projects of version 3 work with version 4: nothing is converted and the
+commands of version 3 still exist. In this section `FOLDER` is the folder of your project settings (the one that holds
+`project.json`) and `NAME` is the name you used after `--as` (it is in `project.json`, under `humans`). On Windows type
+`py` instead of `python3`.
+
+### Step 1: stop version 3
+
+In a terminal window opened in the folder of the version 3 program:
+
+```sh
+python3 -m orchestrator --instance "FOLDER" stop --as NAME
+python3 -m orchestrator --instance "FOLDER" status
+```
+
+Version 3 answers in Italian. Wait until `status` says `STOPPED` and `non attivo` (not active):
+
+```text
+Stato: STOPPED – arresto in corso: attesa dei passi in esecuzione
+Processo: non attivo (pid 1642403), heartbeat 0 s fa
+```
+
+Never let version 3 and version 4 work on the same project at the same time.
+
+### Step 2: make a backup copy
+
+Copy the whole `FOLDER` to another place, for example another disk. Keep the folder of the version 3 program too: you
+need it if you want to go back.
+
+### Step 3: install version 4
+
+Follow section 2 and accept the suggested folder. At "Create your first project now?" answer `n`. Do not install over
+the version 3 program: the installer refuses and changes nothing.
+
+```text
+The folder ~/old-engine contains an older Orkestrator (version 3.0.0-rc8). It cannot be updated in place. Install in another folder, for example with: --target "~/Orkestrator". The old folder and its projects stay as they are. Nothing was changed.
+```
+
+### Step 4: open your project
+
+```sh
+ork doctor --instance "FOLDER"
+ork start --instance "FOLDER"
+```
+
+The first time, version 4 asks who you are, because version 3 did not save it. Press Enter if the name is yours; with
+more than one name, choose yours from the list:
+
+```text
+This project comes from an earlier version and does not say which of its people gives the commands on this computer.
+Use "ops" from now on? Type y for yes, n for no [Y/n]:
+Saved: commands on this project are given as "ops" (setting "default_human" in project.json).
+Starting Orkestrator.
+Orkestrator is running in the background (process 1644878).
+```
+
+Add `--instance "FOLDER"` to every `ork` command, also to `ork menu --instance "FOLDER"`. To type it only once, save the
+folder in the setting `ORCH_INSTANCE` of your computer, then open a new terminal window:
+
+- **Windows:** type `setx ORCH_INSTANCE "FOLDER"`.
+- **macOS, Linux:** add the line `export ORCH_INSTANCE="FOLDER"` at the end of the file `.zprofile` (macOS) or
+  `.profile` (Linux) in your home folder. On Linux sign out and in again.
+
+While this setting exists, `ork` always uses that project, even after you create a new one. Remove it when you no longer
+need it.
+
+A project of version 3 asks only for the approvals written in its plan. To choose how much Orkestrator asks you, use menu
+choice 7.
+
+### Go back to version 3
+
+1. Stop version 4: `ork stop --instance "FOLDER"`.
+2. In the folder of the version 3 program, start your project as before:
+
+```sh
+python3 -m orchestrator --instance "FOLDER" supervise --as NAME
+```
+
+The tasks finished with version 4 are still there. If version 3 cannot use the folder any more, rename it, put your backup
+copy in its place **with the same name**, and start again. The copy knows only the work done before step 2; what version 4
+finished is still in the online repository.
