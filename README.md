@@ -35,6 +35,19 @@ and start the installer in the extracted folder:
 | macOS | double-click `install.command` |
 | Linux | type `python3 install.py` in a terminal window |
 
+The first time, your computer may warn you, because the file was downloaded from the Internet:
+
+- **Windows, "Windows protected your PC":** click **More info**, then **Run anyway**. If you see "Open File - Security
+  Warning" instead, click **Run**.
+- **macOS says that it cannot open `install.command`:** right-click (or Control-click) it, choose **Open**, then **Open**
+  again. On macOS 15 or newer, if there is no **Open** button, click **Done**, open **System Settings → Privacy &
+  Security**, click **Open Anyway**, then double-click `install.command` again.
+- **macOS asks whether Terminal can access your Downloads or Desktop folder:** click **Allow** (**OK** on older versions).
+  Without Downloads the installer cannot read its own files.
+
+Every step, with what you see and what to do if it goes wrong, is in section 2 of the guide
+([English](docs/guide/QUICKSTART-EN.md), [Italiano](docs/guide/GUIDA-RAPIDA-IT.md)).
+
 Then open a new terminal window:
 
 ```sh

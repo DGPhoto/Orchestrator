@@ -146,6 +146,19 @@ class Readme(unittest.TestCase):
             self.assertIn(wanted, section)
         self.assertNotIn('3.0.0-rc8', self.text)
 
+    def test_warnings_of_windows_and_macos_are_next_to_the_installation(self):
+        start, end = self.text.index('| Linux | type'), self.text.index('Then open a new terminal window')
+        notes = flat(self.text[start:end])
+        for wanted in ('"Windows protected your PC":** click **More info**, then **Run anyway**',
+                       'right-click (or Control-click) it, choose **Open**, then **Open** again',
+                       'macOS 15 or newer', '**System Settings → Privacy & Security**', '**Open Anyway**',
+                       'Terminal can access your Downloads or Desktop folder:** click **Allow**',
+                       'section 2 of the guide', 'docs/guide/QUICKSTART-EN.md', 'docs/guide/GUIDA-RAPIDA-IT.md'):
+            self.assertIn(wanted, notes)
+        self.assertIn('"Extract All"', self.text[:start])
+        for lang, path in GUIDES.items():       # the section named by the README is the installation
+            self.assertRegex(read(path), r'(?m)^## 2\. Install', lang)
+
     def test_links_and_files_exist(self):
         targets = [t for t in re.findall(r'\]\(([^)]+)\)', self.text) if not t.startswith('https://')]
         self.assertGreater(len(targets), 6)
