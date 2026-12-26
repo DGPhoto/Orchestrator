@@ -11,5 +11,5 @@ def make_adapter(agent_id, cfg, env_cfg, clock=None):
     try:
         cls = REGISTRY[kind]
     except KeyError:
-        raise ValueError(f'Adapter non supportato: {kind}')
+        raise ValueError(f'Adapter not supported: {kind}')
     return cls(agent_id, cfg, env_cfg, clock)

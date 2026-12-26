@@ -248,7 +248,7 @@ class OnlyOrchestratorsOwn(V32Case):
                 path.parent.mkdir(exist_ok=True)
                 path.write_text('mine', encoding='utf-8')
                 self.assert_clean_stop(self.new(*self.LOCAL), 1)
-                self.assertIn('not part of an Orchestrator project', self.text)
+                self.assertIn('not part of an Orkestrator project', self.text)
                 self.assertEqual(path.read_text(encoding='utf-8'), 'mine')
                 self.assertEqual(list(self.demo.glob('backup-*')), [])
                 path.unlink()

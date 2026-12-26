@@ -100,7 +100,7 @@ class Bootstrap(Env):
             with self.assertRaises(IntegrityError) as raised:
                 svc.pipeline.ensure_integration('app', 'dev')
         detail = str(raised.exception)
-        for fragment in ('Branch inatteso', 'wrong-branch', 'exit=0', 'stdout=', 'stderr=', 'switch:', '.log'):
+        for fragment in ('Unexpected branch', 'wrong-branch', 'exit=0', 'stdout=', 'stderr=', 'switch:', '.log'):
             self.assertIn(fragment, detail)
         self.assertFalse(svc.pipeline.integration_dir('app', 'dev').exists())
         self.assertIsNone(svc.store.integration('app', 'dev'))
@@ -116,7 +116,7 @@ class Bootstrap(Env):
                 result.stdout_path.write_text(result.stdout, encoding='utf-8')
             return result
         with patch.object(Git, '_run_result', wrong_head):
-            with self.assertRaisesRegex(IntegrityError, 'HEAD inatteso.*switch:'):
+            with self.assertRaisesRegex(IntegrityError, 'Unexpected HEAD.*switch:'):
                 svc.pipeline.ensure_integration('app', 'dev')
         self.assertFalse(svc.pipeline.integration_dir('app', 'dev').exists())
         self.assertIsNone(svc.store.integration('app', 'dev'))

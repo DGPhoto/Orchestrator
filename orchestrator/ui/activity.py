@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 
 _ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 
-STARTED = 'Orchestrator started.'  # also marks in activity.log where the last start begins (ork status)
+STARTED = 'Orkestrator started.'  # also marks in activity.log where the last start begins (ork status)
+STARTED_LINES = (STARTED, 'Orchestrator started.')  # the second one: activity logs written before 4.0 (V40)
 NOTIFIED = 'Notification recorded.'  # says nothing to a person: ork log and its window leave it out (V48)
 SEE_QUESTIONS = 'See the questions with: ork questions, or the menu, option 4.'
 
@@ -57,7 +58,7 @@ CATALOG = {
     'publish_recovered': ('OK', 'Previously submitted changes were recovered.'),
     'published': ('OK', 'Changes were submitted for review.'),
     'quarantine': ('ERROR', 'Work was isolated for safety. Please check the open questions.'),
-    'question_open': ('QUESTION', 'Orchestrator needs your answer.'),
+    'question_open': ('QUESTION', 'Orkestrator needs your answer.'),
     'recovered': ('WARN', 'Interrupted work was recovered.'),
     'redevelop_applied': ('INFO', 'Another round of changes was scheduled.'),
     'redevelop_skipped': ('WARN', 'The requested changes are still pending.'),
@@ -81,14 +82,14 @@ CATALOG = {
     'service_wait_repaired': (None, 'The next attempt was rescheduled.'),
     'stale_lock': ('WARN', 'A previous session ended unexpectedly.'),
     'start': ('INFO', STARTED),
-    'start_failed': ('ERROR', 'Orchestrator could not start.'),
-    'start_refused': ('ERROR', 'Orchestrator could not start. Check with: ork doctor, or the menu, option 9.'),
-    'status': (None, 'Orchestrator changed status.'),
+    'start_failed': ('ERROR', 'Orkestrator could not start.'),
+    'start_refused': ('ERROR', 'Orkestrator could not start. Check with: ork doctor, or the menu, option 9.'),
+    'status': (None, 'Orkestrator changed status.'),
     'step_error': ('ERROR', 'This step failed.'),
     'step_start': ('INFO', 'A new step started.'),
     'stop_not_saved': ('WARN', 'The disk is full, so the stop could not be saved. Free some space, then continue with: ork start.'),
     'stop_requested': ('INFO', 'A stop was requested.'),
-    'stopped': ('INFO', 'Orchestrator stopped.'),
+    'stopped': ('INFO', 'Orkestrator stopped.'),
     'storage_backup': ('INFO', 'A backup of the project history was saved in the project folder.'),
     'storage_backup_failed': ('WARN', 'The backup of the project history could not be saved. Will try again.'),
     'storage_busy': ('WARN', 'Some files in the project folder are in use. Will try again.'),
@@ -141,7 +142,8 @@ AGENT_FAILURES = {
 }
 
 
-REFUSED = re.compile(r'(?s)rifiutato(?: \(non autorizzato\))? \((.*)\)$')  # reason in the engine's message
+# Reason in the engine's message; the Italian words are in the logs written before 4.0 (V40).
+REFUSED = re.compile(r'(?s)(?:refused(?: \(not authorized\))?|rifiutato(?: \(non autorizzato\))?) \((.*)\)$')
 
 
 def refused_text(message):
@@ -246,7 +248,7 @@ def describe(record, tz=None):
                 pass
     elif event == 'status' and data.get('status'):
         phrase = {
-            'RUNNING': 'Orchestrator is running.',
+            'RUNNING': 'Orkestrator is running.',
             'IDLE': 'No work is running.',
             'WAITING_QUOTA': 'Waiting for the AI subscription limit to reset.',
             'WAITING_HUMAN': 'Waiting for an answer. ' + SEE_QUESTIONS,
@@ -255,12 +257,12 @@ def describe(record, tz=None):
             'DEGRADED': 'Some services are unavailable.',
             'SAFE_MODE': 'Work is paused for safety.',
             'PAUSED': 'Work is paused.',
-            'STOPPED': 'All work has ended. Orchestrator is closing.',
+            'STOPPED': 'All work has ended. Orkestrator is closing.',
         }.get(data['status'], phrase)
         if data['status'] == 'PAUSED' and data.get('disk'):
             phrase += f' {data["disk"]}'
     elif event == 'agent_error':
-        kind = re.search(r'non riuscito \((\w+)\)', str(record.get('message') or ''))
+        kind = re.search(r'(?:failed|non riuscito) \((\w+)\)', str(record.get('message') or ''))
         cause = AGENT_FAILURES.get(kind.group(1)) if kind else None
         if cause:
             phrase = f'The AI could not finish this step: {cause}. It will try again.'

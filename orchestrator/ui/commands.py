@@ -1,4 +1,4 @@
-"""Simple commands for the ``ork`` and ``orchestrator`` launchers (short and full name, same command).
+"""Simple commands for the ``ork`` and ``orkestrator`` launchers (short and full name, same command).
 
   ork start [--no-log-window] [--approve-plan]    ork stop [--now] [--wait SECONDS]
   ork pause | resume | status | questions | doctor | version | help
@@ -14,6 +14,7 @@ Processes, windows, PATH lookups, clock and streams (input too) come from ``Syst
 never start a real engine, terminal or AI assistant.
 """
 import argparse
+import difflib
 import errno
 import json
 import os
@@ -33,7 +34,7 @@ from ..core.questions import ONLY_CHOICES, resolve, upgrade
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
 from . import doctor, home, platform_open
-from .activity import NOTIFIED, STARTED, local_time
+from .activity import NOTIFIED, STARTED_LINES, local_time
 from .term import colorize
 
 LAUNCHER_RECORD = 'launcher.json'      # state/launcher.json: PID of the last background start
@@ -282,10 +283,10 @@ def settings_problem(ex):
     if isinstance(ex, IdentityError):
         return identity_problem(ex.who, ex.roles)
     keys = getattr(ex, 'fields', [])
-    if keys or 'Configurazione non valida' in text:
+    if keys or 'Settings not valid' in text:
         # Valid JSON of the wrong shape or wrong values (V26): name the settings, never the internal text.
         # The names come from the check itself, not from the words of its message (V38).
-        if keys == [ROOT_FIELD] and 'struttura non valida' not in text:
+        if keys == [ROOT_FIELD] and 'wrong structure' not in text:
             return (f'{SETTINGS_FILE[0].upper()}{SETTINGS_FILE[1:]} must contain one group of settings '
                     'written between { and }.')
         keys = [k for k in keys if k != ROOT_FIELD]
@@ -294,7 +295,7 @@ def settings_problem(ex):
             return f'Some settings in {SETTINGS_FILE} are missing or wrong: {shown}.'
         return (f'Some settings in {SETTINGS_FILE} have the wrong kind of value (for example null or a '
                 'list where a group of settings between { and } is expected).')
-    if isinstance(ex, FileNotFoundError) or 'assente' in text:
+    if isinstance(ex, FileNotFoundError) or 'project.json is missing' in text:
         return f'{name} are missing.'
     if isinstance(ex, OSError):
         return f'{name} could not be read: {computer_reason(ex)}.'
@@ -313,17 +314,31 @@ def identity_problem(who, roles=None):
             f'one of these roles: {", ".join(roles)}.')
 
 
-TECHNICAL_LOG = ("The details are in the technical log (logs/orchestrator.log in Orchestrator's own folder for this "
+TECHNICAL_LOG = ("The details are in the technical log (logs/orchestrator.log in Orkestrator's own folder for this "
                  'project; ork status shows where it is).')
-# Engine refusals that reach the simple commands (pause, resume, stop, answer), in plain English.
+# Engine refusals that reach the simple commands (pause, resume, stop, answer), in plain English. The Italian
+# ones were written before 4.0: results and logs saved then can still be read (V40).
 REFUSALS = (
+    ('protected mode: ', 'Work is paused for safety: only stop, pause, resume and answers are accepted now. '
+                         'See the open questions with: ork questions'),
+    ('the question does not exist', 'This question does not exist. See the open questions with: ork questions'),
+    ('the question is already', 'This question was already answered or closed.'),
+    ('Earlier processes must end before the answer',
+     'This question closes by itself when an earlier process has ended; it does not need an answer.'),
+    ('An earlier answer is still being saved', 'An earlier answer is still being saved. Restart Orkestrator '
+                                               '(ork stop, then ork start) and try again.'),
+    ('request without a valid signature', 'The request could not be verified and was ignored.'),
+    ('the plan is not the expected one', 'The plan changed in the meantime, so nothing was changed. Try again.'),
+    ('Wait for the running steps to end', 'Some work is still running. Wait until it ends, then try again.'),
+    ('This approval does not exist or is not clear',
+     'This approval is not needed any more. See what is waiting with: ork questions'),
     ('modalità protetta', 'Work is paused for safety: only stop, pause, resume and answers are accepted now. '
                           'See the open questions with: ork questions'),
     ('domanda inesistente', 'This question does not exist. See the open questions with: ork questions'),
     ('domanda già', 'This question was already answered or closed.'),
     ('Processi da riconciliare prima della risposta',
      'This question closes by itself when an earlier process has ended; it does not need an answer.'),
-    ('Risposta precedente da riconciliare', 'An earlier answer is still being saved. Restart Orchestrator '
+    ('Risposta precedente da riconciliare', 'An earlier answer is still being saved. Restart Orkestrator '
                                             '(ork stop, then ork start) and try again.'),
     ('richiesta senza firma valida', 'The request could not be verified and was ignored.'),
     ('hash del piano diverso', 'The plan changed in the meantime, so nothing was changed. Try again.'),
@@ -367,7 +382,7 @@ def refusal(error):
             return english
     if ('--as' in text or not text.isascii() or re.match(r'[A-Z][A-Za-z]*Error: ', text)
             or INTERNAL_WORDS.search(text) or not ENGLISH_WORDS.search(text)):
-        return 'Orchestrator could not apply it now. ' + TECHNICAL_LOG
+        return 'Orkestrator could not apply it now. ' + TECHNICAL_LOG
     return text
 
 
@@ -482,11 +497,14 @@ def request(ctx, instance, cmd, args, group, done, queued):
         # Ctrl+C ends the wait, it does not take the request back: never call this "cancelled".
         ctx.write('')
         ctx.write(('The request was already sent' if rid else 'The request may already have been sent')
-                  + ' and cannot be taken back: Orchestrator will still read it. Check with: ork status', 'WARN')
+                  + ' and cannot be taken back: Orkestrator will still read it. Check with: ork status', 'WARN')
     return 0
 
 
 # --- start / stop ------------------------------------------------------------------------------
+
+KEEP_WINDOW_OPEN = 'Keep this window open, or start Orkestrator from a normal Command Prompt.'
+
 
 def spawn_engine(ctx, command, log):
     options = {'cwd': str(ctx.engine), 'stdin': subprocess.DEVNULL, 'stdout': log, 'stderr': subprocess.STDOUT,
@@ -497,8 +515,11 @@ def spawn_engine(ctx, command, log):
         try:
             return ctx.popen(command, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB, **options)
         except OSError:
-            # Some terminals forbid leaving their job; the engine still runs in the background.
-            return ctx.popen(command, creationflags=flags, **options)
+            # Some terminals forbid leaving their job; the engine still runs in the background, but closing
+            # that terminal ends it.
+            process = ctx.popen(command, creationflags=flags, **options)
+            ctx.write(KEEP_WINDOW_OPEN, 'WARN')
+            return process
     return ctx.popen(command, start_new_session=True, **options)
 
 
@@ -551,21 +572,28 @@ def plan_errors(errors):
     return f'{PLAN_FILE} has problems.{where}'
 
 
-# Reasons the engine gives when it refuses to start (logged as "Avvio rifiutato: ..."), in plain English.
+# Reasons the engine gives when it refuses to start (logged as "Start refused: ..."), in plain English. The
+# Italian ones were written before 4.0 and can still be in the logs (V40).
 # Any other reason is shown only if it is clearly English; else the message points to the technical log (V38).
 START_REFUSALS = (
-    ('Piano non valido', f'{PLAN_FILE} has problems. Correct it, then start again.'),
+    *((start, f'{PLAN_FILE} has problems. Correct it, then start again.')
+      for start in ('The plan is not valid', 'Piano non valido')),
     *((start, 'The saved copy of the approved plan does not match. Do not delete the state '
               'folder; ask for help with the technical log.')
-      for start in ('Piano installato', 'Metadati del piano installato', 'Hash o revisione del piano installato')),
+      for start in ('The installed plan', 'The data of the installed plan',
+                    'Piano installato', 'Metadati del piano installato', 'Hash o revisione del piano installato')),
     ('Project folder:', 'The project folder cannot be used.'),
     ('Automatic restart refused', 'It stopped too many times in a row, so it was not started again by itself.'),
     ('Managed ', 'Another program is already looking after this project.'),
-    ('Configurazione o stato non leggibile', 'The project settings or the saved state could not be read.'),
+    *((start, 'The project settings or the saved state could not be read.')
+      for start in ('Settings or saved state not readable', 'Configurazione o stato non leggibile')),
     ('No plan installed.', f'No plan installed. {ADD_TASK}'),
     ('The project changed while it was starting.',
      'The project changed while it was starting. Check the plan, then start again.'),
 )
+
+
+REFUSED_START = re.compile(r'(?:Start refused|Avvio rifiutato): ')
 
 
 def start_refusal(lines):
@@ -573,14 +601,15 @@ def start_refusal(lines):
     refusal line is used: other console lines (tracebacks, internal error names, supervisor notes)
     are never shown, they stay in the console and technical logs (V26, V4RC11-X05)."""
     for line in reversed(lines):
-        if 'Avvio rifiutato: ' not in line:
+        found = REFUSED_START.search(line)
+        if not found:
             continue
-        reason = one_line(line.split('Avvio rifiutato: ', 1)[1])
+        reason = one_line(line[found.end():])
         for start, english in START_REFUSALS:
             if reason.startswith(start):
                 return english
         english = refusal(reason)
-        return None if english.startswith('Orchestrator could not apply it now') else english
+        return None if english.startswith('Orkestrator could not apply it now') else english
     return None
 
 
@@ -618,17 +647,17 @@ def cmd_start(a, ctx):
         if not launched:
             raise
         ctx.write('')
-        ctx.write(f'Orchestrator was already launched (process {launched[0].pid}) and keeps working in the '
+        ctx.write(f'Orkestrator was already launched (process {launched[0].pid}) and keeps working in the '
                   'background. Check with: ork status', 'WARN')
         ctx.write('Stop it with: ork stop')
         return 0
     except OSError as ex:
         # For example a full disk: the state or log folder of the project cannot be written (V38).
         if not launched:
-            raise Stop(f'Orchestrator could not start: a file could not be read or written '
+            raise Stop(f'Orkestrator could not start: a file could not be read or written '
                        f'({computer_reason(ex)}). Check your computer with: ork doctor', 1) from ex
         ctx.write('')
-        ctx.write(f'Orchestrator was already launched (process {launched[0].pid}), but a file could not be read or '
+        ctx.write(f'Orkestrator was already launched (process {launched[0].pid}), but a file could not be read or '
                   f'written ({computer_reason(ex)}). Check with: ork status', 'WARN')
         return 0
 
@@ -638,7 +667,7 @@ def _start(a, ctx, launched):
     # Stable: the wizard removes this file, while it holds it, when it replaces a project (V32).
     guard = acquire_stable(instance / 'state' / LAUNCHER_LOCK)
     if guard is None:
-        ctx.write('Orchestrator is already starting. No second copy was started.', 'WARN')
+        ctx.write('Orkestrator is already starting. No second copy was started.', 'WARN')
         return EXIT_BUSY
     # Until the engine holds its own use of the installation, this start holds one, so that an
     # installation, update or removal cannot begin in between (V20, X09).
@@ -651,7 +680,7 @@ def _start(a, ctx, launched):
         return EXIT_BUSY
     try:
         if engine_state(instance, ctx) != 'stopped':
-            ctx.write('Orchestrator is already running. No second copy was started.', 'WARN')
+            ctx.write('Orkestrator is already running. No second copy was started.', 'WARN')
             ctx.write('See what it is doing with: ork status')
             return EXIT_BUSY
         svc = _read(instance / 'state' / 'service.json', {})
@@ -664,7 +693,7 @@ def _start(a, ctx, launched):
         problem = plan_problem(instance) if approve else None
         if problem:
             # The engine would only fail and retry: say why now, in plain English (V26, V4RC11-X05).
-            raise Stop(f'Orchestrator was not started. {problem}', 1)
+            raise Stop(f'Orkestrator was not started. {problem}', 1)
         command = [ctx.python, '-m', 'orchestrator', '--instance', str(instance), 'supervise']
         if approve:
             command.append('--approve-plan')
@@ -678,12 +707,12 @@ def _start(a, ctx, launched):
             try:
                 proc = spawn_engine(ctx, command, log)
             except OSError as ex:
-                raise Stop(f'Orchestrator could not start ({computer_reason(ex)}). '
+                raise Stop(f'Orkestrator could not start ({computer_reason(ex)}). '
                            'Check your computer with: ork doctor', 1) from ex
         launched.append(proc)
         write_json(instance / 'state' / LAUNCHER_RECORD,
                    {'pid': proc.pid, 'started': iso(started), 'epoch': started, 'command': command[4:]})
-        ctx.write('Starting Orchestrator', end='')
+        ctx.write('Starting Orkestrator', end='')
         outcome = 'pending'
         while ctx.now() - started < START_CONFIRM_SECONDS:
             beat = _read(instance / 'state' / 'heartbeat.json', {}).get('epoch')
@@ -700,7 +729,7 @@ def _start(a, ctx, launched):
         use.release()
         guard.release()
     if outcome == 'failed':
-        ctx.write('Orchestrator could not start.', 'ERROR')
+        ctx.write('Orkestrator could not start.', 'ERROR')
         # The console output is never copied here: it holds internal messages and tracebacks (V26, X05).
         problem = start_problem(instance, approve, console)
         if problem:
@@ -708,9 +737,9 @@ def _start(a, ctx, launched):
         ctx.write(f'{TECHNICAL_LOG} The engine output is in {console}. Check your computer with: ork doctor')
         return 1
     if outcome == 'running':
-        ctx.write(f'Orchestrator is running in the background (process {proc.pid}).', 'OK')
+        ctx.write(f'Orkestrator is running in the background (process {proc.pid}).', 'OK')
     else:
-        ctx.write(f'Orchestrator is still starting (process {proc.pid}). Check with: ork status', 'WARN')
+        ctx.write(f'Orkestrator is still starting (process {proc.pid}). Check with: ork status', 'WARN')
     if a.no_log_window:
         ctx.write('Follow the activity with: ork log')
     else:
@@ -732,7 +761,7 @@ def cmd_stop(a, ctx):
             ctx.write(f'The project "{project_name(instance)}" is not running.')
             ctx.write(others_note(others), 'WARN')
         else:
-            ctx.write('Orchestrator is not running.')
+            ctx.write('Orkestrator is not running.')
         return 0
     rid = cli.post(instance, 'stop', identity(instance, 'operator_roles', live=True, ctx=ctx), {'now': a.now})
     ctx.write('Stopping now. Unfinished work is kept for later.' if a.now
@@ -743,7 +772,7 @@ def cmd_stop(a, ctx):
         while ctx.now() < end:
             if engine_state(instance, ctx) == 'stopped':
                 ctx.write('')
-                ctx.write('Orchestrator stopped.', 'OK')
+                ctx.write('Orkestrator stopped.', 'OK')
                 others = others_running(instance, ctx)
                 if others:
                     ctx.write(others_note(others), 'WARN')
@@ -758,7 +787,7 @@ def cmd_stop(a, ctx):
     except KeyboardInterrupt:
         pass
     ctx.write('')
-    ctx.write('Orchestrator is still finishing its current work and will stop by itself. '
+    ctx.write('Orkestrator is still finishing its current work and will stop by itself. '
               'Check with: ork status', 'WARN')
     return 0
 
@@ -766,12 +795,12 @@ def cmd_stop(a, ctx):
 def cmd_pause(a, ctx):
     return request(ctx, find_instance(a, ctx), 'pause', {}, 'operator_roles',
                    'Work is paused. Running steps finish first. Continue with: ork resume',
-                   'Orchestrator is not running. Work will stay paused when it starts.')
+                   'Orkestrator is not running. Work will stay paused when it starts.')
 
 
 def cmd_resume(a, ctx):
     return request(ctx, find_instance(a, ctx), 'resume', {}, 'operator_roles',
-                   'Work continues.', 'Orchestrator is not running. Work will continue when it starts.')
+                   'Work continues.', 'Orkestrator is not running. Work will continue when it starts.')
 
 
 # --- questions ---------------------------------------------------------------------------------
@@ -890,7 +919,7 @@ def cmd_answer(a, ctx):
         ctx.write(f'Your choice: {chosen}')
         text = chosen
     return request(ctx, instance, 'answer', {'question': question['id'], 'text': text, 'lift_quarantine': False}, None,
-                   'Your answer was saved.', 'Your answer was saved. It will be used when Orchestrator starts.')
+                   'Your answer was saved.', 'Your answer was saved. It will be used when Orkestrator starts.')
 
 
 # --- log ---------------------------------------------------------------------------------------
@@ -1006,7 +1035,7 @@ def last_error(instance):
             for line in lines_backwards(f, os.fstat(f.fileno()).st_size):
                 if _level(line) == 'ERROR' and not over(line):
                     return line
-                if _level(line) == 'INFO' and line.split(None, 4)[4:] == [STARTED]:
+                if _level(line) == 'INFO' and (line.split(None, 4)[4:] or [''])[0] in STARTED_LINES:
                     return None
     except OSError:
         return None
@@ -1058,17 +1087,17 @@ def cmd_status(a, ctx):
     disk = f'. {problem}' if problem else ''
     sudden = ended_suddenly(ctx, instance, state)
     if state == 'running' and (svc.get('paused') or disk):
-        ctx.write('Orchestrator: running, work is paused'
+        ctx.write('Orkestrator: running, work is paused'
                   + (' (continue with: ork resume)' if svc.get('paused') else '') + disk, 'WARN')
     elif state == 'running':
-        ctx.write('Orchestrator: running', 'OK')
+        ctx.write('Orkestrator: running', 'OK')
     elif state == 'starting':
-        ctx.write('Orchestrator: starting' + disk, 'WARN')
+        ctx.write('Orkestrator: starting' + disk, 'WARN')
     elif sudden:
-        ctx.write(f'Orchestrator: stopped, but {sudden} Continue with: ork start'
+        ctx.write(f'Orkestrator: stopped, but {sudden} Continue with: ork start'
                   + disk.replace(WHAT_TO_DO, 'Free some space before you start it.'), 'WARN')
     else:
-        ctx.write('Orchestrator: stopped (start it with: ork start)'
+        ctx.write('Orkestrator: stopped (start it with: ork start)'
                   + disk.replace(WHAT_TO_DO, 'Free some space before you start it.'), 'WARN' if disk else None)
     ctx.write(f"Project: {svc.get('project_name') or instance.name} ({instance})")
     if svc.get('safe_mode'):
@@ -1145,7 +1174,7 @@ def cmd_status(a, ctx):
 
 GIT_FIX = {'win32': 'Install it with: winget install --id Git.Git -e (or from https://git-scm.com)',
            'darwin': 'Install it with: xcode-select --install'}
-GIT_FIX_DEFAULT = 'Install it with your package manager, for example: sudo apt install git'
+GIT_FIX_DEFAULT = 'Install git with your package manager, or see https://git-scm.com/downloads'
 AGENT_FIX = ('Install Claude Code (https://docs.claude.com/en/docs/claude-code) or Codex CLI '
              '(https://github.com/openai/codex), then sign in once.')
 # The program of one assistant (V48): the other program, installed alone, does not solve the problem.
@@ -1186,11 +1215,11 @@ def _available(ctx, program):
     return bool(ctx.which(program))
 
 
-# V33 (C59): "env.set" reaches every program Orchestrator starts, also the tests and scripts run to
+# V33 (C59): "env.set" reaches every program Orkestrator starts, also the tests and scripts run to
 # check the work, which the AI assistants write. A secret there could be read and sent elsewhere.
-SECRET_ENV_PROBLEM = ('These variables in "env.set" look like secrets: {names}. Every program Orchestrator '
+SECRET_ENV_PROBLEM = ('These variables in "env.set" look like secrets: {names}. Every program Orkestrator '
                       'starts gets them, also the tests and scripts that check the work.')
-SECRET_ENV_FIX = ('Remove them from "env.set". Set the secret in the environment where Orchestrator starts, '
+SECRET_ENV_FIX = ('Remove them from "env.set". Set the secret in the environment where Orkestrator starts, '
                   'and list its name under "env.agent_private" with the AI assistants allowed to use it, '
                   'for example "MY_TOKEN": ["assistant-1"].')
 
@@ -1212,10 +1241,16 @@ def doctor_checks(ctx, instance=None, project_error=None):
     else:
         yield 'ERROR', f'Python {v[0]}.{v[1]} is too old.', 'Install Python 3.10 or newer from https://www.python.org/downloads/'
 
+    yield from doctor.folder_checks(ctx)
+
     git = ctx.which('git')
-    if not git:
-        yield 'ERROR', 'git is missing (Orchestrator uses it internally to keep versions).', \
-            GIT_FIX.get(ctx.platform, GIT_FIX_DEFAULT)
+    git_fix = GIT_FIX.get(ctx.platform) or doctor.linux_git_fix(ctx) or GIT_FIX_DEFAULT
+    if doctor.apple_tools_missing(ctx, git):
+        git = None
+        yield 'ERROR', "Apple's developer tools are missing. They contain git, which Orkestrator uses internally " \
+            'to keep versions.', 'Install them with: xcode-select --install'
+    elif not git:
+        yield 'ERROR', 'git is missing (Orkestrator uses it internally to keep versions).', git_fix
     else:
         try:
             out = ctx.run([git, '--version'], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
@@ -1225,7 +1260,7 @@ def doctor_checks(ctx, instance=None, project_error=None):
         if ok:
             yield 'OK', 'git is installed', None
         else:
-            yield 'ERROR', 'git is installed but does not work.', 'Reinstall it. ' + GIT_FIX.get(ctx.platform, GIT_FIX_DEFAULT)
+            yield 'ERROR', 'git is installed but does not work.', 'Reinstall it. ' + git_fix
 
     found = [name for name in ('claude', 'codex') if ctx.which(name)]
     if found:
@@ -1245,7 +1280,7 @@ def doctor_checks(ctx, instance=None, project_error=None):
             yield from doctor.identity_checks(ctx, git)
         yield 'WARN', project_error or 'No project is selected.', 'Create a project with: ork new-project'
         return
-    yield 'OK', f"Project: {project_name(instance)} (Orchestrator's files for it: {instance})", None
+    yield 'OK', f"Project: {project_name(instance)} (Orkestrator's files for it: {instance})", None
     for folder in (instance, instance / 'logs', instance / 'state'):
         if not _writable(folder):
             yield 'ERROR', f'The folder {folder} cannot be written.', \
@@ -1328,8 +1363,8 @@ def _report_checks(ctx, instance, project_error):
 
 # --- version, help and later commands ----------------------------------------------------------
 
-HELP = """Orchestrator commands:
-  (ork is the short name of orchestrator: type either one, they work the same)
+HELP = """Orkestrator commands:
+  (ork is the short name of orkestrator: type either one, they work the same)
   ork start           Start working in the background and open the activity window
                       (--no-log-window: do not open the window)
   ork stop            Stop after the current work (--now: stop immediately, work is kept)
@@ -1348,15 +1383,36 @@ Every command uses your default project; add --instance FOLDER to use another pr
 
 
 # Shown after HELP, whose exact text is also in the guides (docs/guide).
-HELP_UPDATES = """New versions of Orchestrator:
+HELP_UPDATES = """New versions of Orkestrator:
   ork update          Look for a new version and install it now (--check: only look)
   ork settings        Show or change the automatic updates
-                      (--auto-update on|off --update-channel stable|preview)"""
+                      (--auto-update on|off --update-channel stable|preview)
+More about one command: ork COMMAND --help, for example: ork start --help"""
+
+# One line for each command, in "ork COMMAND --help".
+ABOUT = {
+    'start': 'Start working on your project in the background and open the activity window.',
+    'stop': 'Stop after the current work. The work is kept: ork start continues it.',
+    'pause': 'Pause new work. The work that is already running ends normally.',
+    'resume': 'Continue the work after a pause.',
+    'status': 'Show what is happening in your project.',
+    'log': 'Follow the activity of your project in this window. Ctrl+C closes it; the work goes on.',
+    'questions': 'Show the questions and the approvals that are waiting for you.',
+    'answer': 'Answer a question of your project, for example: ork answer Q-007 "Yes, go ahead"',
+    'doctor': 'Check this computer and your project, and tell how to fix the problems.',
+    'version': 'Show the version of Orkestrator.',
+    'help': 'Show all the commands.',
+    'menu': 'Open the menu with numbered choices.',
+    'new-project': 'Create a new project, step by step. With --name nothing is asked.',
+    'task': 'Describe a new task, step by step, and add it to the plan.',
+    'update': 'Look for a new version of Orkestrator and install it now.',
+    'settings': 'Show or change the automatic updates.',
+}
 
 
 def cmd_version(a, ctx):
     v = ctx.version_info
-    ctx.write(f'Orchestrator {__version__} (Python {v[0]}.{v[1]}.{v[2]})')
+    ctx.write(f'Orkestrator {__version__} (Python {v[0]}.{v[1]}.{v[2]})')
     return 0
 
 
@@ -1368,9 +1424,17 @@ def cmd_help(a, ctx):
 
 def not_available(feature):
     def command(a, ctx):
-        ctx.write(f'{feature} is not available in this version yet. See the available commands with: ork help', 'WARN')
+        ctx.write(f'{feature} is not in this version: it will be available in 4.0 rc2. '
+                  'See the available commands with: ork help', 'WARN')
         return 2
     return command
+
+
+def unknown_command(name, ctx):
+    close = difflib.get_close_matches(name.lower(), [*COMMANDS, *LATER], 1)
+    hint = f' Did you mean: ork {close[0]}?' if close else ''
+    ctx.write(f'"{name}" is not an Orkestrator command.{hint} See: ork help', 'ERROR', err=True)
+    return 2
 
 
 def cmd_menu(a, ctx):
@@ -1410,51 +1474,96 @@ COMMANDS = {
     'menu': cmd_menu, 'new-project': cmd_new_project, 'task': cmd_task,
     'update': cmd_update, 'settings': cmd_settings,
 }
+# Planned for 4.0 rc2: they are recognised, so the answer is clear (V40).
+LATER = {'progress': not_available('"ork progress"'), 'report': not_available('"ork report"')}
 DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
 
 
+class HelpWanted(Exception):
+    """``ork COMMAND --help``: the text to show, whatever else was typed."""
+
+
+class CommandHelp(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        raise HelpWanted(parser.format_help().rstrip())
+
+
 def parser():
-    p = argparse.ArgumentParser(prog='ork', description='Orchestrator simple commands.', add_help=False)
+    p = argparse.ArgumentParser(prog='ork', description='Orkestrator simple commands.', add_help=False)
     p.add_argument('--instance', metavar='FOLDER', help='project folder (default: your default project)')
     p.add_argument('-h', '--help', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--version', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--resume', action='store_true', help=argparse.SUPPRESS)     # planned for 4.0 rc2
     sub = p.add_subparsers(dest='cmd', metavar='COMMAND')
 
     def add(name):
-        sp = sub.add_parser(name, add_help=False)
-        sp.add_argument('--instance', metavar='FOLDER', default=argparse.SUPPRESS)
+        sp = sub.add_parser(name, add_help=False, description=ABOUT[name])
+        sp.add_argument('-h', '--help', action=CommandHelp, nargs=0, default=argparse.SUPPRESS,
+                        help='show this help')
+        sp.add_argument('--instance', metavar='FOLDER', default=argparse.SUPPRESS,
+                        help='project folder (without it: your default project)')
         return sp
 
     sp = add('start')
-    sp.add_argument('--no-log-window', action='store_true')
-    sp.add_argument('--approve-plan', action='store_true')
+    sp.add_argument('--no-log-window', action='store_true', help='do not open the activity window')
+    sp.add_argument('--approve-plan', action='store_true',
+                    help='approve and install the present plan file (plan.json), also if a plan is already in use')
+    sp.add_argument('--resume', nargs='?', const=True, help=argparse.SUPPRESS)  # planned for 4.0 rc2
     sp = add('stop')
-    sp.add_argument('--now', action='store_true')
-    sp.add_argument('--wait', type=float, default=600, metavar='SECONDS')
+    sp.add_argument('--now', action='store_true', help='stop immediately; the work done so far is kept')
+    sp.add_argument('--wait', type=float, default=600, metavar='SECONDS',
+                    help='how long to wait for the end of the current work (without it: 600)')
     for name in ('pause', 'resume', 'status', 'questions', 'doctor', 'version', 'help', 'menu'):
         add(name)
-    add('update').add_argument('--check', action='store_true')
+    add('update').add_argument('--check', action='store_true', help='only look for a new version')
     sp = add('settings')
-    sp.add_argument('--auto-update', choices=('on', 'off'))
-    sp.add_argument('--update-channel', choices=('stable', 'preview'))
+    sp.add_argument('--auto-update', choices=('on', 'off'), help='install the new versions automatically, or not')
+    sp.add_argument('--update-channel', choices=('stable', 'preview'),
+                    help='which versions: only finished ones, or also previews')
     from .wizard import add_options
     add_options(add('new-project'))
-    add('task').add_argument('action', nargs='?', choices=('add',), default='add')
+    add('task').add_argument('action', nargs='?', choices=('add',), default='add', help='add a task')
     sp = add('log')
-    sp.add_argument('--lines', type=int, default=20, metavar='N')
-    sp.add_argument('--no-follow', action='store_true')
+    sp.add_argument('--lines', type=int, default=20, metavar='N', help='lines shown first (without it: 20)')
+    sp.add_argument('--no-follow', action='store_true', help='show the last lines and end')
     sp = add('answer')
-    sp.add_argument('question')
-    sp.add_argument('text', nargs='?')
-    sp.add_argument('--file')
+    sp.add_argument('question', help='number of the question, for example Q-007')
+    sp.add_argument('text', nargs='?', help='your answer, in quotes')
+    sp.add_argument('--file', help='read the answer from this text file')
     return p
+
+
+def typed_command(argv):
+    """The word typed as the command, or None (only options, or an option this parser explains itself)."""
+    words = iter(argv)
+    for word in words:
+        if word == '--instance':
+            next(words, None)
+        elif not word.startswith('-'):
+            return word
+    return None
 
 
 def main(argv=None, ctx=None):
     ctx = ctx or System()
-    a = parser().parse_args(sys.argv[1:] if argv is None else argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    typed = typed_command(argv)
+    if typed in LATER:
+        return LATER[typed](None, ctx)
+    if typed is not None and typed not in COMMANDS:
+        return unknown_command(typed, ctx)
+    try:
+        a = parser().parse_args(argv)
+    except HelpWanted as ex:
+        ctx.write(str(ex))
+        return 0
     if a.help:
         name = 'help'
+    elif a.version:
+        name = 'version'
+    elif a.resume:
+        return not_available('"--resume"')(a, ctx)
     elif a.cmd:
         name = a.cmd
     else:

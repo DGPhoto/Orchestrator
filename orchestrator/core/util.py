@@ -292,7 +292,7 @@ class InstallationUse:
 
     def _busy(self):
         return InstallationBusy(
-            'Orchestrator is being installed, updated or removed in {} right now. '
+            'Orkestrator is being installed, updated or removed in {} right now. '
             'Wait until it ends, then start again.'.format(self.root))
 
     def acquire(self):
@@ -460,7 +460,7 @@ def exclusive_lock(path, payload=''):
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        raise LockBusy(f'Lock presente: {path}')
+        raise LockBusy(f'Already in use, lock file present: {path}')
     try:
         os.write(fd, (payload or str(os.getpid())).encode('utf-8'))
         os.close(fd)

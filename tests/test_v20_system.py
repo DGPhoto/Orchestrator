@@ -19,7 +19,7 @@ class ForeignIcons(V07Case):
     """X08 on Linux and macOS: the case of the review (a file of the person on the Desktop, answers all no)."""
 
     def icon(self, platform):
-        return self.home / 'Desktop' / ('Orchestrator.command' if platform == 'darwin' else 'orchestrator.desktop')
+        return self.home / 'Desktop' / ('Orkestrator.command' if platform == 'darwin' else 'orkestrator.desktop')
 
     def check_platform(self, platform):
         self.platform = platform
@@ -44,7 +44,7 @@ class ForeignIcons(V07Case):
 
     def test_linux(self):
         self.check_platform('linux')
-        menu = self.home / '.local' / 'share' / 'applications' / 'orchestrator.desktop'
+        menu = self.home / '.local' / 'share' / 'applications' / 'orkestrator.desktop'
         self.assertFalse(menu.exists(), 'the menu entry made by the installation is removed')
 
     def test_macos(self):
@@ -73,7 +73,7 @@ class ForeignIcons(V07Case):
         icon = self.icon('linux')
         manifest = self.manifest()
         # an icon written by an older installation with another text, recorded in the manifest
-        icon.write_text('[Desktop Entry]\nName=Orchestrator (old)\n', encoding='utf-8')
+        icon.write_text('[Desktop Entry]\nName=Orkestrator (old)\n', encoding='utf-8')
         manifest['shortcut_files'][str(icon)] = installer._sha256_text(icon.read_text())
         installer.write_manifest(self.target, manifest)
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
@@ -101,7 +101,7 @@ class ForeignIconsWindows(V07Case):
         self.which_map.update(powershell='powershell.exe')
 
     def test_create_checks_an_existing_shortcut_first(self):
-        script = installer.windows_shortcut_script(Path('C:/Orchestrator'))
+        script = installer.windows_shortcut_script(Path('C:/Orkestrator'))
         check = script.index('Test-Path -LiteralPath $p')
         self.assertLess(check, script.index('$s = $ws.CreateShortcut($p)'))
         self.assertIn('$kept = 1; continue', script)
@@ -109,15 +109,15 @@ class ForeignIconsWindows(V07Case):
         self.assertTrue(script.endswith('if ($kept) { exit %d }' % installer.WINDOWS_KEPT_SHORTCUT))
 
     def test_remove_only_our_shortcut(self):
-        script = installer.windows_unshortcut_script(Path('C:/Orchestrator'))
+        script = installer.windows_unshortcut_script(Path('C:/Orkestrator'))
         self.assertLess(script.index('$o.Arguments -eq $a'), script.index('Remove-Item'))
-        self.assertIn("$o.Description -eq 'Orchestrator'", script)
+        self.assertIn("$o.Description -eq 'Orkestrator'", script)
 
     def test_no_removal_when_the_installation_made_no_shortcut(self):
         self.assertEqual(self.install('--yes', '--no-shortcuts', '--target', str(self.target)), 0, self.text)
         self.ex.calls.clear()
         self.assertEqual(self.install('--uninstall', '--yes', '--target', str(self.target)), 0, self.text)
-        self.assertEqual(self.ex.ran('Orchestrator.lnk'), [])
+        self.assertEqual(self.ex.ran('Orkestrator.lnk'), [])
 
     def test_kept_foreign_shortcut_is_reported(self):
         self.ex.result = lambda argv: installer.WINDOWS_KEPT_SHORTCUT if 'CreateShortcut' in argv[-1] else 0
@@ -191,12 +191,12 @@ class EverythingThroughTheExecutor(V07Case):
         self.assertEqual(self.on_disk(), ['Desktop'])
 
     def test_linux(self):
-        self.check_platform('linux', '.profile', 'orchestrator.desktop')
+        self.check_platform('linux', '.profile', 'orkestrator.desktop')
         self.assertIn(('write', str(self.home / '.bashrc')), self.ex.actions)
         self.assertEqual(self.ex.files[str(self.home / '.bashrc')], 'alias ll="ls -l"\n')
 
     def test_macos(self):
-        self.check_platform('darwin', '.zprofile', 'Orchestrator.command')
+        self.check_platform('darwin', '.zprofile', 'Orkestrator.command')
 
     def test_an_executor_without_file_actions_gets_the_real_ones(self):
         self.ex = FakeExecutor()

@@ -128,7 +128,7 @@ class ResumeTests(Base):
         history.close_session(self.instance, first, clock=self.clock)
         self.clock.t += 3600
         sid = self.open({'autonomy': 'supervised', 'coders': 3, 'log_window': True,
-                         'folder': str(self.home / 'Projects' / 'clinic')})
+                         'folder': str(self.home / 'Projects' / 'library')})
         self.rec(sid, 'task_added', task='T01', title='First')
         self.clock.t += 600
         history.close_session(self.instance, sid, 'stopped', {'finished': ['T01'], 'questions': 0},
@@ -141,7 +141,7 @@ class ResumeTests(Base):
         self.assertEqual(last['options']['autonomy'], 'supervised')
         self.assertIs(last['options']['log_window'], True)
         folder = last['options']['folder']
-        self.assertEqual(folder.replace('\\', '/'), '~/Projects/clinic')
+        self.assertEqual(folder.replace('\\', '/'), '~/Projects/library')
         self.assertEqual(last['started'], '2026-12-21T15:00:00Z')
         self.assertEqual(last['ended'], '2026-12-21T15:10:00Z')
         self.assertEqual(last['summary'], {'finished': ['T01'], 'questions': 0})
@@ -160,7 +160,7 @@ class ResumeTests(Base):
         self.assertEqual((last['outcome'], last['detected'], last['open']), ('crash', True, False))
         self.assertEqual(last['ended'], '2026-12-21T14:02:00Z')
         self.assertIn('ERROR     Session ' + sid + ' ended unexpectedly (the program stopped without closing '
-                      'the session). Found when Orchestrator started again. Last activity at 2026-12-21 '
+                      'the session). Found when Orkestrator started again. Last activity at 2026-12-21 '
                       '15:02:00 +01:00.', self.lines('history.log')[-1])
         self.assertEqual(history.detect_unclean(self.instance, self.clock, engine_running=NOT_RUNNING,
                                                 boot=1030.0), [])

@@ -151,7 +151,7 @@ class Commands(V03Case):
 
     def test_status_names_the_disk_when_the_engine_could_not_save_it(self):
         lines = self.status(0)
-        self.assertEqual(lines[0], 'Orchestrator: running, work is paused. Disk almost full: 0 KB free, 1.1 GB needed. '
+        self.assertEqual(lines[0], 'Orkestrator: running, work is paused. Disk almost full: 0 KB free, 1.1 GB needed. '
                                    'Free some space, then Orkestrator continues by itself.')
         self.assertIn('Last error: not enough free space on the disk, see the first line', lines)
         self.assertNotIn('Last error: none', lines)
@@ -164,7 +164,7 @@ class Commands(V03Case):
 
     def test_saved_reason_counts_only_while_the_engine_runs(self):
         low = {'since': 'x', 'message': 'Disk almost full: 0.3 GB free, 1.1 GB needed.'}
-        first = {'stopped': 'Orchestrator: stopped (start it with: ork start)', 'starting': 'Orchestrator: starting'}
+        first = {'stopped': 'Orkestrator: stopped (start it with: ork start)', 'starting': 'Orkestrator: starting'}
         for state, expected in first.items():
             for free in (50 * GB, None):                # crash or stop not saved, then space was freed
                 with self.subTest(state=state, free=free):
@@ -176,13 +176,13 @@ class Commands(V03Case):
                 self.assertIn('Disk almost full: 0.5 GB free', line)
                 self.assertNotIn('0.3 GB', line)
         lines = self.status(50 * GB, disk_low=low)
-        self.assertEqual(lines[0], 'Orchestrator: running, work is paused. ' + low['message'])
+        self.assertEqual(lines[0], 'Orkestrator: running, work is paused. ' + low['message'])
         self.assertIn('Last error: not enough free space on the disk, see the first line', lines)
 
     def test_status_with_enough_or_unknown_space(self):
         for free in (50 * GB, None):
             lines = self.status(free)
-            self.assertEqual(lines[0], 'Orchestrator: running')
+            self.assertEqual(lines[0], 'Orkestrator: running')
             self.assertIn('Last error: none', lines)
 
     def test_status_follows_the_setting(self):
@@ -190,7 +190,7 @@ class Commands(V03Case):
         data = read_json(path)
         data.setdefault('monitoring', {})['min_free_disk_bytes'] = 0
         write_json(path, data)
-        self.assertEqual(self.status(0)[0], 'Orchestrator: running')
+        self.assertEqual(self.status(0)[0], 'Orkestrator: running')
         path.write_text('[]', encoding='utf-8')
         self.assertIn('Disk almost full', self.status(0)[0])
 

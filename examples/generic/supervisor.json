@@ -3,7 +3,7 @@
   "auto_update": true,
   "update_channel": "stable",
   "release_poll_seconds": 3600,
-  "repository": "https://github.com/DGPhoto/Orchestrator.git",
+  "repository": "https://github.com/DGPhoto/Orkestrator.git",
   "runtime": "C:\\Users\\YOUR_USER\\AppData\\Local\\Programs\\Orkestrator\\updates",
   "python": "C:\\Users\\YOUR_USER\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
   "git": "C:\\Program Files\\Git\\cmd\\git.exe"

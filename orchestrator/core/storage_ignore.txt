@@ -1,4 +1,4 @@
-# Built-in list of files that Orchestrator always leaves alone in the project folder.
+# Built-in list of files that Orkestrator always leaves alone in the project folder.
 # Same syntax as a .gitignore file; upper and lower case do not matter. See docs/V4-V05.md.
 
 # Files that the operating system creates by itself

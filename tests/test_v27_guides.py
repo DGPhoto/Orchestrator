@@ -20,8 +20,8 @@ GUIDES = {'en': ROOT / 'docs' / 'guide' / 'QUICKSTART-EN.md', 'it': ROOT / 'docs
 README = ROOT / 'README.md'
 # Sections required by the V27 mandate, by their language-independent marker.
 REQUIRED = ('install', 'start-stop', 'log-window', 'menu', 'first-project', 'first-task', 'questions',
-            'excluded-files', 'problems', 'privacy', 'glossary', 'coming')
-COMING = 'coming'
+            'excluded-files', 'problems', 'privacy', 'glossary')
+COMING = 'coming'            # removed by V40: the later functions are listed only in the release notes
 SECTION = re.compile(r'^<!-- section: ([a-z-]+) -->\n## (.+)$', re.M)
 FENCE = re.compile(r'^```(\w*)\n(.*?)^```$', re.M | re.S)
 INLINE = re.compile(r'`([^`\n]+)`')
@@ -29,16 +29,13 @@ EMAIL = re.compile(r'[\w.+-]+@[\w-]+(\.[\w-]+)+')
 # Home and temporary folders of a real computer (written in pieces so this file holds none of them).
 HOME_PATH = re.compile('(?i)(' + '|'.join(('/' + 'home/\\w', '/' + 'Users/\\w', '[a-z]:\\\\' + 'Users\\\\',
                                            '/' + 'tmp/', '/' + 'var/folders/', '/' + 'private/')) + ')')
-COMMAND_NAMES = ('ork', 'orchestrator')
-# The only git commands in the guides: the "Author identity unknown" entry of "Common problems" (docs/V4-V27.md,
-# finding 1). To be removed with that entry when the product gives the AI assistants an identity by itself.
+COMMAND_NAMES = ('ork', 'orkestrator')
+# The only git commands in the guides: the entry of "Common problems" about the name that signs the versions.
+# The "git reset" commands are gone since V48: the engine cleans its own index (docs/V4-V40.md).
 GIT_ENTRY = {'en': '**git does not know your name', 'it': '**git non conosce il tuo nome'}
-GIT_COMMANDS = ['git config --global user.name',
-                'git config --global user.name "My Name"',
-                'git config --global user.email "my-computer"',
-                'git -C ~/Orchestrator/instances/my-first-project/worktrees/T01/repo reset',
-                'git -C C:\\Orchestrator\\instances\\my-first-project\\worktrees\\T01\\repo reset']
-# Orchestrator is generic software: no words of the health sector (in pieces: this file holds none either).
+GIT_COMMANDS = ['git config --global user.name "My Name"',
+                'git config --global user.email "my-computer"']
+# Orkestrator is generic software: no words of the health sector (in pieces: this file holds none either).
 SECTOR = re.compile('(?i)' + '|'.join(('pat' + 'ient', 'paz' + 'ient', 'med' + 'ic', 'cli' + 'nic', 'sani' + 'tar',
                                        'health' + ' data', 'gd' + 'pr')))
 # The wizard screen is real output: its example project name is the only text not checked.
@@ -80,7 +77,7 @@ def quoted_commands(text):
 
 
 def git_entry(lang, text):
-    """The "Author identity unknown" entry: from its bold title to the next bold title of the section."""
+    """The entry about the name git does not know: from its bold title to the next bold title of the section."""
     start = text.index(GIT_ENTRY[lang])
     return text[start:text.index('\n\n**', start)]
 
@@ -97,7 +94,7 @@ class SameSections(GuideCase):
         self.assertEqual(ids['en'], ids['it'])
         for marker in REQUIRED:
             self.assertIn(marker, ids['en'])
-        self.assertEqual(ids['en'][-1], COMING, 'the "Coming in this release" section comes last')
+        self.assertNotIn(COMING, ids['en'], 'only what is available in this release')
         self.assertEqual(len(ids['en']), len(set(ids['en'])), 'each section once')
 
     def test_every_section_has_the_same_steps_and_the_same_screens(self):
@@ -112,15 +109,6 @@ class SameSections(GuideCase):
         for lang, found in self.sections.items():
             numbers = [int(re.match(r'(\d+)\.', heading).group(1)) for _, heading, _ in found]
             self.assertEqual(numbers, list(range(1, len(found) + 1)), lang)
-
-    def test_coming_section_lists_the_later_features_without_instructions(self):
-        for lang, found in self.sections.items():
-            heading, body = found[-1][1], found[-1][2]
-            with self.subTest(lang=lang):
-                self.assertIn('Coming in this release', heading)
-                self.assertEqual(blocks(body), [], 'no commands to type yet')
-                for item in ('--resume', 'ork progress', 'ork report'):
-                    self.assertIn(item, body)
 
 
 class CommandsExist(GuideCase):
@@ -138,7 +126,7 @@ class CommandsExist(GuideCase):
 
     def test_every_ork_command_quoted_in_the_guides_exists(self):
         for lang, found in self.sections.items():
-            usable = ''.join(body for marker, _, body in found if marker != COMING)
+            usable = ''.join(body for _, _, body in found)
             quoted = [c for c in quoted_commands(usable) if c.split(' ', 1)[0] in COMMAND_NAMES]
             self.assertGreater(len(quoted), 10, lang)
             names = set()
@@ -150,14 +138,12 @@ class CommandsExist(GuideCase):
                 self.assertIn(needed, names, f'{lang}: the guide explains "ork {needed}"')
 
     def test_the_later_commands_are_not_offered_yet(self):
-        # They appear only in the last section, as a list: the parser does not have them yet.
         for name in ('progress', 'report'):
             self.assertNotIn(name, commands.COMMANDS)
         for lang, found in self.sections.items():
             for marker, _, body in found:
-                if marker != COMING:
-                    self.assertNotRegex(body, r'\bork (progress|report)\b', f'{lang}/{marker}')
-                    self.assertNotIn('--resume', body, f'{lang}/{marker}')
+                self.assertNotRegex(body, r'\bork (progress|report)\b', f'{lang}/{marker}')
+                self.assertNotIn('--resume', body, f'{lang}/{marker}')
 
     def test_the_guides_never_ask_to_use_git_outside_the_identity_entry(self):
         for lang, text in self.text.items():
@@ -169,7 +155,7 @@ class CommandsExist(GuideCase):
 
 
 class MissingGitIdentity(GuideCase):
-    """On a computer where git has no name the first task stops: the guides say how to avoid it and how to go on."""
+    """On a computer where git has no name the work goes on (V48): the guides say how to sign with your own name."""
 
     def test_common_problems_has_the_entry_with_the_exact_commands(self):
         for lang, found in self.sections.items():
@@ -178,16 +164,7 @@ class MissingGitIdentity(GuideCase):
                 typed = [c for c in quoted_commands(entry) if c.startswith('git ')]
                 self.assertEqual(typed, GIT_COMMANDS)
                 shown = ''.join(body for kind, body in blocks(entry) if kind == 'text')
-                self.assertIn('Author identity unknown', shown, 'how to recognise the question')
-
-    def test_the_files_are_released_before_the_answer(self):
-        # Answering first opens another question ("Index non pulito"): the order matters.
-        for lang, text in self.text.items():
-            entry = git_entry(lang, text)
-            answer = entry.index('ork answer Q-001 "Try again"')
-            for command in GIT_COMMANDS[1:]:
-                self.assertLess(entry.index(command), answer, f'{lang}: {command}')
-            self.assertIn('Index non pulito', entry[answer:], lang)
+                self.assertIn('git does not know your name', shown, 'how to recognise the message')
 
     def test_the_first_task_section_points_to_the_entry_before_the_first_command(self):
         for lang, found in self.sections.items():
@@ -195,12 +172,6 @@ class MissingGitIdentity(GuideCase):
             before = ' '.join(body[:body.index('```')].split())
             self.assertIn(GIT_ENTRY[lang].strip('*'), before, lang)
             self.assertRegex(before, r'(section|sezione) 10\b', lang)
-
-    def test_the_working_copy_folder_is_the_real_one(self):
-        from orchestrator.core.pipeline import Pipeline
-        fake = type('P', (), {'root': ROOT, 'task_dir': Pipeline.task_dir, 'repo_dir': Pipeline.repo_dir})()
-        real = Pipeline.repo_dir(fake, 'T01').relative_to(ROOT).as_posix()
-        self.assertIn(f'/{real} reset', GIT_COMMANDS[3])
 
 
 class RealScreens(GuideCase):
@@ -285,7 +256,7 @@ class StartHere(unittest.TestCase):
     def test_readme_starts_with_start_here_and_keeps_the_technical_part(self):
         text = read(README)
         lines = text.splitlines()
-        self.assertEqual(lines[0], '# Orchestrator')
+        self.assertEqual(lines[0], '# Orkestrator')
         first_section = next(line for line in lines[1:] if line.startswith('## '))
         self.assertEqual(first_section, '## Start here')
         start = text.index('## Start here')

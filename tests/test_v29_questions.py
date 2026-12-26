@@ -179,13 +179,13 @@ class Engine(Env):
     def test_consecutive_errors(self):
         svc, q = self.blocked()
         self.assertTrue(q['problem'].startswith('The AI assistant "alpha" stopped with an error 3 times in a row.'))
-        self.assertIn('errori consecutivi', q['context'])
+        self.assertIn('3 errors of the agent in a row', q['context'])
         line = next(x for x in self.activity(svc).splitlines() if '  QUESTION' in x)
         self.assertIn('stopped with an error 3 times in a row. Choices: 1) Try again; 2) Pause all work.', line)
         self.assertIn(f"Answer with: ork answer {q['id']}", line)
         note = [json.loads(x) for x in (self.instance / 'notifications.jsonl').read_text(encoding='utf-8').splitlines()][-1]
         self.assertIn('stopped with an error', note['message'])
-        self.assertNotIn('errori', note['message'])
+        self.assertNotIn('errors of the agent', note['message'])
 
     def test_number_one_tries_again(self):
         svc, q = self.blocked(code=[{'exit': 1, 'stderr': 'boom'}] * 3 + [{'write': {'src/a.txt': 'A'}, 'status': 'DONE'}],
@@ -194,7 +194,7 @@ class Engine(Env):
         self.run_ticks(svc, 8)
         self.assertEqual(self.tstate(svc, 'T1')['status'], 'DONE')
         self.assertIn('Try again.', self.prompts('code')[-1])
-        self.assertIn('errori consecutivi', self.prompts('code')[-1])  # the AI keeps the technical text
+        self.assertIn('3 errors of the agent in a row', self.prompts('code')[-1])  # the AI keeps the technical text
 
     def test_pause_choice_pauses_and_work_goes_on_after_resume(self):
         svc, q = self.blocked(code=[{'exit': 1, 'stderr': 'boom'}] * 3 + [{'write': {'src/a.txt': 'A'}, 'status': 'DONE'}],
@@ -325,7 +325,7 @@ class Engine(Env):
 
     def test_changed_branch_accept(self):
         svc, q = self.external_change()
-        self.assertIn('is not the one Orchestrator knows', q['problem'])
+        self.assertIn('is not the one Orkestrator knows', q['problem'])
         self.assertEqual(svc.svc['status'], 'WAITING_HUMAN')
         self.assertFalse(self.control(svc, 'answer', question=q['id'], text='fatto')['ok'])  # would change nothing
         self.assertTrue(self.control(svc, 'answer', question=q['id'], text='1')['ok'])

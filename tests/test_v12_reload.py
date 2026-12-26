@@ -472,7 +472,7 @@ class Refused(Reload):
             config().reload_changes(config(project_dir='y'))
 
     def test_same_agent_for_both_roles(self):
-        self.refused(self.service(), lambda d: d['roles'].update(reviewer='alpha'), 'agenti distinti')
+        self.refused(self.service(), lambda d: d['roles'].update(reviewer='alpha'), 'must be two different agents')
         self.assertIn('The new settings have a problem and were not applied.', self.activity())
 
     def test_invalid_values(self):

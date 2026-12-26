@@ -445,7 +445,7 @@ class NoSpace(DiskCase):
             self.assertTrue(job.cancel.is_set())
             self.assertEqual(svc.run_forever(), 0)
         self.assertEqual([p.exists() for p in (denied, plain, now)], [False] * 3)
-        self.assertEqual(self.log_text().count('STOP richiesto da op'), 2)      # each one carried out once
+        self.assertEqual(self.log_text().count('STOP requested by op'), 2)      # each one carried out once
         disk.on = False
         svc = self.service(approve=False)
         self.run_ticks(svc, 8)
@@ -588,11 +588,11 @@ class Doctor(V03Case):
 
     def test_status_gives_the_reason_of_the_pause(self):
         low = {'since': 'x', 'message': 'Disk almost full: 0.5 GB free, 1.1 GB needed.'}
-        self.assertEqual(self.status(disk_low=low), 'Orchestrator: running, work is paused. ' + low['message'])
+        self.assertEqual(self.status(disk_low=low), 'Orkestrator: running, work is paused. ' + low['message'])
         self.assertEqual(self.status(disk_low=low, paused=True),
-                         'Orchestrator: running, work is paused (continue with: ork resume). ' + low['message'])
-        self.assertEqual(self.status(), 'Orchestrator: running')
-        self.assertEqual(self.status(disk_low='?'), 'Orchestrator: running')
+                         'Orkestrator: running, work is paused (continue with: ork resume). ' + low['message'])
+        self.assertEqual(self.status(), 'Orkestrator: running')
+        self.assertEqual(self.status(disk_low='?'), 'Orkestrator: running')
 
 
 if __name__ == '__main__':

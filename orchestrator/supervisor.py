@@ -58,15 +58,15 @@ def _supervise(instance, approve_by, automatic):
             cmd += ['--approve-plan', '--as', approve_by]
         first = False
         started = time.monotonic()
-        note(f'avvio servizio: {" ".join(cmd[1:])}')
+        note(f'service start: {" ".join(cmd[1:])}')
         try:
             rc = subprocess.call(cmd)
         except KeyboardInterrupt:
-            note('supervisore interrotto da tastiera')
+            note('supervisor interrupted from the keyboard')
             return 1
         svc = read_json(instance / 'state' / 'service.json', {})
         if svc.get('stopped_by_operator') or svc.get('stop_requested'):
-            note(f"servizio arrestato dall'operatore (exit {rc}): nessun riavvio")
+            note(f"service stopped by the operator (exit {rc}): it is not started again")
             return 0
         if rc == 2:
             denial = recovery_denial(instance)
@@ -86,5 +86,5 @@ def _supervise(instance, approve_by, automatic):
             park(f'{failures} consecutive short crashes')
             return 1
         delay = BACKOFF[min(failures - 1, len(BACKOFF) - 1)]
-        note(f'servizio terminato in modo anomalo (exit {rc}); riavvio tra {delay} s')
+        note(f'service ended suddenly (exit {rc}); started again in {delay} s')
         time.sleep(delay)

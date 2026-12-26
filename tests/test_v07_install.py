@@ -22,18 +22,18 @@ class CleanInstallLinux(V07Case):
         self.assertFalse((t / 'orchestrator' / '__pycache__').exists())
         for name in ('ork', 'ork.cmd'):
             self.assertEqual((t / name).read_bytes(), (ROOT / 'launchers' / name).read_bytes())
-        for name in ('ork', 'launchers/ork', 'launchers/Orchestrator.command'):
+        for name in ('ork', 'launchers/ork', 'launchers/Orkestrator.command'):
             self.assertTrue((t / name).stat().st_mode & stat.S_IXUSR, name)
         manifest = self.manifest()
         self.assertEqual(manifest['version'], '4.0.0-test')
         self.assertIn('orchestrator', manifest['items'])
         self.assertEqual(self.settings()['engine_dir'], str(t))
         # menu entry and Desktop icon open the window launcher of the engine
-        menu = self.home / '.local' / 'share' / 'applications' / 'orchestrator.desktop'
-        desk = self.home / 'Desktop' / 'orchestrator.desktop'
+        menu = self.home / '.local' / 'share' / 'applications' / 'orkestrator.desktop'
+        desk = self.home / 'Desktop' / 'orkestrator.desktop'
         for path in (menu, desk):
             text = path.read_text()
-            self.assertIn(f'Exec="{t}/launchers/Orchestrator.command"', text)
+            self.assertIn(f'Exec="{t}/launchers/Orkestrator.command"', text)
             self.assertIn('Terminal=true', text)
         self.assertEqual(sorted(manifest['shortcuts']), sorted([str(menu), str(desk)]))
 
@@ -88,8 +88,8 @@ class CleanInstallLinux(V07Case):
     def test_asks_for_the_folder_with_a_default(self):
         self.answers = ['', 'y', 'n', 'n']
         self.assertEqual(self.install(), 0, self.text)
-        self.assertIn(str(self.home / 'Orchestrator'), self.prompts[0])
-        self.assertTrue((self.home / 'Orchestrator' / 'orchestrator' / '__init__.py').is_file())
+        self.assertIn(str(self.home / 'Orkestrator'), self.prompts[0])
+        self.assertTrue((self.home / 'Orkestrator' / 'orchestrator' / '__init__.py').is_file())
 
     def test_translated_desktop_folder(self):
         desk = self.home / 'Scrivania'
@@ -97,7 +97,7 @@ class CleanInstallLinux(V07Case):
         (self.root / 'config').mkdir()
         (self.root / 'config' / 'user-dirs.dirs').write_text('XDG_DESKTOP_DIR="$HOME/Scrivania"\n')
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0)
-        self.assertTrue((desk / 'orchestrator.desktop').is_file())
+        self.assertTrue((desk / 'orkestrator.desktop').is_file())
 
     def test_refuses_a_folder_with_other_files(self):
         self.target.mkdir()
@@ -125,7 +125,7 @@ class CleanInstallLinux(V07Case):
         from orchestrator import __version__
         self.assertEqual(self.manifest()['version'], __version__)
         for name in ('orchestrator/ui/commands.py', 'supervisor_runtime/__init__.py', 'schemas/plan.schema.json',
-                     'launchers/Orchestrator.command', 'ork', 'ork.cmd', 'install.cmd', 'install.command'):
+                     'launchers/Orkestrator.command', 'ork', 'ork.cmd', 'install.cmd', 'install.command'):
             self.assertTrue((self.target / name).is_file(), name)
         for name in ('tests', 'tools', '.git', '.gitignore'):
             self.assertFalse((self.target / name).exists(), name)
@@ -137,15 +137,15 @@ class CleanInstallMac(V07Case):
     def test_desktop_command_and_zprofile(self):
         (self.home / 'Desktop').mkdir()
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
-        icon = self.home / 'Desktop' / 'Orchestrator.command'
-        self.assertIn(f"exec '{self.target}/launchers/Orchestrator.command'", icon.read_text())
+        icon = self.home / 'Desktop' / 'Orkestrator.command'
+        self.assertIn(f"exec '{self.target}/launchers/Orkestrator.command'", icon.read_text())
         self.assertTrue(icon.stat().st_mode & stat.S_IXUSR)
         self.assertIn(f'PATH="{self.target}:$PATH"', (self.home / '.zprofile').read_text())
         self.assertFalse((self.home / '.profile').exists())
         self.assertEqual(self.settings()['engine_dir'], str(self.target))
         self.assertTrue(str(self.settings_file()).startswith(str(self.home / 'Library' / 'Application Support')))
         self.assertIn(['xcode-select', '-p'], self.ex.calls)
-        self.assertEqual(installer.default_target(self.computer()), str(self.home / 'Orchestrator'))
+        self.assertEqual(installer.default_target(self.computer()), str(self.home / 'Orkestrator'))
 
 
 class CleanInstallWindows(V07Case):
@@ -163,7 +163,7 @@ class CleanInstallWindows(V07Case):
         self.assertEqual(ps[0][1:-1], ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command'])
         self.assertIn("GetFolderPath('Desktop')", shortcut)
         self.assertIn("GetFolderPath('Programs')", shortcut)
-        self.assertIn('Orchestrator.lnk', shortcut)
+        self.assertIn('Orkestrator.lnk', shortcut)
         self.assertIn(f'/s /k ""{self.target}\\ork.cmd""', shortcut)
         self.assertIn(f"$d = '{self.target}'", path)
         self.assertIn("'DoNotExpandEnvironmentNames'", path)
@@ -181,17 +181,17 @@ class CleanInstallWindows(V07Case):
         self.answers = ['y', 'n', 'n']                       # icons: yes, PATH: no, first project: no
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
         self.assertEqual(self.ex.ran('Registry'), [])
-        self.assertEqual(len(self.ex.ran('Orchestrator.lnk')), 1)
+        self.assertEqual(len(self.ex.ran('Orkestrator.lnk')), 1)
         self.assertEqual(self.manifest()['path'], [])
 
     def test_default_folder(self):
-        self.assertEqual(installer.default_target(self.computer()), 'D:\\Orchestrator')
+        self.assertEqual(installer.default_target(self.computer()), 'D:\\Orkestrator')
         del self.env['SystemDrive']
-        self.assertEqual(installer.default_target(self.computer()), 'C:\\Orchestrator')
+        self.assertEqual(installer.default_target(self.computer()), 'C:\\Orkestrator')
 
     def test_powershell_quotes(self):
-        script = installer.windows_path_script("C:\\Base\\it's mine\\Orchestrator", True)
-        self.assertIn("$d = 'C:\\Base\\it''s mine\\Orchestrator'", script)
+        script = installer.windows_path_script("C:\\Base\\it's mine\\Orkestrator", True)
+        self.assertIn("$d = 'C:\\Base\\it''s mine\\Orkestrator'", script)
 
 
 class MissingGit(V07Case):
@@ -311,7 +311,7 @@ class OldPython(V07Case):
         for platform in ('linux', 'darwin', 'win32'):
             self.assertEqual(self.install('--yes', '--target', str(self.target), platform=platform,
                                           version_info=(3, 8, 10)), 1)
-            self.assertIn('Orchestrator needs Python 3.10 or newer. This computer has Python 3.8.10.', self.text)
+            self.assertIn('Orkestrator needs Python 3.10 or newer. This computer has Python 3.8.10.', self.text)
             self.assertIn('https://www.python.org/downloads/', self.text)
             self.assertEqual('winget install Python.Python.3.12' in self.text, platform == 'win32')
         self.assertFalse(self.target.exists())
@@ -352,7 +352,7 @@ class Interrupted(V07Case):
             self.assertEqual(self.install('--yes', '--no-path', '--target', str(self.target), source=new), 1)
         self.assertIn('could not finish', self.text)
         self.assertEqual((self.target / 'orchestrator' / 'core' / 'engine.py').read_text(), before)
-        self.assertEqual((self.target / 'README.md').read_text(), 'Orchestrator 4.0.0-test\n')
+        self.assertEqual((self.target / 'README.md').read_text(), 'Orkestrator 4.0.0-test\n')
         self.assertEqual(self.manifest()['version'], '4.0.0-test')
         self.assertEqual(self.leftovers(), [installer.MANIFEST])
         # running the installation again finishes the update
@@ -366,7 +366,7 @@ class Interrupted(V07Case):
             self.assertEqual(self.install('--yes', '--no-path', '--target', str(self.target), source=new), 1)
         [kept] = [name for name in self.leftovers() if name.startswith('.orchestrator-old-')]
         self.assertIn(f'the previous files are kept in {self.target / kept}', self.text)
-        self.assertEqual((self.target / kept / 'README.md').read_text(), 'Orchestrator 4.0.0-test\n')
+        self.assertEqual((self.target / kept / 'README.md').read_text(), 'Orkestrator 4.0.0-test\n')
         self.assertEqual((self.target / 'orchestrator' / 'core' / 'engine.py').read_text(), '# engine 4.0.0-test\n')
 
 

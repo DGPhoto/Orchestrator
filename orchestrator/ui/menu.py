@@ -34,7 +34,7 @@ ITEMS = (  # (key, title, one-line explanation, method)
     ('7', 'Project settings', 'Show the settings of this project and where to change them.', 'do_project'),
     ('8', 'New project', 'Create a new project.', 'do_new_project'),
     ('9', 'Check my computer (doctor)', 'Check that everything needed is installed and tell how to fix problems.', 'do_check'),
-    ('0', 'Exit', 'Close this menu. Orchestrator keeps working in the background.', None),
+    ('0', 'Exit', 'Close this menu. Orkestrator keeps working in the background.', None),
 )
 STAGES = {'start': 'permission to start the work on this task',
           'integrate': 'permission to put the finished work into the project'}
@@ -152,11 +152,11 @@ def plan_change_waiting(instance):
 def check_ready_for_new_task(instance):
     """Stop a plan change that would be refused later, or that would void an approval just given."""
     if plan_change_waiting(instance):
-        raise Stop('An earlier change to the plan has not been read by Orchestrator yet. If Orchestrator is '
+        raise Stop('An earlier change to the plan has not been read by Orkestrator yet. If Orkestrator is '
                    'stopped, start it (menu choice 1). Wait a moment, then add the new task.', 1)
     if any(r.get('cmd') == 'approve' for r in queued(instance)):
-        raise Stop('An approval you gave has not been read by Orchestrator yet, and changing the plan now would '
-                   'make it useless. If Orchestrator is stopped, start it (menu choice 1). Wait a moment, then '
+        raise Stop('An approval you gave has not been read by Orkestrator yet, and changing the plan now would '
+                   'make it useless. If Orkestrator is stopped, start it (menu choice 1). Wait a moment, then '
                    'add the new task.', 1)
 
 
@@ -164,8 +164,8 @@ def check_approval(instance, ap):
     """Stop an approval that would count for a plan the person has not seen."""
     # The queue is read first: a change that has just left it is already in the installed plan.
     if plan_change_waiting(instance):
-        raise Stop('A change to the plan has not been read by Orchestrator yet, so this approval would count for '
-                   'a plan you have not seen. If Orchestrator is stopped, start it (menu choice 1). Wait a '
+        raise Stop('A change to the plan has not been read by Orkestrator yet, so this approval would count for '
+                   'a plan you have not seen. If Orkestrator is stopped, start it (menu choice 1). Wait a '
                    'moment, then open menu choice 4 again.', 1)
     if ap not in pending_approvals(instance):
         raise Stop('The plan or the task changed in the meantime, so nothing was sent. '
@@ -329,7 +329,7 @@ class Menu:
             self.loop()
         except EOFError:
             pass  # no more input (closed window, end of a script): leave quietly
-        self.say('Goodbye. Orchestrator keeps working in the background if it was started.')
+        self.say('Goodbye. Orkestrator keeps working in the background if it was started.')
         return 0
 
     def loop(self):
@@ -371,10 +371,10 @@ class Menu:
         except Stop:
             instance = None
         if instance is None:
-            self.say('Orchestrator menu (no project found: choose 8 to create one)')
+            self.say('Orkestrator menu (no project found: choose 8 to create one)')
             count = ''
         else:
-            self.say(f'Orchestrator menu - project: {project_name(instance)}')
+            self.say(f'Orkestrator menu - project: {project_name(instance)}')
             (questions, approvals), _ = waiting_for_you(instance)
             n = len(questions) + len(approvals)
             count = f' ({n})'
@@ -391,7 +391,7 @@ class Menu:
         if engine_state(instance, self.ctx) == 'stopped':
             others = others_running(instance, self.ctx)
             if not others:
-                self.say('Orchestrator is not running.')
+                self.say('Orkestrator is not running.')
                 return 0
             self.say(f'The project "{project_name(instance)}" is not running.')
             for other in others:
@@ -399,7 +399,7 @@ class Menu:
                                 'progress finishes first; nothing is lost.'):
                     commands.cmd_stop(argparse.Namespace(instance=str(other), now=False, wait=600.0), self.ctx)
             return 0
-        if not self.confirm('Stop Orchestrator? Work in progress finishes first; nothing is lost.'):
+        if not self.confirm('Stop Orkestrator? Work in progress finishes first; nothing is lost.'):
             return 0
         return commands.cmd_stop(self.args(now=False, wait=600.0), self.ctx)
 
@@ -411,7 +411,7 @@ class Menu:
 
     def do_project(self):
         instance = self.project()
-        self.say(f"Orchestrator's files for this project: {instance}")
+        self.say(f"Orkestrator's files for this project: {instance}")
         try:
             cfg = load_config(instance)
         except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
@@ -433,7 +433,7 @@ class Menu:
             self.say(f"Project folder (your program): {storage['project_dir']}")
         self.say(f"AI assistants writing code at the same time: {cfg.data['workers']['development']}")
         level = cfg.data.get('autonomy')
-        self.say('How much Orchestrator asks you: '
+        self.say('How much Orkestrator asks you: '
                  + (f'{level}. {AUTONOMY_TEXT[level]}' if level in AUTONOMY_TEXT
                     else 'not set: only the approvals written in the plan.'))
         self.say(f'Default project file: {self.ctx.settings}')
@@ -441,9 +441,9 @@ class Menu:
                  'the activity log says if one needs a restart.')
         policy = updates.read_policy(self.ctx.engine)
         if policy:
-            self.say('Automatic updates of Orchestrator (all projects): ' + updates.policy_text(policy))
+            self.say('Automatic updates of Orkestrator (all projects): ' + updates.policy_text(policy))
         while True:
-            choice = self.read('Type 1 to change how much Orchestrator asks you, '
+            choice = self.read('Type 1 to change how much Orkestrator asks you, '
                                + ('2 to change the automatic updates, ' if policy else '')
                                + 'or press Enter to go back: ')
             if not choice:
@@ -465,7 +465,7 @@ class Menu:
 
     def ask_autonomy(self, current):
         choices = [(lvl, f'{lvl}: {AUTONOMY_TEXT[lvl]}') for lvl in AUTONOMY_LEVELS]
-        return self.ask_choice('How much should Orchestrator ask you before going ahead?', choices,
+        return self.ask_choice('How much should Orkestrator ask you before going ahead?', choices,
                                current if current in AUTONOMY_LEVELS else DEFAULT_AUTONOMY)
 
     def change_autonomy(self, instance, current):
@@ -488,8 +488,8 @@ class Menu:
         write_json(path, raw)
         running = engine_state(instance, self.ctx) != 'stopped'
         self.say(f'Saved: "{level}". It applies to the tasks that have not started yet'
-                 + ('; Orchestrator uses it as soon as the steps running now end.' if running
-                    else '; Orchestrator uses it when it starts.'), 'OK')
+                 + ('; Orkestrator uses it as soon as the steps running now end.' if running
+                    else '; Orkestrator uses it when it starts.'), 'OK')
         return 0
 
     def do_new_project(self):
@@ -504,9 +504,9 @@ class Menu:
             instance = self.project()
             (questions, approvals), (sent_q, sent_ap) = waiting_for_you(instance)
             for q in sent_q:
-                self.say(f"Question {q.get('id')}: your answer was sent. Orchestrator reads it when it runs.")
+                self.say(f"Question {q.get('id')}: your answer was sent. Orkestrator reads it when it runs.")
             for ap in sent_ap:
-                self.say(f"{approval_name(ap)}: sent. Orchestrator reads it when it runs.")
+                self.say(f"{approval_name(ap)}: sent. Orkestrator reads it when it runs.")
             if not questions and not approvals:
                 self.say('Nothing else is waiting for you.' if sent_q or sent_ap
                          else 'Nothing is waiting for you: no questions and no approvals.', 'OK')
@@ -606,7 +606,7 @@ class Menu:
         check_approval(instance, ap)  # again: time passed while the person was reading
         return commands.request(
             self.ctx, instance, 'approve', {'id': ap['id'], 'note': '', 'task': ap['task'], 'stage': ap['stage']},
-            None, 'Your approval was saved.', 'Your approval was saved. It will be used when Orchestrator starts.')
+            None, 'Your approval was saved.', 'Your approval was saved. It will be used when Orkestrator starts.')
 
     # 6) new task
     def ask_text(self, prompt, empty_error):
@@ -750,14 +750,14 @@ class Menu:
                                  f'Task {task["id"]} was added to the plan.')
             else:
                 self.say(f'Task {task["id"]} was added to the plan. It will be approved when you start '
-                         'Orchestrator (ork start, or menu choice 1).', 'OK')
+                         'Orkestrator (ork start, or menu choice 1).', 'OK')
             return 0
         in_sync = not disk_path.exists() or (isinstance(disk, dict) and disk.get('tasks') is not None
                                               and (plan_hash(disk) == sha or written_by_menu(instance, disk)))
         code = commands.request(
             self.ctx, instance, 'plan-apply', {'plan': new, 'reason': NEW_TASK_REASON, 'expected_sha': sha},
             'plan_approvers', f'Task {task["id"]} was added to the plan.',
-            f'Task {task["id"]} will be added to the plan when Orchestrator starts.')
+            f'Task {task["id"]} will be added to the plan when Orkestrator starts.')
         if code == 0 and in_sync:
             write_json(disk_path, new)  # keep plan.json equal to the installed plan
         if code == 0:

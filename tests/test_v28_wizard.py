@@ -121,7 +121,7 @@ class ProjectBefore(Case):
         self.assertEqual(self.wizard(*LOCAL, *REST, '', 'y', 'n'), 0, self.text)
         self.assertIn('The project "instance" is still running.', self.text)
         self.assertEqual(self.stops(), 1)
-        self.assertIn('Orchestrator stopped.', self.text)
+        self.assertIn('Orkestrator stopped.', self.text)
 
     def test_enter_leaves_it_working_and_says_how_to_stop_it(self):
         self.assertEqual(self.wizard(*LOCAL, *REST, '', '', 'n'), 0, self.text)

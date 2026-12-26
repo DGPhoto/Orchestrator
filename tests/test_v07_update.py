@@ -13,7 +13,7 @@ class UpdateMixin:
     def first_install(self):
         (self.home / 'Desktop').mkdir(exist_ok=True)
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
-        self.project = self.make_project(self.target / 'instances' / 'clinic')
+        self.project = self.make_project(self.target / 'instances' / 'library')
         self.outside = self.make_project(self.root / 'elsewhere' / 'shop')
         data = home.load_settings(self.settings_file())
         data.update(default_instance=str(self.outside), colour='blue')
@@ -46,7 +46,7 @@ class Update(UpdateMixin, V07Case):
         self.assertEqual(settings['colour'], 'blue')
         self.assertEqual(settings['engine_dir'], str(t))
         self.assertEqual(self.manifest()['version'], '4.0.1-test')
-        self.assertIn('Updated Orchestrator 4.0.0-test to 4.0.1-test', self.text)
+        self.assertIn('Updated Orkestrator 4.0.0-test to 4.0.1-test', self.text)
         self.assertIn('Your projects and settings were kept.', self.text)
         self.assertEqual(sorted(p.name for p in t.iterdir() if p.name.startswith('.orchestrator-')),
                          [installer.MANIFEST])
@@ -68,7 +68,7 @@ class Update(UpdateMixin, V07Case):
                 self.assertEqual(self.update(), installer.EXIT_BUSY)
             finally:
                 lock.release()
-            self.assertIn(f'Orchestrator is running for: {project}. Stop it first with: ork stop', self.text)
+            self.assertIn(f'Orkestrator is running for: {project}. Stop it first with: ork stop', self.text)
             self.assert_untouched()
 
     def test_update_refused_while_engine_is_starting(self):
@@ -171,14 +171,14 @@ class Uninstall(UpdateMixin, V07Case):
     def test_removes_engine_icons_and_path_but_keeps_projects(self):
         (self.home / '.bashrc').write_text('alias ll="ls -l"\n', encoding='utf-8')
         self.first_install()
-        menu = self.home / '.local' / 'share' / 'applications' / 'orchestrator.desktop'
+        menu = self.home / '.local' / 'share' / 'applications' / 'orkestrator.desktop'
         self.assertTrue(menu.is_file())
         self.assertEqual(self.install('--uninstall', '--yes'), 0, self.text)   # folder from the settings
         t = self.target
         for name in ('orchestrator', 'schemas', 'launchers', 'ork', 'ork.cmd', 'install.py', installer.MANIFEST):
             self.assertFalse((t / name).exists(), name)
         self.assertFalse(menu.exists())
-        self.assertFalse((self.home / 'Desktop' / 'orchestrator.desktop').exists())
+        self.assertFalse((self.home / 'Desktop' / 'orkestrator.desktop').exists())
         self.assertNotIn(installer.PROFILE_BEGIN, (self.home / '.profile').read_text())
         self.assertEqual((self.home / '.bashrc').read_text(), 'alias ll="ls -l"\n')
         self.assertEqual((self.project / 'state' / 'notes.json').read_text(), '{"keep": true}')
@@ -219,7 +219,7 @@ class Uninstall(UpdateMixin, V07Case):
         self.target.mkdir()
         (self.target / 'orchestrator').mkdir()
         self.assertEqual(self.install('--uninstall', '--yes', '--target', str(self.target)), 1)
-        self.assertIn('No Orchestrator installation was found', self.text)
+        self.assertIn('No Orkestrator installation was found', self.text)
         self.assertTrue((self.target / 'orchestrator').is_dir())
 
     def test_manifest_cannot_point_outside_the_folder(self):
@@ -253,7 +253,7 @@ class UninstallMac(UpdateMixin, V07Case):
     def test_removes_desktop_command_and_zprofile_entry(self):
         (self.home / '.zprofile').write_text('export A=1\n', encoding='utf-8')
         self.first_install()
-        icon = self.home / 'Desktop' / 'Orchestrator.command'
+        icon = self.home / 'Desktop' / 'Orkestrator.command'
         self.assertTrue(icon.is_file())
         self.assertEqual(self.install('--uninstall', '--yes'), 0, self.text)
         self.assertFalse(icon.exists())
@@ -274,7 +274,7 @@ class UninstallWindows(UpdateMixin, V07Case):
         self.assertEqual(self.install('--uninstall', '--yes'), 0, self.text)
         ps = [argv[-1] for argv in self.ex.calls if argv[0] == 'powershell.exe']
         self.assertEqual(len(ps), 2)
-        self.assertIn("Remove-Item -LiteralPath (Join-Path $dir 'Orchestrator.lnk')", ps[0])
+        self.assertIn("Remove-Item -LiteralPath (Join-Path $dir 'Orkestrator.lnk')", ps[0])
         self.assertIn(f"$d = '{self.target}'", ps[1])
         self.assertNotIn('$parts += $d', ps[1])
         self.assertIn("SetValue('Path'", ps[1])

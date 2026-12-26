@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Install, update or remove Orchestrator. Only Python 3.10 or newer is needed.
+"""Install, update or remove Orkestrator. Only Python 3.10 or newer is needed.
 
   python3 install.py                     install, or update an existing installation
   python3 install.py --target FOLDER     choose the folder without being asked
   python3 install.py --yes               accept every question (for scripts and tests)
-  python3 install.py --uninstall         remove Orchestrator (projects are kept)
+  python3 install.py --uninstall         remove Orkestrator (projects are kept)
 
 Windows users double-click ``install.cmd``, macOS users double-click ``install.command``.
 
@@ -55,23 +55,31 @@ UPDATE_ENGINES = re.compile(r'\d+\.\d+\.\d+(-rc\d+)?-[0-9a-f]{40,64}|\.(stage|tr
 # What the installation copies into the engine folder. Anything else there is left alone.
 ENGINE_ITEMS = ('orchestrator', 'supervisor_runtime', 'schemas', 'launchers', 'examples', 'docs',
                 'README.md', 'CHANGELOG.md', 'LICENSE', 'install.py', 'install.cmd', 'install.command')
-# Of docs/, only what helps the person who uses Orchestrator: development documents stay in the release (V47).
+# Of docs/, only what helps the person who uses Orkestrator: development documents stay in the release (V47).
 USER_DOCS = ('guide', 'ADAPTERS.md', 'OPERATIONS.md')
-# Copies of launchers/ in the engine folder. A POSIX launcher named "orchestrator" cannot be copied
-# there: the engine package folder has that name. orchestrator.cmd can (see docs/V4-V16.md).
-ROOT_LAUNCHERS = ('ork', 'ork.cmd', 'orchestrator.cmd')
+# Copies of launchers/ in the engine folder. The POSIX launcher "orkestrator" stays in launchers/, which is in
+# the command list too (see docs/V4-V16.md).
+ROOT_LAUNCHERS = ('ork', 'ork.cmd', 'orkestrator.cmd')
 POSIX_LAUNCHERS = ('ork',)                       # not copied on Windows, where that folder is in PATH (V47)
-EXECUTABLES = ('ork', 'launchers/ork', 'launchers/orchestrator', 'launchers/Orchestrator.command',
+EXECUTABLES = ('ork', 'launchers/ork', 'launchers/orkestrator', 'launchers/Orkestrator.command',
                'install.command')
+# Before 4.0 the product was called Orchestrator (V40). What an earlier installation made with that name is
+# recognised and replaced: launchers {old: the file that takes its place}, icons, lines in the shell profiles.
+OLD_NAME = 'Orchestrator'
+OLD_LAUNCHERS = {'orchestrator.cmd': 'launchers/ork.cmd', 'launchers/orchestrator.cmd': 'launchers/ork.cmd',
+                 'launchers/orchestrator': 'launchers/ork',
+                 'launchers/Orchestrator.command': 'launchers/Orkestrator.command'}
 PROTECTED = ('instances', KEPT)                  # never replaced nor removed
 IGNORE = shutil.ignore_patterns('__pycache__', '*.pyc', '.git', '.DS_Store')
 # Written by Python or by the system next to the engine files: they can always be deleted.
 GENERATED_DIRS = ('__pycache__',)
 GENERATED_NAMES = ('.DS_Store',)
 GENERATED_SUFFIXES = ('.pyc', '.pyo')
-SHORTCUT_NAMES = ('Orchestrator.command', 'orchestrator.desktop')
-PROFILE_BEGIN = '# >>> Orchestrator >>>'
-PROFILE_END = '# <<< Orchestrator <<<'
+OLD_SHORTCUT_NAMES = ('Orchestrator.command', 'orchestrator.desktop')
+SHORTCUT_NAMES = ('Orkestrator.command', 'orkestrator.desktop') + OLD_SHORTCUT_NAMES
+PROFILE_BEGIN = '# >>> Orkestrator >>>'
+PROFILE_END = '# <<< Orkestrator <<<'
+PROFILE_BLOCKS = ((PROFILE_BEGIN, PROFILE_END), ('# >>> Orchestrator >>>', '# <<< Orchestrator <<<'))
 EXIT_BUSY = 3
 WINDOWS_KEPT_SHORTCUT = 10                       # exit code of the shortcut script: a foreign one was kept
 FILE_ACTIONS = ('exists', 'read_text', 'write_text', 'create_text', 'remove_file', 'make_dirs')
@@ -293,13 +301,13 @@ def default_target(c):
     """Windows (V47): a folder of the person. A new folder in C:\\ can be changed by every user of the
     computer, so it is only the last resort, when Windows does not tell the folders of the person."""
     if not c.windows:
-        return str(c.home / 'Orchestrator')
+        return str(c.home / 'Orkestrator')
     local, profile = c.env.get('LOCALAPPDATA'), c.env.get('USERPROFILE')
     if _full_folder(local) and not store_python(c):
         return str(Path(local) / 'Programs' / 'Orkestrator')
     if _full_folder(profile):
         return str(Path(profile) / 'Orkestrator')
-    return legacy_windows_target(c)
+    return (c.env.get('SystemDrive') or 'C:') + '\\Orkestrator'
 
 
 def legacy_windows_target(c):
@@ -307,12 +315,22 @@ def legacy_windows_target(c):
     return (c.env.get('SystemDrive') or 'C:') + '\\Orchestrator'
 
 
+def earlier_target(c):
+    """The default folder before 4.0 (V40), used when no other folder was chosen."""
+    return legacy_windows_target(c) if c.windows else str(c.home / OLD_NAME)
+
+
 def installed_target(c):
-    """The folder of the installation recorded in the settings of this person, if it is still there. Only the
-    settings are trusted: a folder that merely exists in C:\\ may have been made by someone else."""
+    """The folder of an installation of this person that is still there, or None: an update goes to the same
+    folder, whatever its name (V40). It is the one recorded in the settings or, if they are lost, the earlier
+    default folder in the home folder. A folder that merely exists in C:\\ is not trusted: it may have been made
+    by someone else."""
     saved = _load_settings(c).get('engine_dir')
     if isinstance(saved, str) and saved.strip() and read_manifest(_resolve(saved)) is not None:
         return saved
+    if not c.windows and read_manifest(_resolve(default_target(c))) is None \
+            and read_manifest(_resolve(earlier_target(c))) is not None:
+        return earlier_target(c)
     return None
 
 
@@ -325,7 +343,7 @@ def check_store_python(c, target):
     if store_python(c) and any(_windows_inside(target, c.env[v]) for v in ('LOCALAPPDATA', 'APPDATA')
                                if _full_folder(c.env.get(v))):
         raise Refused('This Python comes from the Microsoft Store. Windows hides the files that it writes in {}, so '
-                      'Orchestrator would not start. Choose a folder outside AppData with --target, for example {}, '
+                      'Orkestrator would not start. Choose a folder outside AppData with --target, for example {}, '
                       'or install Python from {}. Nothing was changed.'
                       .format(target, default_target(c), PYTHON_URL))
 
@@ -337,7 +355,7 @@ def warn_shared_folder(s, target):
                if _full_folder(c.env.get(v))]
     if not c.windows or not private or any(_windows_inside(target, p) for p in private):
         return
-    s.say('Other people who use this computer may be able to change the files in {}. Orchestrator works there, '
+    s.say('Other people who use this computer may be able to change the files in {}. Orkestrator works there, '
           'but if you share this computer a folder of your own is safer, for example {}.'
           .format(target, default_target(c)), 'WARN')
 
@@ -482,12 +500,12 @@ def check_overlap(target, names, projects, action):
             inside = next((m for m in managed if path == m or _inside(path, m)), None)
             if inside is not None:
                 raise Refused('The project folder {} is inside {}, which the {} changes. Move the project '
-                              'folder outside the Orchestrator folder (or into {}), update its settings, '
+                              'folder outside the Orkestrator folder (or into {}), update its settings, '
                               'then run the {} again. Nothing was changed.'.format(
                                   path, inside, action, target / 'instances', action))
             if path == target or _inside(target, path):
-                raise Refused('The Orchestrator folder {} is inside the project folder {}. Choose another '
-                              'folder for Orchestrator. Nothing was changed.'.format(target, path))
+                raise Refused('The Orkestrator folder {} is inside the project folder {}. Choose another '
+                              'folder for Orkestrator. Nothing was changed.'.format(target, path))
 
 
 class InstallLock:
@@ -516,7 +534,7 @@ class InstallLock:
             return self                                 # removal of a folder that is not there: no manifest
         lock = acquire_stable(self.path, make_parent=False)
         if lock is None:
-            raise Refused('Another installation, update or removal of Orchestrator is running in {}, or an '
+            raise Refused('Another installation, update or removal of Orkestrator is running in {}, or an '
                           'engine is starting from it. Wait until it ends, then try again.'
                           .format(self.path.parent), EXIT_BUSY)
         self.lock = lock
@@ -527,7 +545,7 @@ class InstallLock:
             raise
         if users:
             self.__exit__()
-            raise Refused('Orchestrator is running from {} for: {}. {}'.format(
+            raise Refused('Orkestrator is running from {} for: {}. {}'.format(
                 self.target, describe_users(users),
                 stop_advice(self.target, [user.get('instance') for user in users], self.action)), EXIT_BUSY)
         return self
@@ -606,7 +624,7 @@ class ProjectsHeld:
             raise
         if busy:
             self.release()
-            raise Refused('Orchestrator is running for: {}. {}'.format(
+            raise Refused('Orkestrator is running for: {}. {}'.format(
                 ', '.join(str(p) for p in busy), stop_advice(self.target, busy, self.action)), EXIT_BUSY)
         return self
 
@@ -775,14 +793,14 @@ class Kept:
 
 def describe_foreign(s, changed, added, legacy, kept_hint):
     if legacy and (changed or added):
-        s.say('This Orchestrator folder was made by an earlier installation that did not record its files. '
+        s.say('This Orkestrator folder was made by an earlier installation that did not record its files. '
               'The previous files will be moved to {} instead of being deleted.'.format(kept_hint))
         return
     if added:
-        s.say('{} file(s) in the Orchestrator folders were not made by the installation, for example {}. '
+        s.say('{} file(s) in the Orkestrator folders were not made by the installation, for example {}. '
               'They will be moved to {}, not deleted.'.format(len(added), added[0], kept_hint))
     if changed:
-        s.say('{} Orchestrator file(s) were changed after the installation:'.format(len(changed)), 'WARN')
+        s.say('{} Orkestrator file(s) were changed after the installation:'.format(len(changed)), 'WARN')
         for rel in changed[:10]:
             s.say('  ' + rel)
         if len(changed) > 10:
@@ -947,6 +965,35 @@ def _own_or_keep(path, rel, recorded, same_as, kept):
         kept.take(path, rel)
 
 
+def remove_old_launchers(target, files):
+    """The launchers with the name used before 4.0 (V40), when the new files were copied over an earlier version.
+    Only unchanged ones are deleted: the file recorded by the installation, or the text of the launcher that
+    takes its place (the double-click launcher differs only in the name). Any other file stays."""
+    for name, now in OLD_LAUNCHERS.items():
+        path = target / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            text = path.read_bytes()
+            new = (target / now).read_bytes()
+        except OSError:
+            continue
+        known = [_launcher_text(new)]
+        if (files.get(name) is not None and _sha256(path) == files[name]) or _launcher_text(text) in known:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            files.pop(name, None)
+
+
+def _launcher_text(raw):
+    """A launcher without its comments, with the old and the new product name made equal."""
+    lines = [line for line in raw.replace(b'\r\n', b'\n').split(b'\n')
+             if not re.match(rb'\s*(#(?!!)|rem\b)', line)]
+    return re.sub(rb'Orchestrator|Orkestrator', b'', b'\n'.join(lines)).strip()
+
+
 def refresh_root_launchers(c, target, files, kept):
     """Used when the downloaded folder itself is the engine folder. A file with the name of a launcher that
     the installation did not make (or that was changed) is moved to kept-files first."""
@@ -956,7 +1003,8 @@ def refresh_root_launchers(c, target, files, kept):
             if name in files and _sha256(target / name) == files[name]:
                 (target / name).unlink()
                 del files[name]
-    else:                                               # some programs lose the file mode in a zip (V47)
+    remove_old_launchers(target, files)
+    if not c.windows:                                   # some programs lose the file mode in a zip (V47)
         for name in EXECUTABLES:
             if (target / name).is_file():
                 _make_executable(target / name)
@@ -995,7 +1043,7 @@ class UpdatesHeld:
             from supervisor_runtime.updates import LOCK_FILE
             lock = Lock(self.folder / LOCK_FILE)
             if not lock.acquire():
-                raise Refused('Orchestrator is installing an update by itself in {}. Wait a few minutes, then run '
+                raise Refused('Orkestrator is installing an update by itself in {}. Wait a few minutes, then run '
                               'the {} again. Nothing was changed.'.format(self.folder.parent, self.action), EXIT_BUSY)
             self.lock = lock
         return self
@@ -1085,36 +1133,44 @@ def _windows_shortcut_arguments(target):
     return '/s /k ""' + str(target) + '\\ork.cmd""'
 
 
-# An existing Orchestrator.lnk is ours only if it opens this installation (same arguments, our description).
-_WINDOWS_OURS = ("($o.Arguments -eq $a) -and ($o.Description -eq 'Orchestrator') "
+# An existing Orkestrator.lnk is ours only if it opens this installation (same arguments, our description).
+_WINDOWS_OURS = ("($o.Arguments -eq $a) -and ($o.Description -eq 'Orkestrator') "
                  "-and ($o.TargetPath -eq $env:ComSpec)")
+# The icon with the name used before 4.0 (V40), by the same rule.
+_WINDOWS_REMOVE_OLD = ("$q = Join-Path $dir 'Orchestrator.lnk'; "
+                       'if (Test-Path -LiteralPath $q) { $o = $ws.CreateShortcut($q); if ('
+                       + _WINDOWS_OURS.replace('Orkestrator', OLD_NAME) + ') { '
+                       'Remove-Item -LiteralPath $q -ErrorAction SilentlyContinue } }')
 
 
 def windows_shortcut_script(target):
-    """Create Orchestrator.lnk on the Desktop and in the Start menu. A file with that name that this
-    installation did not make is left as it is (exit code WINDOWS_KEPT_SHORTCUT)."""
+    """Create Orkestrator.lnk on the Desktop and in the Start menu. A file with that name that this
+    installation did not make is left as it is (exit code WINDOWS_KEPT_SHORTCUT). Our icon with the earlier
+    name goes away once the new one is there."""
     return ('$ws = New-Object -ComObject WScript.Shell; '
             '$a = ' + _ps_quote(_windows_shortcut_arguments(target)) + '; $kept = 0; '
             'foreach ($dir in ' + WINDOWS_SHORTCUT_DIRS + ') { '
-            "$p = Join-Path $dir 'Orchestrator.lnk'; "
+            "$p = Join-Path $dir 'Orkestrator.lnk'; "
             'if (Test-Path -LiteralPath $p) { $o = $ws.CreateShortcut($p); '
             'if (-not (' + _WINDOWS_OURS + ')) { $kept = 1; continue } }; '
             '$s = $ws.CreateShortcut($p); '
             '$s.TargetPath = $env:ComSpec; '
             '$s.Arguments = $a; '
             '$s.WorkingDirectory = ' + _ps_quote(target) + '; '
-            "$s.Description = 'Orchestrator'; $s.Save() }; "
+            "$s.Description = 'Orkestrator'; $s.Save(); " + _WINDOWS_REMOVE_OLD + ' }; '
             'if ($kept) { exit ' + str(WINDOWS_KEPT_SHORTCUT) + ' }')
 
 
 def windows_unshortcut_script(target):
-    """Remove only the Orchestrator.lnk files that still open this installation."""
+    """Remove only the Orkestrator.lnk files (and those with the earlier name) that still open this
+    installation."""
     return ('$ws = New-Object -ComObject WScript.Shell; '
             '$a = ' + _ps_quote(_windows_shortcut_arguments(target)) + '; '
             'foreach ($dir in ' + WINDOWS_SHORTCUT_DIRS + ') { '
-            "$p = Join-Path $dir 'Orchestrator.lnk'; "
+            "$p = Join-Path $dir 'Orkestrator.lnk'; "
             'if (Test-Path -LiteralPath $p) { $o = $ws.CreateShortcut($p); if (' + _WINDOWS_OURS + ') { '
-            "Remove-Item -LiteralPath (Join-Path $dir 'Orchestrator.lnk') -ErrorAction SilentlyContinue } } }")
+            "Remove-Item -LiteralPath (Join-Path $dir 'Orkestrator.lnk') -ErrorAction SilentlyContinue } }; "
+            + _WINDOWS_REMOVE_OLD + ' }')
 
 
 def _sh_quote(text):
@@ -1152,19 +1208,20 @@ def linux_menu_dir(c):
 
 def posix_shortcut_paths(c):
     if c.platform == 'darwin':
-        return [c.home / 'Desktop' / 'Orchestrator.command']
-    return [linux_menu_dir(c) / 'orchestrator.desktop', linux_desktop_dir(c) / 'orchestrator.desktop']
+        return [c.home / 'Desktop' / 'Orkestrator.command']
+    return [linux_menu_dir(c) / 'orkestrator.desktop', linux_desktop_dir(c) / 'orkestrator.desktop']
 
 
-def shortcut_text(c, target):
-    """The content of the POSIX icon files (the same for every place on one system)."""
-    window = target / 'launchers' / 'Orchestrator.command'
+def shortcut_text(c, target, name='Orkestrator'):
+    """The content of the POSIX icon files (the same for every place on one system). ``name``: OLD_NAME for
+    the text written before 4.0."""
+    window = target / 'launchers' / (name + '.command')
     if c.platform == 'darwin':
-        return '#!/bin/sh\n# Opens Orchestrator (created by the installation).\nexec {} "$@"\n'.format(
-            _sh_quote(window))
-    return ('[Desktop Entry]\nType=Application\nVersion=1.0\nName=Orchestrator\n'
-            'Comment=Open Orchestrator\nExec={}\nPath={}\nIcon=utilities-terminal\n'
-            'Terminal=true\nCategories=Development;\n').format(_desktop_quote(window), target)
+        return '#!/bin/sh\n# Opens {} (created by the installation).\nexec {} "$@"\n'.format(
+            name, _sh_quote(window))
+    return ('[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\n'
+            'Comment=Open {}\nExec={}\nPath={}\nIcon=utilities-terminal\n'
+            'Terminal=true\nCategories=Development;\n').format(name, name, _desktop_quote(window), target)
 
 
 def shortcut_hashes(manifest):
@@ -1179,7 +1236,8 @@ def _our_shortcut(c, path, target, recorded):
     text = c.files.read_text(path, follow=False)
     if text is None:
         return False
-    return text == shortcut_text(c, target) or (recorded is not None and _sha256_text(text) == recorded)
+    name = OLD_NAME if path.name in OLD_SHORTCUT_NAMES else 'Orkestrator'
+    return text == shortcut_text(c, target, name) or (recorded is not None and _sha256_text(text) == recorded)
 
 
 def create_shortcuts(s, target, previous):
@@ -1189,9 +1247,9 @@ def create_shortcuts(s, target, previous):
     if c.windows:
         code = c.executor.run(powershell(c, windows_shortcut_script(target)))
         if code in (0, WINDOWS_KEPT_SHORTCUT):
-            s.say('Added an Orchestrator icon to the Desktop and to the Start menu.', 'OK')
+            s.say('Added an Orkestrator icon to the Desktop and to the Start menu.', 'OK')
             if code == WINDOWS_KEPT_SHORTCUT:
-                s.say('An "Orchestrator" shortcut that was not made by this installation was left as it is.',
+                s.say('An "Orkestrator" shortcut that was not made by this installation was left as it is.',
                       'WARN')
             return ['windows'], {}
         s.say('The Desktop icon could not be created. You can still type: ork', 'WARN')
@@ -1202,7 +1260,7 @@ def create_shortcuts(s, target, previous):
     made, earlier, hashes = [], [], {}
     for path in posix_shortcut_paths(c):
         try:
-            if path.name == 'orchestrator.desktop' and path.parent.name == 'applications':
+            if path.name == 'orkestrator.desktop' and path.parent.name == 'applications':
                 fs.make_dirs(path.parent)
             elif not path.parent.is_dir():
                 continue                              # no Desktop folder: nothing to add there
@@ -1225,10 +1283,37 @@ def create_shortcuts(s, target, previous):
         made.append(str(path))
         hashes[str(path)] = _sha256_text(text)
     if made:
-        s.say('Added an Orchestrator icon: ' + ', '.join(made), 'OK')
-        if c.platform == 'linux' and any(p.endswith('orchestrator.desktop') and 'applications' not in p for p in made):
+        s.say('Added an Orkestrator icon: ' + ', '.join(made), 'OK')
+        if c.platform == 'linux' and any(p.endswith('orkestrator.desktop') and 'applications' not in p for p in made):
             s.say('If the Desktop icon does not open, right-click it and choose "Allow Launching".')
+    for value in replace_old_shortcuts(s, target, previous, [Path(p).parent for p in made]):
+        earlier.append(value)
+        if value in recorded:
+            hashes[value] = recorded[value]
     return made + earlier, hashes
+
+
+def replace_old_shortcuts(s, target, previous, places):
+    """Remove the icons with the name used before 4.0 (V40), where the new icon is now in ``places``. Only icons
+    recorded by the installation that are still ours. Returns the recorded ones that are still there."""
+    c = s.c
+    recorded, left = shortcut_hashes(previous), []
+    for value in sorted({p for p in (previous or {}).get('shortcuts', []) if isinstance(p, str)}):
+        path = Path(value)
+        if path.name not in OLD_SHORTCUT_NAMES or not c.files.exists(path):
+            continue
+        if path.parent in places and _our_shortcut(c, path, target, recorded.get(value)):
+            try:
+                c.files.remove_file(path)
+                continue
+            except OSError as ex:
+                s.say('The earlier icon {} could not be removed: {}. Delete it yourself.'.format(
+                    value, reason_of(ex)), 'WARN')
+        elif path.parent in places:
+            s.say('The earlier icon {} was changed after the installation: it was left as it is. It does not open '
+                  'Orkestrator any more.'.format(value), 'WARN')
+        left.append(value)
+    return left
 
 
 def _unreadable(path):
@@ -1250,12 +1335,12 @@ def reason_of(ex):
 
 def explain_no_icon(s, target, path, ex):
     """An icon that cannot be written never stops the installation (V47): say what is missing and why."""
-    s.say('The Orchestrator icon could not be created in {}: {}.'.format(path.parent, reason_of(ex)), 'WARN')
+    s.say('The Orkestrator icon could not be created in {}: {}.'.format(path.parent, reason_of(ex)), 'WARN')
     if s.c.platform == 'darwin' and isinstance(ex, PermissionError):
         s.say('macOS did not let this window use your Desktop. To add the icon later: open System Settings, '
               'Privacy & Security, Files and Folders, turn on "Desktop Folder" for Terminal, then run the '
               'installation again.')
-    s.say('Orchestrator works without the icon and the installation goes on. You can always use: '
+    s.say('Orkestrator works without the icon and the installation goes on. You can always use: '
           + str(target / launcher_name(s.c)))
 
 
@@ -1280,7 +1365,7 @@ def remove_shortcuts(s, target, manifest):
                 continue
             s.say('Removed the icon ' + value)
         elif _unreadable(path):
-            s.say('The icon {} was left there: this program is not allowed to read it. If it opens Orchestrator, '
+            s.say('The icon {} was left there: this program is not allowed to read it. If it opens Orkestrator, '
                   'delete it yourself.'.format(value), 'WARN')
         else:
             s.say('{} was changed after the installation: it was left as it is.'.format(value), 'WARN')
@@ -1317,14 +1402,22 @@ def shell_name(c):
     return (c.env.get('SHELL') or '').rstrip('/').rsplit('/', 1)[-1]
 
 
+def _has_block(text):
+    return any(begin in text for begin, _end in PROFILE_BLOCKS)
+
+
 def _without_block(text):
-    pattern = re.compile(r'\n?' + re.escape(PROFILE_BEGIN) + r'.*?' + re.escape(PROFILE_END) + r'\n?', re.S)
-    return pattern.sub('\n', text).lstrip('\n') if PROFILE_BEGIN in text else text
+    """Without our lines, also those written with the product name used before 4.0 (V40)."""
+    for begin, end in PROFILE_BLOCKS:
+        if begin in text:
+            pattern = re.compile(r'\n?' + re.escape(begin) + r'.*?' + re.escape(end) + r'\n?', re.S)
+            text = pattern.sub('\n', text).lstrip('\n')
+    return text
 
 
 def profile_block(target):
     """PATH lines for a POSIX shell profile: the engine folder ("ork") and, after it, <engine>/launchers
-    ("orchestrator": that name cannot sit in the engine folder, next to the orchestrator/ package)."""
+    ("orkestrator")."""
     lines = []
     # launchers first: each line puts its folder in front, so the engine folder ends up first in PATH.
     for path in (Path(target) / 'launchers', Path(target)):
@@ -1355,7 +1448,7 @@ def add_to_path(s, target):
                 c.files.write_text(path, new)
             except OSError as ex:                     # one protected file does not stop the installation
                 s.say('{} could not be changed: {}.'.format(path, reason_of(ex)), 'WARN')
-                if PROFILE_BEGIN not in old:
+                if not _has_block(old):
                     continue
         files.append(str(path))
     return files
@@ -1381,14 +1474,14 @@ def remove_from_path(s, target, manifest):
     for value in sorted(paths):
         path = Path(value)
         old = c.files.read_text(path)
-        if old is not None and PROFILE_BEGIN in old:
+        if old is not None and _has_block(old):
             try:
                 c.files.write_text(path, _without_block(old))
             except OSError as ex:
-                s.say('{} could not be changed: {}. Delete the Orchestrator lines from it yourself.'
+                s.say('{} could not be changed: {}. Delete the Orkestrator lines from it yourself.'
                       .format(path, reason_of(ex)), 'WARN')
                 continue
-            s.say('Removed Orchestrator from the command list in ' + value)
+            s.say('Removed Orkestrator from the command list in ' + value)
 
 
 # --- git and AI assistants -------------------------------------------------------------------
@@ -1415,11 +1508,11 @@ def git_present(s):
 
 def ensure_git(s):
     c = s.c
-    s.step('git (used inside Orchestrator to keep every version of your work)')
+    s.step('git (used inside Orkestrator to keep every version of your work)')
     if git_present(s):
         s.say('git is installed.', 'OK')
         return True
-    s.say('git is not installed. Orchestrator needs it, but you will never have to use it yourself.', 'WARN')
+    s.say('git is not installed. Orkestrator needs it, but you will never have to use it yourself.', 'WARN')
     if c.windows:
         winget = c.which('winget')
         if winget and not s.opts.no_third_party:
@@ -1453,7 +1546,7 @@ def ensure_git(s):
     if git_present(s):
         s.say('git is installed.', 'OK')
         return True
-    s.say('git is still missing. Orchestrator will not start projects until it is installed.', 'WARN')
+    s.say('git is still missing. Orkestrator will not start projects until it is installed.', 'WARN')
     return False
 
 
@@ -1537,7 +1630,7 @@ def guide_agents(s):
         s.say('If you have not signed in yet, open a new terminal window, type {} and follow the steps.'
               .format(found[0]))
         return
-    s.say('No AI assistant was found. Orchestrator needs at least one: Claude Code or Codex CLI.', 'WARN')
+    s.say('No AI assistant was found. Orkestrator needs at least one: Claude Code or Codex CLI.', 'WARN')
     s.say('They need a paid subscription or account with their company.')
     for program, name, docs, command, show, sign_in in agents:
         s.say('')
@@ -1586,14 +1679,14 @@ def _engine_version(folder):
 def choose_target(s):
     if s.opts.target:
         return _resolve(s.opts.target)
-    default = (installed_target(s.c) if s.c.windows else None) or default_target(s.c)
-    return _resolve(s.text('Install Orchestrator in this folder (press Enter to accept):', default))
+    default = installed_target(s.c) or default_target(s.c)
+    return _resolve(s.text('Install Orkestrator in this folder (press Enter to accept):', default))
 
 
 def install(s):
     c = s.c
     version = _engine_version(c.source)
-    s.say('Orchestrator {} installation'.format(version))
+    s.say('Orkestrator {} installation'.format(version))
     target = choose_target(s)
     check_store_python(c, target)
     check_target(c, target_kind(c, target), target)     # a first look, before creating anything
@@ -1625,15 +1718,15 @@ def install(s):
 
 
 def unmanaged_engine(target):
-    """The Orchestrator in a folder without the record of this installation (V49), for a message: version 3
+    """The Orkestrator in a folder without the record of this installation (V49), for a message: version 3
     and older were only copied or cloned. None if there is none."""
     version = _engine_version(target)
     if version == 'unknown':
         return None
     major = re.match(r'\d+', version)
     if major and int(major.group()) < 4:
-        return 'an older Orchestrator (version {})'.format(version)
-    return 'an Orchestrator (version {}) that was not installed with this program'.format(version)
+        return 'an older Orkestrator (version {})'.format(version)
+    return 'an Orkestrator (version {}) that was not installed with this program'.format(version)
 
 
 def free_folder(c, target):
@@ -1654,7 +1747,7 @@ def check_target(c, kind, target):
                           'The old folder and its projects stay as they are. Nothing was changed.'.format(
                               target, engine, ', for example with: --target "{}"'.format(free) if free else ''))
         raise Refused('The folder {} already has other files. Choose a new or empty folder with --target, '
-                      'or the folder of an existing Orchestrator installation.'.format(target))
+                      'or the folder of an existing Orkestrator installation.'.format(target))
     if kind != 'same' and _inside(target, c.source.resolve()):
         raise Refused('Choose a folder outside the downloaded files ({}).'.format(c.source))
 
@@ -1673,7 +1766,7 @@ def confirm_replacing(s, target, names, previous):
     changed, added = foreign_files(target, names, inventory or {})
     describe_foreign(s, changed, added, inventory is None, target / KEPT)
     if changed and inventory is not None:
-        if not s.confirm('Update Orchestrator and move your changed copies to {}?'.format(target / KEPT)):
+        if not s.confirm('Update Orkestrator and move your changed copies to {}?'.format(target / KEPT)):
             raise Refused('Nothing was changed.')
 
 
@@ -1690,10 +1783,10 @@ def install_files(s, target, kind, previous, version):
     else:
         items, files, kept = copy_engine(c, target, previous if kind == 'update' else {})
         if kind == 'update':
-            s.say('Updated Orchestrator {} to {} in {}. Your projects and settings were kept.'.format(
+            s.say('Updated Orkestrator {} to {} in {}. Your projects and settings were kept.'.format(
                 previous.get('version', '(unknown)'), version, target), 'OK')
         else:
-            s.say('Copied Orchestrator to {}.'.format(target), 'OK')
+            s.say('Copied Orkestrator to {}.'.format(target), 'OK')
     kept.report(s)
     warn_shared_folder(s, target)
     # "In place": the downloaded folder became the engine folder. An installed copy that runs its
@@ -1720,7 +1813,7 @@ def wants_shortcuts(s, previous):
         return wanted
     if previous.get('shortcuts'):
         return True
-    return s.confirm('Add an Orchestrator icon to your desktop{}?'.format(
+    return s.confirm('Add an Orkestrator icon to your desktop{}?'.format(
         '' if s.c.platform == 'darwin' else ' and menu'), default_yes=True)
 
 
@@ -1738,12 +1831,12 @@ def finish_install(s, target, manifest, previous):
         s.say('No icons were added. You can always use: ' + str(target / launcher_name(c)))
     write_manifest(target, manifest)
 
-    s.step('Typing "ork" or "orchestrator" in any terminal window')
+    s.step('Typing "ork" or "orkestrator" in any terminal window')
     if manifest['path'] and not s.opts.no_path:
         done = add_to_path(s, target)
         if done:
             manifest['path'] = done
-            s.say('Orchestrator is already in your command list (PATH).', 'OK')
+            s.say('Orkestrator is already in your command list (PATH).', 'OK')
         else:                                         # the earlier record stays: a removal still needs it
             s.say('The command list (PATH) could not be checked or changed. If "ork" is not found, use: '
                   + str(target / launcher_name(c)), 'WARN')
@@ -1776,7 +1869,7 @@ def after_install(s, target, manifest):
     warn_long_paths(s, target)
 
     s.say('')
-    s.say('Orchestrator is installed in {}.'.format(target), 'OK')
+    s.say('Orkestrator is installed in {}.'.format(target), 'OK')
     ork = 'ork' if manifest['path'] else '"{}"'.format(target / launcher_name(c))
     if has_project(c, target):
         s.say('Your projects are still there. To go on, type: {}'.format(ork))
@@ -1805,23 +1898,23 @@ def quarantined(c, path):
 
 def allow_double_click(s, target):
     """macOS (V4UX-03): files that came from a downloaded zip carry a mark that blocks a double-click
-    ("from an unidentified developer"). The mark is removed from the Orchestrator folder only after a yes,
+    ("from an unidentified developer"). The mark is removed from the Orkestrator folder only after a yes,
     then checked again; otherwise the person gets the steps to open the file anyway."""
     c = s.c
     if c.platform != 'darwin':
         return None
-    files = [target / 'launchers' / 'Orchestrator.command', target / 'ork']
+    files = [target / 'launchers' / 'Orkestrator.command', target / 'ork']
     marked = [f for f in files if f.exists() and quarantined(c, f)]
     if not marked:
         return None
-    s.step('Opening Orchestrator with a double-click (macOS)')
-    s.say('macOS marked the Orchestrator files as "downloaded from the internet". Because of this mark, '
+    s.step('Opening Orkestrator with a double-click (macOS)')
+    s.say('macOS marked the Orkestrator files as "downloaded from the internet". Because of this mark, '
           'a double-click on them can be blocked.', 'WARN')
-    if s.confirm('Remove this mark from the Orchestrator files in {}?'.format(target)):
+    if s.confirm('Remove this mark from the Orkestrator files in {}?'.format(target)):
         items = [str(target / n) for n in ENGINE_ITEMS + ROOT_LAUNCHERS if (target / n).exists()]
         c.executor.run([c.which('xattr') or '/usr/bin/xattr', '-dr', QUARANTINE] + items)
         if not any(quarantined(c, f) for f in marked):
-            s.say('Done. Orchestrator opens with a double-click.', 'OK')
+            s.say('Done. Orkestrator opens with a double-click.', 'OK')
             return True
         s.say('The mark could not be removed.', 'WARN')
     s.say(MAC_OPEN_STEPS)
@@ -1847,7 +1940,7 @@ def warn_long_paths(s, target):
     profile = c.env.get('USERPROFILE')
     short = str(Path(profile) / 'Orkestrator') if _full_folder(profile) else ''
     if short and len(str(target)) > len(short):
-        s.say('A shorter folder for Orchestrator, such as {}, helps.'.format(short))
+        s.say('A shorter folder for Orkestrator, such as {}, helps.'.format(short))
     s.say('To remove the limit, ask the administrator of this computer to turn on '
           '"Enable Win32 long paths" (Windows setting LongPathsEnabled).')
 
@@ -1868,9 +1961,9 @@ def write_manifest(target, data):
 def not_installed(target):
     engine = unmanaged_engine(target)
     if engine:
-        return Refused('No Orchestrator installation was found in {}: the folder contains {}, which this program '
+        return Refused('No Orkestrator installation was found in {}: the folder contains {}, which this program '
                        'cannot remove. Nothing was changed.'.format(target, engine))
-    return Refused('No Orchestrator installation was found in {}. Give its folder with --target FOLDER.'
+    return Refused('No Orkestrator installation was found in {}. Give its folder with --target FOLDER.'
                    .format(target))
 
 
@@ -1882,8 +1975,8 @@ def uninstall(s):
         saved = _load_settings(c).get('engine_dir')
         known = isinstance(saved, str) and bool(saved.strip())
         target = _resolve(saved if known else default_target(c))
-        if c.windows and not known and read_manifest(target) is None:
-            legacy = _resolve(legacy_windows_target(c))         # installed before V47, settings lost
+        if not known and read_manifest(target) is None:
+            legacy = _resolve(earlier_target(c))                # an earlier default folder, settings lost
             target = legacy if read_manifest(legacy) is not None else target
     if read_manifest(target) is None:                   # a first look, the real one is under the lock
         raise not_installed(target)
@@ -1901,7 +1994,7 @@ def uninstall(s):
     except OSError:
         pass
 
-    s.say('Orchestrator was removed.', 'OK')
+    s.say('Orkestrator was removed.', 'OK')
     if kept is not None:
         kept.report(s)
     if in_place:
@@ -1928,15 +2021,16 @@ def remove_installation(s, target, manifest):
     if not in_place:
         names |= set(_names(manifest.get('items'))) | set(ENGINE_ITEMS)
     inventory = read_inventory(manifest)
+    names |= {name for name in OLD_LAUNCHERS if '/' not in name and name in (inventory or {})}
     kept = None
     with ProjectsHeld(c, target, 'removal'), UpdatesHeld(target, 'removal') as updating:
         check_overlap(target, names, project_places(c, target), 'removal')
-        s.say('This removes Orchestrator from {}, its icons and its entry in your command list (PATH).'
+        s.say('This removes Orkestrator from {}, its icons and its entry in your command list (PATH).'
               .format(target))
         s.say('Your projects are kept.')
         changed, added = foreign_files(target, names, inventory or {})
         describe_foreign(s, changed, added, inventory is None, target / KEPT)
-        if not s.confirm('Remove Orchestrator now?'):
+        if not s.confirm('Remove Orkestrator now?'):
             s.say('Nothing was removed.')
             return None
         remove_shortcuts(s, target, manifest)
@@ -1945,12 +2039,12 @@ def remove_installation(s, target, manifest):
         try:
             kept = retire(c, target, names, inventory or {})
         except OSError as ex:
-            s.say('Could not remove every file of Orchestrator: {}'.format(ex), 'WARN')
+            s.say('Could not remove every file of Orkestrator: {}'.format(ex), 'WARN')
         updating.release()                              # Windows cannot delete a lock file that is held
         try:
             remove_updates(target)
         except OSError as ex:
-            s.say('Could not remove every downloaded version of Orchestrator: {}'.format(ex), 'WARN')
+            s.say('Could not remove every downloaded version of Orkestrator: {}'.format(ex), 'WARN')
         try:
             (target / MANIFEST).unlink()
         except OSError:
@@ -1964,10 +2058,10 @@ def remove_installation(s, target, manifest):
 # --- entry point -----------------------------------------------------------------------------
 
 def parser():
-    p = argparse.ArgumentParser(prog='install.py', description='Install, update or remove Orchestrator.')
+    p = argparse.ArgumentParser(prog='install.py', description='Install, update or remove Orkestrator.')
     p.add_argument('--target', help='engine folder (default: a folder in your user profile)')
     p.add_argument('--yes', action='store_true', help='answer yes to every question (for scripts)')
-    p.add_argument('--uninstall', action='store_true', help='remove Orchestrator; projects are kept')
+    p.add_argument('--uninstall', action='store_true', help='remove Orkestrator; projects are kept')
     p.add_argument('--no-path', action='store_true', help='do not change the command list (PATH)')
     p.add_argument('--no-shortcuts', action='store_true', help='do not add icons')
     p.add_argument('--no-third-party', action='store_true',
@@ -1978,7 +2072,7 @@ def parser():
 def python_too_old(c):
     if c.version_info[:2] >= MIN_PYTHON:
         return None
-    text = ('Orchestrator needs Python {}.{} or newer. This computer has Python {}.\n'
+    text = ('Orkestrator needs Python {}.{} or newer. This computer has Python {}.\n'
             'Download a newer Python from {} and run the installation again.'
             .format(MIN_PYTHON[0], MIN_PYTHON[1], '.'.join(str(n) for n in c.version_info[:3]), PYTHON_URL))
     if c.windows:

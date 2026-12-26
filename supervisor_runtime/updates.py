@@ -78,7 +78,7 @@ def message_updated(version):
 
 def message_untried(version, previous):
     return ('Version %s is installed and will be tried as soon as a project works with it. If it does not work, '
-            'Orchestrator goes back to version %s by itself.'
+            'Orkestrator goes back to version %s by itself.'
             % (version_name(version), version_name(previous) or 'previous'))
 
 
@@ -88,7 +88,7 @@ def message_detached():
 
 
 def message_not_started():
-    return ('Orchestrator could not start working on this project, because a file could not be read or written. '
+    return ('Orkestrator could not start working on this project, because a file could not be read or written. '
             'It will try again by itself.')
 
 
@@ -98,7 +98,7 @@ def message_unreadable():
 
 
 def message_damaged():
-    return ('The saved state of this project (state/service.json) is damaged, so Orchestrator cannot work on it. '
+    return ('The saved state of this project (state/service.json) is damaged, so Orkestrator cannot work on it. '
             'Put back a good copy of that file, for example from a backup, then run: ork start. '
             'Do not delete the state folder; if you have no copy, ask for help with the technical log.')
 
@@ -131,8 +131,8 @@ def message_retry_later(reason, next_check, now=None, tz=None):
     causes = {'network': 'no internet connection or the update server did not answer',
               'refused': 'the update server refused the connection',
               'git': 'the program git was not found; check with: ork doctor',
-              'permission': 'no permission to write in the Orchestrator folder',
-              'disk': 'the disk is full, or the Orchestrator folder could not be read or written',
+              'permission': 'no permission to write in the Orkestrator folder',
+              'disk': 'the disk is full, or the Orkestrator folder could not be read or written',
               'invalid': 'the new version could not be prepared'}
     return 'Could not check for updates (%s). Will try again at %s.' % (
         causes.get(reason, causes['network']), format_when(next_check, now, tz))
@@ -140,8 +140,8 @@ def message_retry_later(reason, next_check, now=None, tz=None):
 
 def message_install_later(version, reason, next_check, now=None, tz=None):
     """The new version was found but could not be selected yet (e.g. a file in use)."""
-    causes = {'permission': 'no permission to change the Orchestrator folder, or a file is in use',
-              'disk': 'the Orchestrator folder could not be written'}
+    causes = {'permission': 'no permission to change the Orkestrator folder, or a file is in use',
+              'disk': 'the Orkestrator folder could not be written'}
     return 'Version %s could not be installed yet (%s). Will try again at %s.' % (
         version_name(version), causes.get(reason, causes['disk']), format_when(next_check, now, tz))
 

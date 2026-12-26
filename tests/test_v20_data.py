@@ -169,7 +169,7 @@ class OnlyInstalledFilesAreDeleted(Base):
         self.assertEqual(readme.read_text(), 'my edited readme')
         self.answers = ['', 'maybe', 'y', 'n']                # only an explicit yes; then "first project": no
         self.assertEqual(self.update(yes=False), 0, self.text)
-        self.assertEqual(readme.read_text(), 'Orchestrator 4.0.1-test\n')
+        self.assertEqual(readme.read_text(), 'Orkestrator 4.0.1-test\n')
         self.assertEqual(self.kept()['README.md'], 'my edited readme')
         self.assertIn('Please type y (yes) or n (no).', self.text)
 
@@ -258,7 +258,7 @@ class ManifestOfThePreviousVersion(Base):
         self.assertEqual(self.uninstall(), 0, self.text)
         self.assertFalse((self.target / 'orchestrator').exists())
         self.assertEqual(self.kept()['orchestrator/core/engine.py'], '# engine 4.0.0-test\n')
-        self.assertFalse((self.home / 'Desktop' / 'orchestrator.desktop').exists(),
+        self.assertFalse((self.home / 'Desktop' / 'orkestrator.desktop').exists(),
                          'an icon with the text of the installation is still recognised')
 
 
@@ -273,7 +273,7 @@ class EngineInUse(Base):
         self.assertTrue(lock.try_acquire())
         try:
             self.assertEqual(self.update(), installer.EXIT_BUSY, self.text)
-            self.assertIn(f'Orchestrator is running for: {external}', self.text)
+            self.assertIn(f'Orkestrator is running for: {external}', self.text)
             self.assertEqual(self.uninstall(), installer.EXIT_BUSY, self.text)
         finally:
             lock.release()

@@ -588,17 +588,17 @@ def scan_processes(registry, active_owners=(), recover=False):
             try:
                 rec = _retry_io(lambda: read_json(path))
                 if not isinstance(rec, dict):
-                    raise TypeError('registro non è un oggetto')
+                    raise TypeError('the record is not an object')
                 if rec.get('owner') in active_owners:
                     continue
                 if _ended(rec, recover):
                     _marker_remove(path)
                     continue
-                reason = f"pid={rec.get('pid') or 'non registrato'}"
+                reason = f"pid={rec.get('pid') or 'not recorded'}"
             except FileNotFoundError:
                 continue
             except (OSError, ValueError, KeyError, TypeError) as ex:
-                reason = f'registro non riconciliato: {ex}'
+                reason = f'record not reconciled: {ex}'
             unresolved.append({'marker': path.name, 'owner': rec.get('owner') if isinstance(rec, dict) else None,
                                'cwd': rec.get('cwd') if isinstance(rec, dict) else None, 'reason': reason})
     return unresolved
@@ -613,21 +613,21 @@ def confirm_ended(registry, marker, archive, who, reason):
     Refuse when OS evidence still shows a live group, PID or named Job.
     """
     if not isinstance(marker, str) or Path(marker).name != marker or not marker.endswith('.json') or not reason.strip():
-        raise ProcessRegistryError('Nome marker e motivo obbligatori')
+        raise ProcessRegistryError('The name of the marker and a reason are required')
     path = Path(registry) / marker
     with _registry_lock:
         if path in _live_markers:
-            raise ProcessRegistryError('Processo ancora registrato dal coordinatore')
+            raise ProcessRegistryError('The process is still in use by the coordinator')
         rec = _retry_io(lambda: read_json(path))
         if not isinstance(rec, dict):
-            raise ProcessRegistryError('Registro non valido: serve ripristinare il file originale')
+            raise ProcessRegistryError('The record is not valid: the original file must be restored')
         if rec.get('containment') in ('windows-job', 'linux-gated') and not _ended(rec, False):
-            raise ProcessRegistryError('Processo non dimostrato terminato: riconciliare il gruppo, non forzare')
+            raise ProcessRegistryError('The process is not proved to have ended: reconcile its group, do not force')
         pid = rec.get('pid')
         if isinstance(pid, int) and pid > 0 and not _ended(rec):
             from .util import pid_alive
             if pid_alive(pid) or (os.name != 'nt' and group_live(pid) is not False):
-                raise ProcessRegistryError('PID o gruppo ancora presente')
+                raise ProcessRegistryError('The process or its group is still running')
         dst = Path(archive) / f'{stamp()}-{marker}'
         # Archive the original record and attestation before removing it.
         write_json(dst, {'record': rec, 'confirmed_by': who, 'reason': reason})
@@ -673,7 +673,7 @@ def tracked_popen(command, **kwargs):
         elif scope:
             identity = process_identity(proc.pid)
             if identity is None:
-                raise ProcessRegistryError('Identità del processo non verificabile prima del lancio')
+                raise ProcessRegistryError('The identity of the process cannot be verified before it starts')
         if marker:
             rec.update(pid=proc.pid, identity=identity)
             _marker_write(marker, rec)
@@ -690,7 +690,7 @@ def tracked_popen(command, **kwargs):
         yield proc
     except OSError as ex:
         if not registered:
-            raise ProcessRegistryError(f'Preparazione registro/processo: {ex}') from ex
+            raise ProcessRegistryError(f'Preparing the process and its record: {ex}') from ex
         raise
     finally:
         ended = proc is None
@@ -727,9 +727,9 @@ def tracked_popen(command, **kwargs):
                     finally:
                         _live_markers.discard(marker)
         if not ended:
-            raise ProcessRegistryError(f'Processo/gruppo non terminato: {rec.get("pid")} '
-                                       f'({cleanup_error or "termine non dimostrato"}, dopo {waited:.1f} s di attesa); '
-                                       'registro conservato')
+            raise ProcessRegistryError(f'Process or group not ended: {rec.get("pid")} '
+                                       f'({cleanup_error or "end not proved"}, after waiting {waited:.1f} s); '
+                                       'record kept')
 
 
 class CommandNotFound(OrchestratorError):

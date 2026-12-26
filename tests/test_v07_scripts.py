@@ -1,4 +1,4 @@
-"""V07: the double-click starters. install.command and Orchestrator.command run under sh with fake
+"""V07: the double-click starters. install.command and Orkestrator.command run under sh with fake
 programs (python3, open) in a private PATH; install.cmd is checked as text (no cmd.exe on Linux)."""
 import os
 import re
@@ -64,7 +64,7 @@ class InstallCommand(unittest.TestCase):
     def test_no_python_opens_the_download_page(self):
         done, calls = self.run_script()
         self.assertEqual(done.returncode, 1)
-        self.assertIn('Python is not installed. Orchestrator needs Python 3.10 or newer.', done.stdout)
+        self.assertIn('Python is not installed. Orkestrator needs Python 3.10 or newer.', done.stdout)
         self.assertEqual(calls, ['open https://www.python.org/downloads/'])
 
     def test_old_python_is_explained(self):
@@ -82,17 +82,17 @@ class InstallCommand(unittest.TestCase):
 
 @unittest.skipUnless(POSIX, 'POSIX shell scripts')
 class WindowLauncher(unittest.TestCase):
-    """launchers/Orchestrator.command: the target of the Desktop icon on macOS and Linux."""
+    """launchers/Orkestrator.command: the target of the Desktop icon on macOS and Linux."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.engine = self.root / 'Orchestrator'
+        self.engine = self.root / 'Orkestrator'
         (self.engine / 'orchestrator').mkdir(parents=True)
         (self.engine / 'orchestrator' / '__init__.py').write_text('', encoding='utf-8')
         (self.engine / 'launchers').mkdir()
-        for name in ('ork', 'Orchestrator.command'):
+        for name in ('ork', 'Orkestrator.command'):
             shutil.copy2(ROOT / 'launchers' / name, self.engine / 'launchers' / name)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
@@ -108,8 +108,8 @@ class WindowLauncher(unittest.TestCase):
     def test_desktop_link_runs_orch_and_waits(self):
         desktop = self.root / 'Desktop'
         desktop.mkdir()
-        link = desktop / 'Orchestrator.command'
-        os.symlink(self.engine / 'launchers' / 'Orchestrator.command', link)
+        link = desktop / 'Orkestrator.command'
+        os.symlink(self.engine / 'launchers' / 'Orkestrator.command', link)
         done = subprocess.run([SH, str(link), 'status'], capture_output=True, text=True, timeout=30,
                               env={'PATH': str(self.bin)}, stdin=subprocess.DEVNULL, cwd=str(desktop))
         self.assertEqual(done.returncode, 3)

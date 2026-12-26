@@ -30,8 +30,8 @@ def bash_warning(command):
     except CommandNotFound:
         return None
     if executable and PureWindowsPath(executable).parent.name.lower() in ('system32', 'windowsapps'):
-        return (f'AVVISO: {executable} è un lanciatore WSL. Espansione $(...) e directory di lavoro '
-                'possono differire. Mettere Git Bash prima nel PATH.')
+        return (f'WARNING: {executable} is a WSL launcher. $(...) and the working folder '
+                'may differ. Put Git Bash first in PATH.')
 
 
 def validation_commands(step):
@@ -51,12 +51,12 @@ def _append_step(log_dir, result, output=None, *, smoke=False, step=None):
                 output = warning + '\n' + output
         _write_step(log_dir, result, output, smoke)
     except OSError as exc:
-        _warn_log('scrittura', exc)
+        _warn_log('write', exc)
 
 
 def _warn_log(operation, exc):
     try:
-        print(f'[tests-live] {operation} non riuscita: {exc}', file=sys.stderr)
+        print(f'[tests-live] {operation} failed: {exc}', file=sys.stderr)
     except (OSError, ValueError):
         pass  # Anche stderr può essere indisponibile.
 
@@ -76,7 +76,7 @@ def _write_step(log_dir, result, output, smoke):
                 target.replace(root / 'tests-live.log.1')
             except OSError as exc:
                 # Un lettore Windows può impedire la rinomina ma consentire l'append.
-                _warn_log('rotazione', exc)
+                _warn_log('rotation', exc)
         with target.open('ab') as stream:
             when = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             header = (f"\n===== {when} task={directory.name} step={result['name']} "
@@ -90,7 +90,7 @@ def _write_step(log_dir, result, output, smoke):
                     with open(result['log'], 'rb') as source:
                         shutil.copyfileobj(source, stream)
                 except OSError as exc:
-                    _warn_log('copia del log del passo', exc)
+                    _warn_log('copy of the step log', exc)
                     include_tail = True
             if include_tail:
                 stream.write(('\n' + result['tail']).encode('utf-8', errors='replace'))
@@ -109,7 +109,7 @@ def _tail(text, n=4500):
 
 def http_smoke(step, cwd, log_dir, env, cancel=None):
     if cancel is not None and cancel.is_set():
-        return {'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'annullato'}
+        return {'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'cancelled'}
     port = int(step.get('port', 0) or 0)
     if port:
         with socket.socket() as sock:
@@ -117,11 +117,11 @@ def http_smoke(step, cwd, log_dir, env, cancel=None):
                 sock.bind(('127.0.0.1', port))
             except OSError:
                 return {'name': step['name'], 'command': ' '.join(step['command']), 'exit': 1, 'log': '',
-                        'tail': f'Porta {port} occupata'}
+                        'tail': f'The port {port} is already in use'}
     command = resolve_command(step['command'])
     flags = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
     logfile = Path(log_dir) / f"{stamp()}-{step['name']}.log"
-    result, rc = 'Smoke non riuscito', 1
+    result, rc = 'Smoke check failed', 1
     expect = step.get('expect_json') or {}
     timeout = float(step.get('timeout_seconds', 90))
     with open(logfile, 'wb') as out, tracked_popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env, **flags) as proc:
@@ -152,7 +152,7 @@ def http_smoke(step, cwd, log_dir, env, cancel=None):
             kill_tree(proc)
             proc.wait()
     if cancel is not None and cancel.is_set():
-        rc, result = -1, 'annullato'
+        rc, result = -1, 'cancelled'
     return {'name': step['name'], 'command': ' '.join(step['command']) + ' + ' + step['url'], 'exit': rc,
             'log': str(logfile), 'tail': result}
 
@@ -180,7 +180,7 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
     if names == 'default':
         names = None
     if names is not None and (not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in {s['name'] for s in configured} for n in names) or len(set(names)) != len(names)):
-        return [{'name': 'configuration', 'command': '-', 'exit': -1, 'log': '', 'tail': 'Selettori di validazione non validi'}], []
+        return [{'name': 'configuration', 'command': '-', 'exit': -1, 'log': '', 'tail': 'The selected checks are not valid'}], []
     steps = [s for s in configured if names is None or s['name'] in names]
     # The pending list is task/mandate/base-scoped by the pipeline. Run those
     # tests before any full validation steps. Invalid/stale selectors never
@@ -204,7 +204,7 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
     results = []
     for step in steps:
         if cancel is not None and cancel.is_set():
-            results.append({'name': step['name'], 'command': suite_command(step) if step.get('type') == 'test_suite' else ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'annullato'})
+            results.append({'name': step['name'], 'command': suite_command(step) if step.get('type') == 'test_suite' else ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'cancelled'})
             _append_step(log_dir, results[-1])
             break
         out = None

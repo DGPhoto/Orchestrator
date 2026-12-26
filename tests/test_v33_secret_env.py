@@ -77,7 +77,7 @@ class Validate(unittest.TestCase):
     def test_plain_value_message_kept(self):
         with self.assertRaises(ConfigError) as cm:
             self.check({'set': {'TOKEN': 'abc'}})
-        self.assertIn('chiaro', str(cm.exception))
+        self.assertIn('never the value itself', str(cm.exception))
 
 
 class BuildEnv(unittest.TestCase):

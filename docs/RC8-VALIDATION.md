@@ -145,7 +145,7 @@ gates. No engine tag is authorized by this change.
 ## 18 December development continuation
 
 The release owner reconfirmed that a task making verified progress is not subject to an
-absolute failure count; the earlier eight-attempt proposal in the BRIC backlog
+absolute failure count; the earlier eight-attempt proposal in the backlog of that project
 is superseded. Three consecutive attempts without new verified progress still
 block the task alone, preserving its work. A separate reviewer-first diagnostic
 escalation is still backlog; no reviewer can approve a failed validation.
@@ -159,7 +159,7 @@ quota telemetry) remains open.
 The Bash regression uses a synthetic suite and actual Bash subprocesses with
 local Git and simulated agents, including ten improving failed validations,
 a restart, final green validation, independent review and integration. Real
-BRIC suite output and real Windows pnpm logs still need independent replay.
+suite output of a multi-task project and real Windows pnpm logs still need independent replay.
 
 ## Named test suites (C53)
 

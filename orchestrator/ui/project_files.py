@@ -111,7 +111,7 @@ class LinkFound(Exception):
         shown = f'{self.path} (really {real(self.path)})'
         where = '' if str(self.link) == str(self.path) else f': {self.link} is a link'
         return (f'{shown} is reached through a link (a shortcut to another place){where}. For the safety of your '
-                'files Orchestrator never follows links here: type the real folder instead.')
+                'files Orkestrator never follows links here: type the real folder instead.')
 
 
 def physical(path):
@@ -196,12 +196,12 @@ def reserved_place(folder, ctx, drives=()):
     if where.parent == where:
         return f'{folder} is a whole disk.'
     settings = Path(ctx.settings).parent
-    for own, what in ((ctx.engine, 'Orchestrator itself is installed'),
-                      (settings, "Orchestrator's own settings are kept")):
+    for own, what in ((ctx.engine, 'Orkestrator itself is installed'),
+                      (settings, "Orkestrator's own settings are kept")):
         if inside(own, where):
             return f'{what} in {folder}.'
     if inside(where, settings):
-        return f"Orchestrator's own settings are kept in {settings}."
+        return f"Orkestrator's own settings are kept in {settings}."
     if inside(ctx.home, where):
         return f'{folder} is your personal folder, or contains it.'
     if any(same(where, p) for p in (*personal_folders(ctx), *drives)):
@@ -285,10 +285,10 @@ def _instruction_folders(data):
 
 
 def look(instance):
-    """(kind, names that are not Orchestrator's). Kinds: ``empty`` (nothing at all); ``leftover`` (only
+    """(kind, names that are not Orkestrator's). Kinds: ``empty`` (nothing at all); ``leftover`` (only
     what an interrupted creation leaves); ``project``; ``damaged`` (surely a project, but its settings
     cannot be used); ``other`` (never touched). A link at the top of the folder, or a ``state`` that is
-    not a real folder, is never Orchestrator's."""
+    not a real folder, is never Orkestrator's."""
     instance = Path(instance)
     entries = list(instance.iterdir())
     if not entries:

@@ -833,7 +833,7 @@ def _describe(entry, tz):
         level, how = OUTCOMES[_outcome(data.get('outcome'))]
         phrase = f'Session {sid} {how}.'
         if data.get('detected'):
-            phrase += ' Found when Orchestrator started again.'
+            phrase += ' Found when Orkestrator started again.'
             if data.get('last_seen'):
                 phrase += f' Last activity at {_when(data["last_seen"], tz)}.'
         summary = _summary_text(data.get('summary'))

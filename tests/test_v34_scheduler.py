@@ -281,29 +281,29 @@ class PlanWarnings(SchedulerCase):
                 'tasks': [self.task('T1', ['src/*']), self.task('T2', ['src/a.txt'])]}
 
     def pairs(self, warnings):
-        return [w.split(' possono')[0] for w in warnings]
+        return [w.split(' can be active')[0] for w in warnings]
 
     def test_only_new_pairs_are_reported(self):
         svc = self.service()
         new = self.plan()
         new['tasks'].append(self.task('T3', ['src/b.txt']))
-        self.assertEqual(self.pairs(validate_plan(new, svc.config)[1]), ['T1 e T2', 'T1 e T3'])
-        self.assertEqual(self.pairs(validate_plan(new, svc.config, previous=self.plan())[1]), ['T1 e T3'])
+        self.assertEqual(self.pairs(validate_plan(new, svc.config)[1]), ['T1 and T2', 'T1 and T3'])
+        self.assertEqual(self.pairs(validate_plan(new, svc.config, previous=self.plan())[1]), ['T1 and T3'])
         result = self.control(svc, 'plan-apply', plan=new, reason='one more task')
         self.assertTrue(result['ok'], result)
-        self.assertEqual(self.pairs(result['warnings']), ['T1 e T3'])
+        self.assertEqual(self.pairs(result['warnings']), ['T1 and T3'])
         result = self.control(svc, 'scope-add', task='T2', paths=['doc/x.txt'], reason='wider')
         self.assertEqual(result['warnings'], [])
 
     def test_first_installation_reports_every_pair(self):
         self.service()
         found = [r['message'] for r in read_events(self.instance / 'logs') if r.get('event') == 'plan_warning']
-        self.assertEqual(self.pairs(found), ['T1 e T2'])
+        self.assertEqual(self.pairs(found), ['T1 and T2'])
 
     def test_pair_no_longer_ordered_by_a_dependency_is_new(self):
         old = self.plan()
         old['tasks'][1]['depends_on'] = ['T1']
-        self.assertEqual(self.pairs(validate_plan(self.plan(), previous=old)[1]), ['T1 e T2'])
+        self.assertEqual(self.pairs(validate_plan(self.plan(), previous=old)[1]), ['T1 and T2'])
 
     def test_conflict_text_names_the_precise_paths(self):
         tasks = tasks_by_id({'tasks': [self.task('A', ['core/service.py']), self.task('B', ['core/*', 'core/service.py']),

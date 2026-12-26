@@ -19,8 +19,12 @@ class ProviderReset(float):
         return value
 
 
+# The names of the windows are saved in the state of existing projects: only what is shown is in English (V40).
+SHOWN = {'sessione': 'session', 'settimana': 'week'}
+
+
 def describe(windows):
-    return ' · '.join(f'{name} {w["used_percent"]:g}% usata, reset {iso(w["resets_at"])}'
+    return ' · '.join(f'{SHOWN.get(name, name)} {w["used_percent"]:g}% used, reset {iso(w["resets_at"])}'
                       for name, w in windows.items())
 
 

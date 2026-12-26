@@ -85,11 +85,11 @@ TOPICS = {
         'Write what you expect to change, or choose 1.'),
     'protocol_error': Topic(
         'The replies of the AI could not be understood, {n} times in a row.',
-        'Orchestrator cannot tell whether the work is finished. ' + ON_HOLD,
+        'Orkestrator cannot tell whether the work is finished. ' + ON_HOLD,
         (('Ask the AI for its reply again.', RETRY), DO_AGAIN, PAUSE_ALL),
         'Choose 1. If it happens again, choose 2.'),
     'protocol_integrity': Topic(
-        'The work or the task changed while Orchestrator was asking the AI to repeat an unclear reply.',
+        'The work or the task changed while Orkestrator was asking the AI to repeat an unclear reply.',
         'The old reply no longer describes the work, so it cannot be used. ' + ON_HOLD,
         (DO_AGAIN, PAUSE_ALL),
         'Choose 1.'),
@@ -106,23 +106,23 @@ TOPICS = {
     # --- files, checks and versions
     'agent_changed_copy': Topic(
         'The AI changed the version history or the git settings of its working copy, which is not allowed.',
-        'Orchestrator no longer trusts this copy and does not use it. ' + ON_HOLD,
+        'Orkestrator no longer trusts this copy and does not use it. ' + ON_HOLD,
         (('I have repaired the working copy: try again.', RETRY), PAUSE_ALL),
         'Ask someone who knows git to look at the working copy, then choose 1.'),
     'working_copy': Topic(
-        'The working copy of this task is not as Orchestrator left it.',
+        'The working copy of this task is not as Orkestrator left it.',
         'Going on could lose work or mix in unknown changes. ' + ON_HOLD,
         (('I have checked or repaired the working copy: try again.', RETRY), PAUSE_ALL),
         'If you changed something in that folder, undo it, then choose 1.'),
     'copy_missing': Topic(
         'The folder with the work on this task is missing.',
-        'Orchestrator does not start from zero by itself, because the saved work would be lost. '
+        'Orkestrator does not start from zero by itself, because the saved work would be lost. '
         'This task is on hold until you answer. Other tasks continue.',
         (('I have put the folder back: try again.', RETRY), PAUSE_ALL),
         'Restore the folder (for example from a backup or the recycle bin), then choose 1.'),
     'branch_exists': Topic(
         'The online copy of the project already has a branch called {branch}, the name this task needs.',
-        'It may contain work of someone else, so Orchestrator does not touch it. '
+        'It may contain work of someone else, so Orkestrator does not touch it. '
         'This task is on hold until you answer. Other tasks continue.',
         (('I have renamed or removed that branch: try again.', RETRY), PAUSE_ALL),
         'Look at the content of that branch, keep what you need under another name, then choose 1.'),
@@ -196,7 +196,7 @@ TOPICS = {
         'Install the program and check with: ork doctor. Then choose 1.'),
     'step_error': Topic(
         'An unexpected error stopped this task {step}.',
-        'Orchestrator does not know whether trying again helps. ' + ON_HOLD,
+        'Orkestrator does not know whether trying again helps. ' + ON_HOLD,
         (AGAIN, PAUSE_ALL),
         'Choose 1. If it happens again, check your computer with: ork doctor'),
     'process_alive': Topic(
@@ -205,7 +205,7 @@ TOPICS = {
         (('It has ended: go on.', RETRY), PAUSE_ALL),
         'Wait until it ends, or restart the computer. Then choose 1.'),
     'process_registry': Topic(
-        'Orchestrator could not follow the programs it started for this task.',
+        'Orkestrator could not follow the programs it started for this task.',
         'Without this it cannot stop them safely. ' + ON_HOLD,
         (AGAIN, PAUSE_ALL),
         'Check that the disk is not full, then choose 1.'),
@@ -241,8 +241,8 @@ TOPICS = {
         (('I have solved the problem: go on.', RETRY), PAUSE_ALL),
         'Look at the Details, solve the problem, then choose 1.'),
     'quarantine': Topic(
-        'The version of the project on the branch {branch} is not the one Orchestrator knows.',
-        'Someone may have changed it outside Orchestrator. To protect that work nothing is merged into this branch '
+        'The version of the project on the branch {branch} is not the one Orkestrator knows.',
+        'Someone may have changed it outside Orkestrator. To protect that work nothing is merged into this branch '
         'and no new task starts from it until you decide.',
         (('The present content of the branch is right: accept it and go on.', ACCEPT),
          ('I have corrected the branch: check it again.', LIFT)),
@@ -475,7 +475,7 @@ class Questions:
 
     def render(self):
         lines = ['# Open questions and decisions', '',
-                 'Written by Orchestrator: do not edit. Answer with: `ork answer Q-001 1` (question, number of the choice).', '']
+                 'Written by Orkestrator: do not edit. Answer with: `ork answer Q-001 1` (question, number of the choice).', '']
         opens = self.items(OPEN)
         lines.append(f'## Open ({len(opens)})')
         lines.append('')

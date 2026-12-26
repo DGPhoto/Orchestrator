@@ -55,7 +55,7 @@ class DesktopDenied(V07Case):
         self.assertIn(f'icon could not be created in {self.desktop}: this program is not allowed to write there',
                       self.text)
         self.assertIn('System Settings, Privacy & Security, Files and Folders', self.text)
-        self.assertNotIn('Added an Orchestrator icon', self.text)
+        self.assertNotIn('Added an Orkestrator icon', self.text)
         self.assertNotIn('Errno', self.text)
         # everything after the icons was done
         self.assertIn(installer.PROFILE_BEGIN, (self.home / '.zprofile').read_text())
@@ -66,7 +66,7 @@ class DesktopDenied(V07Case):
         # access given later: running the installation again adds the icon
         self.ex = FakeExecutor()
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
-        self.assertTrue((self.desktop / 'Orchestrator.command').is_file())
+        self.assertTrue((self.desktop / 'Orkestrator.command').is_file())
 
     def test_linux_keeps_the_menu_entry_and_gives_no_mac_advice(self):
         self.platform = 'linux'
@@ -78,18 +78,18 @@ class DesktopDenied(V07Case):
 
     def test_icon_of_an_earlier_installation_is_not_forgotten(self):
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
-        icon = self.desktop / 'Orchestrator.command'
+        icon = self.desktop / 'Orkestrator.command'
         self.ex = DeniedFiles(self.desktop)
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
         self.assertEqual(self.manifest()['shortcuts'], [str(icon)])
-        # a removal that cannot delete the icon says so and still removes Orchestrator
+        # a removal that cannot delete the icon says so and still removes Orkestrator
         self.assertEqual(self.install('--uninstall', '--yes', '--target', str(self.target)), 0, self.text)
         self.assertIn(f'The icon {icon} could not be removed', self.text)
         self.assertFalse((self.target / 'orchestrator').exists())
 
     def test_icon_that_cannot_be_read_is_not_called_changed(self):
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
-        icon = self.desktop / 'Orchestrator.command'
+        icon = self.desktop / 'Orkestrator.command'
 
         def denied(path, *args, **kwargs):
             if str(path) == str(icon):
@@ -134,7 +134,7 @@ class WindowsFolder(V07Case):
 
     def setUp(self):
         super().setUp()
-        # "D:\\Orchestrator" is a relative name on Linux: whatever goes wrong, it never lands in the repository.
+        # "D:\\Orkestrator" is a relative name on Linux: whatever goes wrong, it never lands in the repository.
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root)
         self.which_map.update(powershell='powershell.exe')
@@ -201,7 +201,7 @@ class WindowsFolder(V07Case):
         self.ex.captured = lambda argv: (1, '')
         self.assertEqual(self.install('--yes'), 0, self.text)
         self.assertIn(f'such as {self.profile / "Orkestrator"}, helps', self.text)
-        self.assertNotIn('C:\\Orchestrator', self.text)
+        self.assertNotIn('C:\\Orkestrator', self.text)
 
     def test_new_tabs_of_an_open_terminal(self):
         """M7."""
@@ -375,7 +375,7 @@ class Output(unittest.TestCase):
         self.assertEqual(raw.getvalue(), b'C:\\??')
 
     def test_the_value_used_by_the_windows_launchers(self):
-        for name in ('ork.cmd', 'orchestrator.cmd'):
+        for name in ('ork.cmd', 'orkestrator.cmd'):
             lines = (ROOT / 'launchers' / name).read_bytes().decode('ascii').split('\r\n')
             setting = lines.index('if not defined PYTHONIOENCODING set "PYTHONIOENCODING=:replace"')
             self.assertLess(setting, next(i for i, x in enumerate(lines) if '-m orchestrator ork %*' in x))
@@ -392,11 +392,11 @@ class LostFileMode(V07Case):
     """M9: some programs that make or open a zip lose the "executable" mark."""
 
     def test_repository_files(self):
-        for name in ('install.command', 'launchers/Orchestrator.command'):
+        for name in ('install.command', 'launchers/Orkestrator.command'):
             self.assertTrue(os.access(ROOT / name, os.X_OK), name)
 
     def test_installed_in_the_downloaded_folder(self):
-        names = ('install.command', 'launchers/ork', 'launchers/Orchestrator.command')
+        names = ('install.command', 'launchers/ork', 'launchers/Orkestrator.command')
         for name in names:
             (self.src / name).chmod(0o644)
         self.assertEqual(self.install('--yes', '--target', str(self.src)), 0, self.text)
@@ -410,7 +410,7 @@ class NewPythons(unittest.TestCase):
 
     def test_every_starter(self):
         for version in ('python3.14', 'python3.15'):
-            for name in ('install.command', 'launchers/ork', 'launchers/orchestrator'):
+            for name in ('install.command', 'launchers/ork', 'launchers/orkestrator'):
                 with self.subTest(version=version, name=name), tempfile.TemporaryDirectory() as tmp:
                     self.check(Path(tmp).resolve(), version, name)
 

@@ -215,7 +215,7 @@ class FirstProjectAfterInstall(V07Case):  # 12
         self.assertTrue(self.again())  # a new installation asks
 
     def test_not_asked_when_there_are_projects(self):
-        self.make_project(self.target / 'instances' / 'clinic')
+        self.make_project(self.target / 'instances' / 'library')
         for args in ((), ('--yes',)):
             with self.subTest(args):
                 self.assertFalse(self.again(*args))

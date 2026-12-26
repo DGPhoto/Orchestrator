@@ -119,7 +119,7 @@ class DownloadMark(V07Case):
         self.assertIn(str(self.target / 'launchers'), argv)
         for path in argv[3:]:
             self.assertEqual(Path(path).parent, self.target)
-        self.assertIn('Orchestrator opens with a double-click', self.text)
+        self.assertIn('Orkestrator opens with a double-click', self.text)
 
     def test_no_means_untouched_with_instructions(self):
         self.run_install('n')
@@ -189,7 +189,7 @@ class WindowsStarters(unittest.TestCase):
 
     def test_store_shortcut_is_recognised_and_explained(self):
         """V4UX-26: "python" that only opens the Microsoft Store."""
-        for name in ('install.cmd', 'launchers/ork.cmd', 'launchers/orchestrator.cmd'):
+        for name in ('install.cmd', 'launchers/ork.cmd', 'launchers/orkestrator.cmd'):
             with self.subTest(name=name):
                 lines = lines_of(name)
                 for line in lines:
@@ -218,13 +218,13 @@ class WindowsStarters(unittest.TestCase):
         self.assertIn('Python was not installed: winget stopped with an error.', '\n'.join(lines))
 
     def test_files_stay_valid_for_cmd(self):
-        for name in ('install.cmd', 'launchers/ork.cmd', 'launchers/orchestrator.cmd'):
+        for name in ('install.cmd', 'launchers/ork.cmd', 'launchers/orkestrator.cmd'):
             raw = (ROOT / name).read_bytes()
             self.assertEqual(raw.count(b'\n'), raw.count(b'\r\n'), name)
             text = raw.decode('ascii')
             labels = {m.lower() for m in re.findall(r'(?m)^:(\w+)', text)}
             self.assertLessEqual({m.lower() for m in re.findall(r'goto\s+(\w+)', text)}, labels, name)
-        self.assertEqual(lines_of('launchers/ork.cmd'), lines_of('launchers/orchestrator.cmd'))
+        self.assertEqual(lines_of('launchers/ork.cmd'), lines_of('launchers/orkestrator.cmd'))
 
 
 @unittest.skipUnless(POSIX, 'POSIX shell scripts')
@@ -250,7 +250,7 @@ class DeveloperToolsOnlyOnMac(unittest.TestCase):
         (self.engine / 'orchestrator').mkdir(parents=True)
         (self.engine / 'orchestrator' / '__init__.py').write_text('', encoding='utf-8')
         (self.engine / 'launchers').mkdir()
-        for name in ('install.command', 'launchers/ork', 'launchers/orchestrator'):
+        for name in ('install.command', 'launchers/ork', 'launchers/orkestrator'):
             text = (ROOT / name).read_text(encoding='utf-8')
             self.assertIn('= /usr/bin/python3 ]', text)
             (self.engine / name).write_text(
@@ -271,7 +271,7 @@ class DeveloperToolsOnlyOnMac(unittest.TestCase):
         self.fake('uname', f'echo {system}')
         if tools_code is not None:
             self.fake('xcode-select', f'exit {tools_code}')
-        for name in ('install.command', 'launchers/ork', 'launchers/orchestrator'):
+        for name in ('install.command', 'launchers/ork', 'launchers/orkestrator'):
             with self.subTest(system=system, tools=tools_code, name=name):
                 self.assertEqual(self.starts(name), expected)
 

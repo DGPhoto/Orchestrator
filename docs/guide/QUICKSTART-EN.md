@@ -1,4 +1,4 @@
-# Orchestrator quick start for beginners
+# Orkestrator quick start for beginners
 
 This guide is for you if you have never used a command line. It takes you from installing Python
 to your first finished task, one numbered step at a time. Every step says **what you type**,
@@ -15,7 +15,7 @@ How to read this guide:
   question on the same line. Pressing Enter without typing keeps the suggestion in `[brackets]`
   or the choice marked `(default)`.
 
-Orchestrator itself speaks English. This guide also exists in Italian: `GUIDA-RAPIDA-IT.md`.
+Orkestrator itself speaks English. This guide also exists in Italian: `GUIDA-RAPIDA-IT.md`.
 
 <!-- section: terminal -->
 ## 1. Open a terminal window
@@ -32,7 +32,7 @@ If it goes wrong: if a command is "not recognized" or "not found", check the spe
 there is a space between the words. Close the window with the X, like any other window.
 
 <!-- section: install -->
-## 2. Install Orchestrator
+## 2. Install Orkestrator
 
 You install only Python. The installation does the rest and asks before installing anything else.
 
@@ -50,7 +50,7 @@ the download page for you. On Windows it also offers `winget install Python.Pyth
 
 ### Step 2: run the installer
 
-1. Download the Orchestrator zip file from its GitHub release page and extract it
+1. Download the Orkestrator zip file from its GitHub release page and extract it
    (right-click, "Extract all" on Windows; double-click on macOS).
 2. Start the installer:
    - **Windows:** double-click `install.cmd`.
@@ -62,26 +62,26 @@ the download page for you. On Windows it also offers `winget install Python.Pyth
         **System Settings → Privacy & Security**, scroll down to the message about `install.command`
         and click **Open Anyway**. Then double-click `install.command` again.
    - **Linux:** open a terminal in the extracted folder and type `python3 install.py`.
-3. Answer the questions. Press Enter to accept the suggested folder (`C:\Orchestrator` on
-   Windows, `~/Orchestrator` on macOS and Linux).
+3. Answer the questions. Press Enter to accept the suggested folder (`Orkestrator` in
+   your personal programs folder on Windows, `~/Orkestrator` on macOS and Linux).
 
 What you see (Linux; Windows and macOS are similar):
 
 ```text
-Orchestrator 3.0.0-rc8 installation
-Install Orchestrator in this folder (press Enter to accept): [~/Orchestrator]
+Orkestrator 3.0.0-rc8 installation
+Install Orkestrator in this folder (press Enter to accept): [~/Orkestrator]
 == Engine files
-Copied Orchestrator to ~/Orchestrator.
+Copied Orkestrator to ~/Orkestrator.
 
 == Icons
-Add an Orchestrator icon to your desktop and menu? [Y/n] y
-Added an Orchestrator icon: ~/.local/share/applications/orchestrator.desktop
+Add an Orkestrator icon to your desktop and menu? [Y/n] y
+Added an Orkestrator icon: ~/.local/share/applications/orkestrator.desktop
 
-== Typing "ork" or "orchestrator" in any terminal window
-Add ~/Orchestrator to your command list (PATH), so you can type "ork" in any new terminal window? [y/n] y
+== Typing "ork" or "orkestrator" in any terminal window
+Add ~/Orkestrator to your command list (PATH), so you can type "ork" in any new terminal window? [y/n] y
 Done. Open a new terminal window to use "ork".
 
-== git (used inside Orchestrator to keep every version of your work)
+== git (used inside Orkestrator to keep every version of your work)
 git is installed.
 
 == AI assistants (they write and review the code)
@@ -98,23 +98,23 @@ WARN   No project is selected.
 
 This computer is ready, but something is still to do: follow the "Fix" lines above.
 
-Orchestrator is installed in ~/Orchestrator.
+Orkestrator is installed in ~/Orkestrator.
 Create your first project now? [y/n] n
 When you are ready, create your first project with: ork new-project
 ```
 
 Answer **y** to the command list (PATH) question: then you can type `ork` in any new terminal
-window. `ork` and `orchestrator` are the same command, short and full name.
+window. `ork` and `orkestrator` are the same command, short and full name.
 
 **On macOS only**, the installer may also show this step, because the downloaded files carry a
-"downloaded from the internet" mark. Answer **y**: the mark is removed only from the Orchestrator
-files, and then `ork` and the Orchestrator icon open with a double-click.
+"downloaded from the internet" mark. Answer **y**: the mark is removed only from the Orkestrator
+files, and then `ork` and the Orkestrator icon open with a double-click.
 
 ```text
-== Opening Orchestrator with a double-click (macOS)
-macOS marked the Orchestrator files as "downloaded from the internet". Because of this mark, a double-click on them can be blocked.
-Remove this mark from the Orchestrator files in ~/Orchestrator? [y/n] y
-Done. Orchestrator opens with a double-click.
+== Opening Orkestrator with a double-click (macOS)
+macOS marked the Orkestrator files as "downloaded from the internet". Because of this mark, a double-click on them can be blocked.
+Remove this mark from the Orkestrator files in ~/Orkestrator? [y/n] y
+Done. Orkestrator opens with a double-click.
 ```
 
 If you answer **n**, or the mark cannot be removed, the installer shows the steps to open a file anyway
@@ -167,7 +167,7 @@ ERROR  No AI assistant was found on this computer.
 
 ### Step 4: sign in to your AI assistant
 
-Orchestrator never signs in for you. Do it once for each assistant you use:
+Orkestrator never signs in for you. Do it once for each assistant you use:
 
 - **Codex (ChatGPT):** type `codex login` and follow the steps in the browser.
 - **Claude Code:** type `claude`, then type `/login` and follow the steps.
@@ -181,12 +181,12 @@ You can do almost everything from a menu with numbers. Type:
 ork menu
 ```
 
-Typing just `ork` does the same, and so does a double-click on the Orchestrator icon.
+Typing just `ork` does the same, and so does a double-click on the Orkestrator icon.
 
 What you see before you have a project:
 
 ```text
-Orchestrator menu (no project found: choose 8 to create one)
+Orkestrator menu (no project found: choose 8 to create one)
   1) Start
   2) Stop
   3) Status
@@ -202,7 +202,7 @@ Choose a number and press Enter:
 
 Type a number and press Enter. Each choice first says in one line what it does. Choices that
 change something ask for confirmation (`Type y for yes, n for no`). `0` closes the menu;
-Orchestrator keeps working in the background if it was started.
+Orkestrator keeps working in the background if it was started.
 
 When a project exists, the first line shows its name and choice 4 shows how many questions
 and approvals are waiting for you, for example `4) Questions and approvals (1)`.
@@ -243,7 +243,7 @@ Project name [My project]: My first project
 
 ```text
 2. Where your project is kept
-   Orchestrator keeps every approved version of your program there.
+   Orkestrator keeps every approved version of your program there.
 Where should the project be kept?
   1) GitHub (recommended): a private online copy of your project, with its whole history. (default)
   2) A folder on this computer: your project folder, history kept on this computer.
@@ -257,7 +257,7 @@ There are three possible places:
 - **Google Drive:** offered only when Google Drive for desktop is installed on this computer
   (Windows and macOS). The choice reads
   `Google Drive: your project folder inside Google Drive, history kept on this computer.`
-  Your project folder is inside Drive and Orchestrator keeps a backup of the history there.
+  Your project folder is inside Drive and Orkestrator keeps a backup of the history there.
 - **A folder on this computer:** any folder you choose. No online copy of the project
   is kept. The AI assistants still send project files and task text to their online services: see
   section 11.
@@ -277,7 +277,7 @@ Do you already have a repository for this project?
   1) Yes: I will paste its address
   2) No: create a new one now (default)
 Choose a number from 1 to 2, or press Enter for the default:
-Orchestrator needs to be signed in to GitHub on this computer. The easiest way is the free GitHub tool (gh), which was not found here:
+Orkestrator needs to be signed in to GitHub on this computer. The easiest way is the free GitHub tool (gh), which was not found here:
   1. Install it: https://cli.github.com
   2. Open a new terminal window and sign in: gh auth login --web
   3. Run this again: ork new-project
@@ -285,13 +285,13 @@ You can also go on now, or keep the project on this computer and move to GitHub 
 Create the repository on the GitHub page. Fill it in like this:
   - Repository name: my-second-project
   - Choose "Private"
-  - Do NOT add a README, a .gitignore or a license (Orchestrator adds the first version)
+  - Do NOT add a README, a .gitignore or a license (Orkestrator adds the first version)
   - Press "Create repository", then copy the address shown on the next page
 The page https://github.com/new was opened in your browser.
 Paste the repository address here (for example https://github.com/your-name/your-project), or type 1 to go on without GitHub for now: https://github.com/your-name/my-second-project
 Checking the repository...
-The repository can be used. It is empty: Orchestrator will put a first version in it.
-The repository is empty. Orchestrator puts a first version in it so it can start working.
+The repository can be used. It is empty: Orkestrator will put a first version in it.
+The repository is empty. Orkestrator puts a first version in it so it can start working.
 If you already have files for this project, type their folder; press Enter to start with a short description file (README):
 ```
 
@@ -305,7 +305,7 @@ Who can see the new repository?
   2) Everybody (public)
 Choose a number from 1 to 2, or press Enter for the default:
 Create the private repository "my-second-project" on your GitHub account? (It is created at the end, when you confirm the whole project.) Type y for yes, n for no [y/N]: y
-The repository is empty. Orchestrator puts a first version in it so it can start working.
+The repository is empty. Orkestrator puts a first version in it so it can start working.
 If you already have files for this project, type their folder; press Enter to start with a short description file (README): ~/MyApp
 ```
 
@@ -318,7 +318,7 @@ your browser opens and shows you what to do. Answer **n** to use the GitHub page
 On Windows and macOS the line `1. Install it:` shows the command that installs `gh` on your computer
 (for example `winget install --id GitHub.cli -e` on Windows).
 
-A new repository is empty, so Orchestrator puts a first version of your project in it. At the
+A new repository is empty, so Orkestrator puts a first version of your project in it. At the
 question about your files:
 
 - **press Enter** to start with only a short description file (README.md) with the project name;
@@ -409,7 +409,7 @@ If it goes wrong: with no assistant at all, the wizard stops before any other qu
 creates nothing:
 
 ```text
-No AI assistant was found on this computer. Orchestrator needs at least one to write and check the code.
+No AI assistant was found on this computer. Orkestrator needs at least one to write and check the code.
   ChatGPT (Codex): install it from https://github.com/openai/codex, then sign in once (codex login).
   Claude (Claude Code): install it from https://docs.claude.com/en/docs/claude-code, then sign in once (claude, then type /login).
 Then run this again: ork new-project (or menu choice 8). No project was created.
@@ -429,12 +429,12 @@ Choose a number from 1 to 3, or press Enter for the default:
 
 Start with 1.
 
-### Step 5: how much Orchestrator asks you (autonomy)
+### Step 5: how much Orkestrator asks you (autonomy)
 
 ```text
-5. How much Orchestrator asks you
+5. How much Orkestrator asks you
    Choose how often it stops to ask your permission. You can change this later in Project settings.
-How much should Orchestrator ask you before going ahead?
+How much should Orkestrator ask you before going ahead?
   1) autonomous: asks you only when it is stuck or must decide something it cannot work out.
   2) balanced: also asks your approval before each finished task goes into your project. (default)
   3) supervised: also asks your approval before it starts each task.
@@ -448,7 +448,7 @@ project. You can change it later with menu choice 7.
 
 ```text
 6. Automatic check
-   Orchestrator runs it on every change before it is reviewed.
+   Orkestrator runs it on every change before it is reviewed.
    No tests were found in this project. The suggested check only looks for typing mistakes in Python files: it does not tell you that the program works, and it always passes when there are no Python files. If you have a better command, type it now; you can also change it later.
 Which check should run?
   1) Suggested: only a very basic check, that Python files have no syntax errors (default)
@@ -462,7 +462,7 @@ Your new project:
   Coders at the same time: 1
   How much it asks you: balanced, also asks your approval before each finished task goes into your project.
   Automatic check: only a very basic check, that Python files have no syntax errors
-  Orchestrator's files for this project: ~/Orchestrator/instances/my-first-project
+  Orkestrator's files for this project: ~/Orkestrator/instances/my-first-project
 Create the project? Type y for yes, n for no [Y/n]:
 
 The project "My first project" was created and is now your default project.
@@ -486,8 +486,8 @@ time to stop. If a project with the same name already exists, the wizard asks be
 <!-- section: first-task -->
 ## 5. Your first task
 
-If git was never used on this computer (for example, the installation has just installed it), first
-do the short check "git does not know your name" in section 10. Otherwise the first task stops halfway.
+The versions of your project are signed with your name. If you never told git your name, see "git does not know
+your name" in section 10. You can also do it later: the work goes on in any case.
 
 A task is one piece of work, described in plain words. Open the menu and choose 6 (typing
 `ork task add` asks the same questions without the menu):
@@ -522,7 +522,7 @@ New task T01: Say hello
   Urgency: P2
   Your approval is asked before it goes into your project (change this in menu choice 7).
 Save this task? Type y for yes, n for no [Y/n]: y
-Task T01 was added to the plan. It will be approved when you start Orchestrator (ork start, or menu choice 1).
+Task T01 was added to the plan. It will be approved when you start Orkestrator (ork start, or menu choice 1).
 ```
 
 At the last question, Enter alone also saves the task; type `n` to throw it away.
@@ -537,7 +537,7 @@ If it goes wrong: an empty title, description or list of points is refused with 
 that says what to write. Paths outside the project (like `C:\` or `..`) and hidden files (like
 `.env`) are refused.
 
-When you add a task while Orchestrator is running, the activity may show
+When you add a task while Orkestrator is running, the activity may show
 `WARN Please check the plan.` This only means that two tasks may change the same files; with
 one coder they are done one after the other.
 
@@ -554,14 +554,14 @@ What you see the first time (on Linux without a desktop window system):
 
 ```text
 The project plan will be approved and installed at the first start.
-Starting Orchestrator...
-Orchestrator is running in the background (process 3751616).
-Could not open a log window on this computer. To follow the activity, open a new terminal window and run: ork log --instance "~/Orchestrator/instances/my-first-project"
+Starting Orkestrator...
+Orkestrator is running in the background (process 3751616).
+Could not open a log window on this computer. To follow the activity, open a new terminal window and run: ork log --instance "~/Orkestrator/instances/my-first-project"
 Stop it with: ork stop
 ```
 
 On Windows, macOS and Linux desktops a second window opens with the activity, and the message
-is `The activity log opened in a new window.` Orchestrator works in the background: you can close
+is `The activity log opened in a new window.` Orkestrator works in the background: you can close
 the terminal window. With `ork start --no-log-window` no window is opened.
 
 ### See what is happening
@@ -571,8 +571,8 @@ ork status
 ```
 
 ```text
-Orchestrator: running
-Project: My first project (~/Orchestrator/instances/my-first-project)
+Orkestrator: running
+Project: My first project (~/Orkestrator/instances/my-first-project)
 Tasks: 0 done, 1 in progress, 0 blocked, 0 waiting
 Questions: none
 AI limits: none reached
@@ -588,7 +588,7 @@ Work is paused. Running steps finish first. Continue with: ork resume
 ```
 
 ```text
-Orchestrator: running, work is paused (continue with: ork resume)
+Orkestrator: running, work is paused (continue with: ork resume)
 ```
 
 ### Stop
@@ -600,7 +600,7 @@ ork stop
 ```text
 Stopping. Work in progress finishes first; this can take a while.
 Waiting......
-Orchestrator stopped.
+Orkestrator stopped.
 ```
 
 `ork stop --now` stops immediately; unfinished work is kept for later:
@@ -608,16 +608,16 @@ Orchestrator stopped.
 ```text
 Stopping now. Unfinished work is kept for later.
 Waiting.....
-Orchestrator stopped.
+Orkestrator stopped.
 ```
 
 If it goes wrong:
 
-- `Orchestrator is already running. No second copy was started.` Nothing to do: it is already
+- `Orkestrator is already running. No second copy was started.` Nothing to do: it is already
   working. Type `ork status` to see what it does.
-- `Orchestrator is not running.` after `ork stop`: it was already stopped.
+- `Orkestrator is not running.` after `ork stop`: it was already stopped.
 - `No project is selected. Create one with: ork new-project ...`: create a project first (section 4).
-- `Orchestrator could not start.`: the next lines show the reason, when it is known, and where the
+- `Orkestrator could not start.`: the next lines show the reason, when it is known, and where the
   details are. Type `ork doctor`.
 
 <!-- section: log-window -->
@@ -630,13 +630,13 @@ ork log
 ```
 
 ```text
-2026-12-23 00:15:43 +01:00  INFO      Orchestrator started.
+2026-12-23 00:15:43 +01:00  INFO      Orkestrator started.
 2026-12-23 00:15:43 +01:00  OK        The project folder is empty: the project starts from zero.
 2026-12-23 00:15:43 +01:00  INFO      The project folder is ready.
 2026-12-23 00:15:43 +01:00  OK        The plan was installed.
 2026-12-23 00:15:44 +01:00  INFO      Task T01 — Selected for work.
 2026-12-23 00:15:44 +01:00  INFO      Task T01 — Starting work on changes.
-2026-12-23 00:15:44 +01:00  INFO      Orchestrator is running.
+2026-12-23 00:15:44 +01:00  INFO      Orkestrator is running.
 2026-12-23 00:15:45 +01:00  INFO      Task T01 — The task is ready for work.
 2026-12-23 00:15:45 +01:00  INFO      Task T01 — Work started.
 2026-12-23 00:15:46 +01:00  INFO      Task T01 — Changes are ready for checks.
@@ -658,17 +658,17 @@ The word after the time is the level, and it has a colour:
 |---|---|---|
 | `OK` | green | something finished well |
 | `INFO` | normal | for your information, nothing to do |
-| `WARN` | yellow | something to keep an eye on; Orchestrator handles it |
+| `WARN` | yellow | something to keep an eye on; Orkestrator handles it |
 | `ERROR` | red | something failed; read the line, often a question follows |
 | `QUESTION` | blue | **you** are needed: answer or approve (section 8) |
 
-Press Ctrl+C to close the log; Orchestrator keeps working. `ork log --lines 50` shows more lines
+Press Ctrl+C to close the log; Orkestrator keeps working. `ork log --lines 50` shows more lines
 first. Colours appear only in a terminal window; the log file on disk has no colours.
 
 <!-- section: questions -->
 ## 8. Answer questions and give approvals
 
-When Orchestrator needs you, a blue `QUESTION` line appears in the activity, and menu choice 4
+When Orkestrator needs you, a blue `QUESTION` line appears in the activity, and menu choice 4
 shows a number, for example `4) Questions and approvals (1)`.
 
 ### See what is waiting
@@ -721,7 +721,7 @@ No questions are waiting for your answer.
 
 1 approval(s) waiting for you:
 
-INTEGRATE  Task T01 "Say hello"
+Approval for task T01 "Say hello"
    You are asked for permission to put the finished work into the project.
    Give it with: ork menu, then choice 4
 ```
@@ -733,12 +733,11 @@ Choose a number and press Enter: 4
 
 Questions and approvals: Answer the questions and give the approvals that are waiting for you.
 
-1) Approval INTEGRATE for task T01 "Say hello"
+1) Approval for task T01 "Say hello"
    You are asked for permission to put the finished work into the project.
-   It must come from someone with the role "operator".
 
 Type 1 to reply, or press Enter to go back: 1
-Give permission to put the finished work into the project (task T01, approval INTEGRATE)? Type y for yes, n for no [n]: y
+Give permission to put the finished work into the project (task T01)? Type y for yes, n for no [n]: y
 Your approval was saved.
 Nothing is waiting for you: no questions and no approvals.
 ```
@@ -753,7 +752,7 @@ A moment later the activity confirms, and the new file is in your project folder
 
 ### When you changed files by hand
 
-If you change files in the project folder yourself, Orchestrator overwrites nothing and asks:
+If you change files in the project folder yourself, Orkestrator overwrites nothing and asks:
 
 ```text
 1) Question Q-002 about the whole project (asked 2026-12-23 00:18:58 +01:00)
@@ -776,8 +775,8 @@ If it goes wrong:
 - `Question Q-099 was not found. See the open questions with: ork questions`: check the number.
 - `Write the answer after the question number, for example: ork answer Q-001 "Yes, go ahead"`:
   you forgot the answer. Put it in quotes.
-- If Orchestrator is stopped, your answer is kept and used when it starts:
-  `Your answer was saved. It will be used when Orchestrator starts.`
+- If Orkestrator is stopped, your answer is kept and used when it starts:
+  `Your answer was saved. It will be used when Orkestrator starts.`
 
 <!-- section: excluded-files -->
 ## 9. Temporary and lock files are left alone
@@ -786,7 +785,7 @@ Programs create small temporary files next to your files, for example `~$notes.d
 `.~lock.plan.ods#` (LibreOffice), `notes.txt.swp` (editors), `.DS_Store` (macOS), `Thumbs.db` and
 `desktop.ini` (Windows), Google Drive transfer folders, `__pycache__`.
 
-Orchestrator never imports, publishes, overwrites or deletes these files, and they never cause a
+Orkestrator never imports, publishes, overwrites or deletes these files, and they never cause a
 "changed by hand" question. In the test run they were in the project folder while two tasks were
 merged; afterwards they were still there, unchanged, and no question was asked:
 
@@ -805,36 +804,31 @@ Secret files (`.env`, `.pem`, `.key`) are also never copied.
 
 **"ork" is not recognized / not found.** Open a new terminal window. If it still fails, run the
 installer again and answer `y` to the command list (PATH) question. You can always start
-Orchestrator with its icon, or with `C:\Orchestrator\ork.cmd` (Windows) or `~/Orchestrator/ork`
+Orkestrator with its icon, or with `%LOCALAPPDATA%\Programs\Orkestrator\ork.cmd` (Windows) or `~/Orkestrator/ork`
 (macOS, Linux).
 
 **git is missing.** `ork doctor` shows:
 
 ```text
-ERROR  git is missing (Orchestrator uses it internally to keep versions).
-       Fix: Install it with your package manager, for example: sudo apt install git
+ERROR  git is missing (Orkestrator uses it internally to keep versions).
+       Fix: Install it with: sudo apt-get install git
 ```
 
-On Windows the fix is `winget install --id Git.Git -e`, on macOS `xcode-select --install`. Or run
+The fix is the right command for your system: on Windows `winget install --id Git.Git -e`. On macOS git comes
+with Apple's developer tools: `xcode-select --install`. Or run
 the installer again: it offers to install git.
 
-**git does not know your name ("Author identity unknown").** git writes a name next to every saved
-version. On a computer where git was never set up, the first task stops with a long question. In the
-middle of it you read:
+**git does not know your name.** git writes a name next to every saved version. On a computer where git
+was never set up, `ork doctor` says so. The work does not stop:
 
 ```text
-   Author identity unknown
+WARN   git does not know your name and email address. Until you set them, the saved versions of your projects are signed "Orkestrator".
+       Fix: To use your own name, type these two commands (any name; the second value does not have to be a real address): git config --global user.name "My Name"   and   git config --global user.email "my-computer"
 ```
 
-*Before your first task (best):* open a new terminal window and check whether a name is already there:
-
-```sh
-git config --global user.name
-```
-
-If a name appears, there is nothing to do. If nothing appears, type these two lines, once per
-computer. You can write any name; the second value does not have to be a real email address. Both are
-saved with every version, and with GitHub they also go online:
+To sign with your own name, open a new terminal window and type these two lines, once per computer. You can
+write any name; the second value does not have to be a real email address. Both are saved with every version,
+and with GitHub they also go online:
 
 ```sh
 git config --global user.name "My Name"
@@ -843,39 +837,6 @@ git config --global user.email "my-computer"
 
 They show no message when they work.
 
-*If the task has already stopped:*
-
-1. Type the two lines above.
-2. Release the files that the stopped step left half-saved. Nothing is deleted. On macOS and Linux:
-
-```sh
-git -C ~/Orchestrator/instances/my-first-project/worktrees/T01/repo reset
-```
-
-   On Windows:
-
-```sh
-git -C C:\Orchestrator\instances\my-first-project\worktrees\T01\repo reset
-```
-
-   Replace `T01` with the task named in the question, and the part before `worktrees` with the
-   folder that `ork status` shows after your project's name (put the whole path in quotes if it
-   contains spaces).
-3. Answer the question, with its own number:
-
-```sh
-ork answer Q-001 "Try again"
-```
-
-The task continues by itself, and after the review it asks for your approval as in section 8.
-
-If you answered before doing point 2, a new question appears (its text is in Italian; it means that
-there are still half-saved files). Do point 2, then answer the new question in the same way:
-
-```text
-   Ripresa non sicura dopo la risposta: Index non pulito
-```
-
 **The AI assistant is not installed, or not signed in.** `ork doctor` shows which program is
 missing:
 
@@ -883,11 +844,11 @@ missing:
 ERROR  The AI assistant "codex" needs the program "codex", which was not found.
 ```
 
-Install it and sign in once (section 2, step 4). If it disappears while Orchestrator is working,
+Install it and sign in once (section 2, step 4). If it disappears while Orkestrator is working,
 the task stops with a question about a missing command; fix the assistant, then answer the
 question (for example "Try again").
 
-**Subscription limit reached.** AI subscriptions have usage limits. Orchestrator waits and tries
+**Subscription limit reached.** AI subscriptions have usage limits. Orkestrator waits and tries
 again by itself; you do not need to do anything:
 
 ```text
@@ -905,13 +866,17 @@ The activity says:
 
 ```text
 2026-12-23 00:21:22 +01:00  WARN      A previous session ended unexpectedly.
-2026-12-23 00:21:22 +01:00  INFO      Orchestrator started.
+2026-12-23 00:21:22 +01:00  INFO      Orkestrator started.
 ```
 
 and the interrupted work continues from where it was.
 
 **No log window opens.** Type `ork log` in a terminal window (the message after `ork start` shows
 the exact command).
+
+**A new version of Orkestrator.** Orkestrator installs its new versions by itself, between two pieces of work,
+if you said yes when you created the project. To look for one now, type `ork update`. To see or change this choice,
+type `ork settings`.
 
 **"No project is selected."** Create one with `ork new-project`, or menu choice 8.
 
@@ -925,8 +890,8 @@ ork help
 ```
 
 ```text
-Orchestrator commands:
-  (ork is the short name of orchestrator: type either one, they work the same)
+Orkestrator commands:
+  (ork is the short name of orkestrator: type either one, they work the same)
   ork start           Start working in the background and open the activity window
                       (--no-log-window: do not open the window)
   ork stop            Stop after the current work (--now: stop immediately, work is kept)
@@ -956,7 +921,7 @@ GitHub they are also stored online.
 - Use invented examples instead of real names, dates of birth, addresses, phone numbers, emails
   or ID numbers.
 - Keep real data in another folder, outside the project folder.
-- If real data ended up in the project folder, stop Orchestrator (`ork stop`) and remove it before
+- If real data ended up in the project folder, stop Orkestrator (`ork stop`) and remove it before
   starting again. Data that was already processed may remain in the saved history, in the online
   repository and with the AI service.
 
@@ -965,7 +930,7 @@ GitHub they are also stored online.
 
 - **Terminal window:** a window where you type commands.
 - **Command:** a line you type and confirm with Enter, for example `ork status`.
-- **Project:** the program you are building, with its settings in Orchestrator.
+- **Project:** the program you are building, with its settings in Orkestrator.
 - **Project folder:** the folder with the latest approved version of your program, as normal files.
 - **Task:** one piece of work, described in plain words.
 - **Plan:** the list of tasks.
@@ -973,20 +938,8 @@ GitHub they are also stored online.
 - **Coder / reviewer:** the assistant that writes the code / the one that checks it.
 - **Automatic check:** a test run on every change before the review.
 - **Approval:** your permission, asked according to the autonomy level.
-- **Autonomy:** how often Orchestrator asks you (`autonomous`, `balanced`, `supervised`).
+- **Autonomy:** how often Orkestrator asks you (`autonomous`, `balanced`, `supervised`).
 - **GitHub / repository:** an online service / your project's online space there.
-- **git:** the tool Orchestrator uses inside to keep every version. You do not need to learn it; at most
+- **git:** the tool Orkestrator uses inside to keep every version. You do not need to learn it; at most
   you tell it a name once (section 10).
 - **PATH (command list):** the list of folders where the computer looks for commands such as `ork`.
-
-<!-- section: coming -->
-## 13. Coming in this release
-
-These features are being finished for this release. This guide will explain them when they are
-ready:
-
-- `--resume` and the history of past work;
-- more projects at the same time;
-- automatic updates;
-- `ork progress` and `ork report`;
-- changing the AI assistants and the subscription limit thresholds.

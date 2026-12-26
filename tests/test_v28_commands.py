@@ -184,7 +184,7 @@ class OtherProjects(Case):
             self.assertEqual(self.ork(command), 0)
             self.assertIn('Still running: "The first"', self.text)
             self.assertIn(f'ork stop --instance "{folder}"', self.text)
-        self.assertNotIn('Orchestrator is not running.', self.text)
+        self.assertNotIn('Orkestrator is not running.', self.text)
 
     def test_the_default_project_kept_elsewhere_is_found(self):
         folder, _ = self.other_project()
@@ -203,7 +203,7 @@ class OtherProjects(Case):
         folder, _ = self.other_project(running=False)
         before = sorted(p.name for p in folder.iterdir())
         self.assertEqual(self.ork('stop'), 0)
-        self.assertIn('Orchestrator is not running.', self.text)
+        self.assertIn('Orkestrator is not running.', self.text)
         self.assertEqual(sorted(p.name for p in folder.iterdir()), before)
 
     def test_status_stays_short(self):
@@ -251,7 +251,7 @@ class Menu(Case):
         del project['repositories']['app']['url']       # filled in by the storage mode
         (self.instance / 'project.json').write_text(json.dumps(project), encoding='utf-8')
         self.assertEqual(self.ork('menu', stdin=Keys('7', '', '0')), 0)
-        self.assertIn(f"Orchestrator's files for this project: {self.instance}", self.text)
+        self.assertIn(f"Orkestrator's files for this project: {self.instance}", self.text)
         self.assertIn(f'Project folder (your program): {program}', self.text)
         self.assertIn('Where the project is kept: this computer', self.text)
         self.ork('doctor')
@@ -273,7 +273,7 @@ class Menu(Case):
 
 class LastError(Case):
     """V4UX-12."""
-    START = '2026-03-01 10:00:00 +00:00  INFO      Orchestrator started.'
+    START = '2026-03-01 10:00:00 +00:00  INFO      Orkestrator started.'
     ERROR = '2026-03-01 10:00:01 +00:00  ERROR     This step failed.'
 
     def last(self, *lines):
@@ -287,7 +287,7 @@ class LastError(Case):
         self.assertEqual(self.last(self.START, self.ERROR), 'Last error: ' + self.ERROR)
         self.assertEqual(self.last(self.ERROR), 'Last error: ' + self.ERROR)
         # A title that only looks like a start does not hide the error.
-        fake = '2026-03-01 10:00:02 +00:00  INFO      Task T1 "Orchestrator started." - Work started.'
+        fake = '2026-03-01 10:00:02 +00:00  INFO      Task T1 "Orkestrator started." - Work started.'
         self.assertEqual(self.last(self.START, self.ERROR, fake), 'Last error: ' + self.ERROR)
 
     def test_the_engine_line_is_the_one_that_is_searched(self):
@@ -317,7 +317,7 @@ class ActivityPhrases(unittest.TestCase):
     def test_a_stop_is_not_told_twice(self):
         first = describe({'event': 'status', 'data': {'status': 'STOPPED'}})[1]
         second = describe({'event': 'stopped'})[1]
-        self.assertEqual(second, 'Orchestrator stopped.')
+        self.assertEqual(second, 'Orkestrator stopped.')
         self.assertNotIn('stopped', first)
 
     def test_a_failed_step_says_why(self):

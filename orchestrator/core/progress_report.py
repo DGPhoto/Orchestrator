@@ -718,7 +718,7 @@ def render_terminal(model, color=None, stream=None, env=None):
             out.append('')
         out.append(paint(f"Project: {p['project']}", None) + (f"  (report of {p['generated']})" if p.get('generated') else ''))
         e = p['engine']
-        out.append(paint(f"Orchestrator: {e['text'].lower()}, {e['reason']}", e.get('level')))
+        out.append(paint(f"Orkestrator: {e['text'].lower()}, {e['reason']}", e.get('level')))
         g = p['progress']
         out.append(f"Plan: {g['done']} of {g['total']} tasks done ({g['percent']}%)"
                    f" · {g['in_progress']} in progress · {g['waiting_for_you']} waiting for you"
@@ -799,7 +799,7 @@ def render_markdown(model):
         out += [f"{level} Progress: {md(p['project'])}", '']
         e, g = p['engine'], p['progress']
         out += [f"- Report of: {md(p['generated'])}",
-                f"- Orchestrator: **{md(e['text'])}** — {md(e['reason'])}",
+                f"- Orkestrator: **{md(e['text'])}** — {md(e['reason'])}",
                 f"- Plan: **{g['done']} of {g['total']}** tasks done ({g['percent']}%) · {g['in_progress']} in progress · "
                 f"{g['waiting_for_you']} waiting for you · {g['blocked']} blocked · {g['not_started']} not started", '']
         if p['problems']:
@@ -898,7 +898,7 @@ def render_html(model):
         en, g = p['engine'], p['progress']
         out.append(f"<section><{h}>Progress: {e(p['project'])}</{h}>")
         out.append(f"<p class=\"muted\">Report of {e(p['generated'])}</p>")
-        out.append(f"<p class=\"{e(en.get('level'))}\">Orchestrator: <b>{e(en['text'])}</b> — {e(en['reason'])}</p>")
+        out.append(f"<p class=\"{e(en.get('level'))}\">Orkestrator: <b>{e(en['text'])}</b> — {e(en['reason'])}</p>")
         out.append(f"<p>Plan: <b>{g['done']} of {g['total']}</b> tasks done ({g['percent']}%) · {g['in_progress']} in progress · "
                    f"{g['waiting_for_you']} waiting for you · {g['blocked']} blocked · {g['not_started']} not started</p>"
                    f"<div class=\"bar\" role=\"img\" aria-label=\"{g['percent']}% done\"><span style=\"width:{g['percent']}%\"></span></div>")

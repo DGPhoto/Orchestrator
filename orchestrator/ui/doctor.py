@@ -5,12 +5,52 @@ offer to clean them (V43).
 """
 import subprocess
 import tempfile
+from pathlib import Path
 
 from ..core import diskspace
 from ..core.pipeline import SET_IDENTITY
 from ..core.util import stamp
 
+# The command that installs git, by package manager. Same table as LINUX_GIT in install.py (the installed engine
+# does not import the installation program).
+LINUX_GIT = (('apt-get', 'sudo apt-get install git'), ('dnf', 'sudo dnf install git'),
+             ('yum', 'sudo yum install git'), ('zypper', 'sudo zypper install git'),
+             ('pacman', 'sudo pacman -S git'), ('apk', 'sudo apk add git'))
+OLD_NAME = 'Orchestrator'       # name of the product and of its default folder before 4.0 (V40)
 RECENT_SECONDS = 3600           # younger logs can belong to a command that is still running
+
+
+def linux_git_fix(ctx):
+    """How to install git with the package manager of this computer; None if none is known."""
+    command = next((command for manager, command in LINUX_GIT if ctx.which(manager)), None)
+    return f'Install it with: {command}' if command else None
+
+
+def apple_tools_missing(ctx, git):
+    """macOS: without Apple's developer tools ``/usr/bin/git`` exists but only opens an installation window, so
+    it must not be run. A git from elsewhere (for example Homebrew) works without them."""
+    if ctx.platform != 'darwin' or git != '/usr/bin/git':
+        return False
+    try:
+        out = ctx.run(['xcode-select', '-p'], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False                                    # not known: the check of git itself will tell
+    return out.returncode != 0
+
+
+def folder_checks(ctx):
+    """Yield (level, message, fix) about an installation in the default folder used before 4.0 (V40). It keeps
+    working where it is: nothing is moved."""
+    from . import updates
+    if ctx.engine.name == OLD_NAME and updates.installed(ctx.engine):
+        yield 'OK', (f'Orkestrator is installed in a folder with its earlier name ({ctx.engine}). It keeps working '
+                     'there: nothing has to be moved.'), None
+        return
+    old = Path((ctx.env.get('SystemDrive') or 'C:') + '\\' + OLD_NAME) if ctx.platform == 'win32' \
+        else ctx.home / OLD_NAME
+    if old != ctx.engine and updates.installed(old):
+        yield 'OK', (f'An earlier installation is also in {old}. It keeps working, with its projects: nothing has to '
+                     'be moved.'), None
 
 
 def git_knows_person(ctx, git):
@@ -32,7 +72,7 @@ def identity_checks(ctx, git):
     """Yield (level, message, fix) when git does not know who writes the versions."""
     if not git_knows_person(ctx, git):
         yield 'WARN', ('git does not know your name and email address. Until you set them, the saved versions of your '
-                       'projects are signed "Orchestrator".'), \
+                       'projects are signed "Orkestrator".'), \
             ('To use your own name, type these two commands (any name; the second value does not have to be a real '
              'address): ' + '   and   '.join(SET_IDENTITY))
 

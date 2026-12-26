@@ -56,7 +56,7 @@ class SlowActivity(unittest.TestCase):
         self.gate.set()
         self.assertTrue(self.log.flush())
         self.assertEqual([line.split('  ', 2)[2].strip() for line in self.activity()],
-                         ['Orchestrator started.', 'Orchestrator stopped.', 'Work resumed.'])
+                         ['Orkestrator started.', 'Orkestrator stopped.', 'Work resumed.'])
 
     def test_full_queue_drops_lines_with_one_warning(self):
         errors = io.StringIO()

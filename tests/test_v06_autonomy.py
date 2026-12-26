@@ -240,14 +240,14 @@ class MenuAndCommands(V03Case):
     def test_project_settings_change_the_level(self):
         self.set_level('balanced')
         self.assertEqual(self.ork('menu', stdin=Keys('7', '1', '3', 'y', '0')), 0)
-        self.assertIn('How much Orchestrator asks you: balanced.', self.text)
+        self.assertIn('How much Orkestrator asks you: balanced.', self.text)
         self.assertIn('Saved: "supervised". It applies to the tasks that have not started yet', self.text)
         self.assertEqual(load_config(self.instance).data['autonomy'], 'supervised')
 
     def test_project_settings_without_change(self):
         before = (self.instance / 'project.json').read_bytes()
         self.assertEqual(self.ork('menu', stdin=Keys('7', '', '0')), 0)
-        self.assertIn('How much Orchestrator asks you: not set', self.text)
+        self.assertIn('How much Orkestrator asks you: not set', self.text)
         self.assertEqual(self.ork('menu', stdin=Keys('7', '1', '2', 'n', '0')), 0)
         self.assertEqual((self.instance / 'project.json').read_bytes(), before)
 

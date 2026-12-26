@@ -82,7 +82,7 @@ AGENTS = {
 }
 AGENT_ORDER = ('codex', 'claude')
 PREFERRED = {'coder': 'codex', 'reviewer': 'claude'}
-README = '# {name}\n\nThis project is developed with Orchestrator.\n'
+README = '# {name}\n\nThis project is developed with Orkestrator.\n'
 # Syntax check without writing any file (compileall would leave __pycache__ folders in the project).
 SYNTAX_CHECK = ('import ast, pathlib, sys\n'
                 'bad = 0\n'
@@ -138,7 +138,7 @@ Done when:
 
 Files and folders the developer could change: {{allowed_paths}}.
 Do not change any file, do not commit or push, do not access passwords or keys.
-The developer says the work is: {{agent_status}}. The evidence below was collected by Orchestrator.
+The developer says the work is: {{agent_status}}. The evidence below was collected by Orkestrator.
 Answer with a JSON object {"sha": "...", "verdict": "...", "report": "..."}; verdict is one of: {{verdicts}}.
 
 Previous review:
@@ -153,20 +153,21 @@ Evidence:
 
 def add_options(sp):
     sp.add_argument('--name', help='project name; with it the wizard asks nothing')
-    sp.add_argument('--storage', choices=('github', 'gdrive', 'local'))
+    sp.add_argument('--storage', choices=('github', 'gdrive', 'local'),
+                    help='where the project is kept: GitHub, a Google Drive folder or a folder of this computer')
     sp.add_argument('--project-dir', metavar='FOLDER',
                     help='project folder (gdrive/local); with github: files for the first version')
-    sp.add_argument('--github-url', metavar='URL')
+    sp.add_argument('--github-url', metavar='URL', help='address of the GitHub repository')
     sp.add_argument('--create-github-repo', action='store_true', help='create the repository with gh')
     sp.add_argument('--public', action='store_true', help='with --create-github-repo: public instead of private')
-    sp.add_argument('--coder', choices=AGENT_ORDER)
-    sp.add_argument('--reviewer', choices=AGENT_ORDER)
-    sp.add_argument('--coders', type=int, metavar='N')
-    sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS)
+    sp.add_argument('--coder', choices=AGENT_ORDER, help='AI assistant that writes the code')
+    sp.add_argument('--reviewer', choices=AGENT_ORDER, help='AI assistant that checks the code')
+    sp.add_argument('--coders', type=int, metavar='N', help='how many tasks can be written at the same time')
+    sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS, help='how often your permission is asked')
     sp.add_argument('--validation', metavar='COMMAND', help='command run on every change')
-    sp.add_argument('--auto-update', choices=('on', 'off'), help='let Orchestrator install its new versions by itself')
+    sp.add_argument('--auto-update', choices=('on', 'off'), help='let Orkestrator install its new versions by itself')
     sp.add_argument('--update-channel', choices=updates.CHANNELS, help='versions to install by itself')
-    sp.add_argument('--instance-dir', metavar='FOLDER', help='where Orchestrator keeps this project')
+    sp.add_argument('--instance-dir', metavar='FOLDER', help='where Orkestrator keeps this project')
     sp.add_argument('--yes', action='store_true', help='confirm folder creation and replacements')
     sp.add_argument('--publish-files', action='store_true',
                     help='confirm that the files of --project-dir are put in the online repository')
@@ -313,7 +314,7 @@ def check_repository(ctx, git, url):
         return None, remote_problem(_output(result))
     refs = read_refs(result.stdout)
     if refs is None:
-        return None, Problem('The repository answered in a way Orchestrator does not understand, so it was not '
+        return None, Problem('The repository answered in a way Orkestrator does not understand, so it was not '
                              'changed. Use an empty repository, or one with a branch.')
     heads, others, symref = refs
     if not heads and others:
@@ -354,7 +355,7 @@ def gh_login(ctx, gh):
 
 
 def gh_link(ctx, gh):
-    """Let git use the sign-in of the GitHub tool: Orchestrator works in the background and cannot ask."""
+    """Let git use the sign-in of the GitHub tool: Orkestrator works in the background and cannot ask."""
     result = _run(ctx, [gh, 'auth', 'setup-git', '--hostname', 'github.com'], 60)
     return result is not None and result.returncode == 0
 
@@ -736,7 +737,7 @@ class Wizard:
         ctx = self.ctx
         agents = detect_agents(ctx)
         if not agents:
-            self.say('No AI assistant was found on this computer. Orchestrator needs at least one to write '
+            self.say('No AI assistant was found on this computer. Orkestrator needs at least one to write '
                      'and check the code.', 'WARN')
             for cli in AGENT_ORDER:
                 info = AGENTS[cli]
@@ -808,11 +809,11 @@ class Wizard:
             self.seen = project_files.observe(instance)
             return instance
         if kind == 'other':
-            # Only an Orchestrator project is ever replaced: other files are never moved.
-            message = (f'The folder {instance} already has other files and is not an Orchestrator project. '
+            # Only an Orkestrator project is ever replaced: other files are never moved.
+            message = (f'The folder {instance} already has other files and is not an Orkestrator project. '
                        if not foreign else
-                       f'The folder {instance} already has other files that are not part of an Orchestrator project '
-                       f'({", ".join(shown_names(foreign, 5))}), so it is not an Orchestrator project that can be '
+                       f'The folder {instance} already has other files that are not part of an Orkestrator project '
+                       f'({", ".join(shown_names(foreign, 5))}), so it is not an Orkestrator project that can be '
                        'replaced. ') + 'Choose an empty folder or another name.'
             if self.scripted or fixed:
                 raise Stop(message + ' Nothing was created.', 1)
@@ -869,7 +870,7 @@ class Wizard:
                                            else 'local')
         else:
             self.explain(2, 'Where your project is kept',
-                         'Orchestrator keeps every approved version of your program there.')
+                         'Orkestrator keeps every approved version of your program there.')
             mode = self.choose('Where should the project be kept?', choices, 'github')
         self.answers['storage'] = mode
         if mode == 'github':
@@ -922,7 +923,7 @@ class Wizard:
         """(real folder, problem, exit code) for a folder with the person's project files. The folder
         is followed on the disk part by part; a link on the way is refused, never followed (V39)."""
         if inside(folder, instance):
-            return folder, 'The project folder cannot be inside the folder where Orchestrator keeps its own files.', 2
+            return folder, 'The project folder cannot be inside the folder where Orkestrator keeps its own files.', 2
         reserved = project_files.reserved_place(folder, self.ctx, self.drives)
         if reserved:
             return folder, reserved + ' Use a folder that holds only this project.', 2
@@ -931,7 +932,7 @@ class Wizard:
         except LinkFound as ex:
             return folder, ex.message(), 1
         if inside(instance, folder):
-            return folder, f'{folder} contains the folder where Orchestrator keeps its own files.', 2
+            return folder, f'{folder} contains the folder where Orkestrator keeps its own files.', 2
         return folder, project_files.folder_problem(folder), 2
 
     def place_problem(self, folder, instance):
@@ -941,7 +942,7 @@ class Wizard:
     def git(self):
         git = self.ctx.which('git')
         if not git:
-            raise Stop('git is missing. Orchestrator uses it to keep the versions of your project. '
+            raise Stop('git is missing. Orkestrator uses it to keep the versions of your project. '
                        + GIT_FIX.get(self.ctx.platform, GIT_FIX_DEFAULT) + ', then run this again.', 1)
         return git
 
@@ -997,7 +998,7 @@ class Wizard:
         gh = self.ctx.which('gh')
         if not gh:
             install = gh_install(self.ctx)
-            self.say('Orchestrator needs to be signed in to GitHub on this computer. The easiest way is the free '
+            self.say('Orkestrator needs to be signed in to GitHub on this computer. The easiest way is the free '
                      'GitHub tool (gh), which was not found here:', 'WARN')
             self.say(f'  1. Install it: {install + "  (or from " + GH_PAGE + ")" if install else GH_PAGE}')
             self.say('  2. Open a new terminal window and sign in: gh auth login --web')
@@ -1005,7 +1006,7 @@ class Wizard:
             self.say('You can also go on now, or keep the project on this computer and move to GitHub later.')
             return False
         self.say('The GitHub tool (gh) is on this computer, but it is not signed in.', 'WARN')
-        if not self.yes_no('Sign in to GitHub now? Your browser opens and shows you what to do; Orchestrator then '
+        if not self.yes_no('Sign in to GitHub now? Your browser opens and shows you what to do; Orkestrator then '
                            'uses this sign-in to save your project.', default=True):
             return False
         if gh_login(self.ctx, gh):
@@ -1074,7 +1075,7 @@ class Wizard:
         _, problem = check_repository(self.ctx, self.git(), url)
         if getattr(problem, 'kind', None) in ('denied', 'unsure', 'missing'):
             # gh is signed in but git does not use that sign-in: the first version could not be saved.
-            self.say('Letting Orchestrator use your GitHub sign-in to save this project...')
+            self.say('Letting Orkestrator use your GitHub sign-in to save this project...')
             gh_link(self.ctx, new['gh'])
 
     def repository_text(self):
@@ -1086,7 +1087,7 @@ class Wizard:
         self.say('Create the repository on the GitHub page. Fill it in like this:')
         self.say(f'  - Repository name: {name}')
         self.say('  - Choose "Private"')
-        self.say('  - Do NOT add a README, a .gitignore or a license (Orchestrator adds the first version)')
+        self.say('  - Do NOT add a README, a .gitignore or a license (Orkestrator adds the first version)')
         self.say('  - Press "Create repository", then copy the address shown on the next page')
         if self.ctx.open_url(GITHUB_NEW):
             self.say(f'The page {GITHUB_NEW} was opened in your browser.')
@@ -1126,7 +1127,7 @@ class Wizard:
         if problem:
             self.say(problem, 'ERROR')
             return None
-        self.say('The repository can be used.' + (' It is empty: Orchestrator will put a first version in it.'
+        self.say('The repository can be used.' + (' It is empty: Orkestrator will put a first version in it.'
                                                   if info['empty'] else ''), 'OK')
         return info
 
@@ -1170,7 +1171,7 @@ class Wizard:
         if self.scripted:
             text = self.opt('project_dir') or ''
         else:
-            self.say('The repository is empty. Orchestrator puts a first version in it so it can start working.')
+            self.say('The repository is empty. Orkestrator puts a first version in it so it can start working.')
             text = None
         while True:
             if text is None:
@@ -1277,9 +1278,9 @@ class Wizard:
         if self.scripted:
             level = self.opt('autonomy') or DEFAULT_AUTONOMY
         else:
-            self.explain(5, 'How much Orchestrator asks you', 'Choose how often it stops to ask your permission. '
+            self.explain(5, 'How much Orkestrator asks you', 'Choose how often it stops to ask your permission. '
                                                                'You can change this later in Project settings.')
-            level = self.choose('How much should Orchestrator ask you before going ahead?',
+            level = self.choose('How much should Orkestrator ask you before going ahead?',
                                 [(lvl, f'{lvl}: {AUTONOMY_TEXT[lvl]}') for lvl in AUTONOMY_LEVELS], DEFAULT_AUTONOMY)
         self.answers['autonomy'] = level
 
@@ -1294,7 +1295,7 @@ class Wizard:
                 if not command:
                     raise Stop('--validation: write the command to run, for example "python -m pytest".', 2)
         else:
-            self.explain(6, 'Automatic check', 'Orchestrator runs it on every change before it is reviewed.')
+            self.explain(6, 'Automatic check', 'Orkestrator runs it on every change before it is reviewed.')
             if name == CHECK_NAME:
                 self.say('   No tests were found in this project. The suggested check only looks for typing mistakes in '
                          'Python files: it does not tell you that the program works, and it always passes when there '
@@ -1359,7 +1360,7 @@ class Wizard:
         return command if command and command[0].strip() else []
 
     # summary and creation
-    # Orchestrator itself: asked once for the whole installation, not for each project (V11)
+    # Orkestrator itself: asked once for the whole installation, not for each project (V11)
     def step_updates(self):
         auto, channel = self.opt('auto_update'), self.opt('update_channel')
         if auto or channel:
@@ -1369,7 +1370,7 @@ class Wizard:
         if self.scripted or policy is None or policy.chosen:
             return
         self.say('')
-        self.say('Updates of Orchestrator', 'INFO')
+        self.say('Updates of Orkestrator', 'INFO')
         self.say('   A new version is installed only when no work is in progress, and removed if it does not work. '
                  'You can change this later in Project settings.')
         self.updates = updates.ask_updates(self.io, updates.choice_of(policy))
@@ -1383,9 +1384,9 @@ class Wizard:
                     self.say(updates.NOT_INSTALLED, 'WARN')
             elif self.updates:
                 policy = updates.change_settings(engine, auto=self.updates[0], channel=self.updates[1], asked=True)
-                self.say('Automatic updates of Orchestrator: ' + updates.policy_text(policy))
+                self.say('Automatic updates of Orkestrator: ' + updates.policy_text(policy))
         except OSError as ex:
-            self.say(f'The choice about the updates of Orchestrator could not be saved: {plain_error(ex)}. '
+            self.say(f'The choice about the updates of Orkestrator could not be saved: {plain_error(ex)}. '
                      'Set it with: ork settings', 'WARN')
 
     def summary(self):
@@ -1404,7 +1405,7 @@ class Wizard:
         self.say(f"  Coders at the same time: {ans['coders']}")
         self.say(f"  How much it asks you: {ans['autonomy']}, {AUTONOMY_TEXT[ans['autonomy']]}")
         self.say(f"  Automatic check: {ans['check_text'][:100]}")
-        self.say(f"  Orchestrator's files for this project: {ans['instance']}")
+        self.say(f"  Orkestrator's files for this project: {ans['instance']}")
         if self.replace:
             self.say('  The project that is there now is moved, as a whole, to a backup folder.', 'WARN')
         if not self.agree_to_publish():
@@ -1567,7 +1568,7 @@ class Wizard:
         except home.UnknownSettings:
             default = False  # never replaced: it may hold settings this version does not know (V39, X08)
             self.say(f'The project was created, but it was not made your default project: the settings file '
-                     f'{self.ctx.settings} could not be read as Orchestrator settings, so it was left exactly as it '
+                     f'{self.ctx.settings} could not be read as Orkestrator settings, so it was left exactly as it '
                      f"is. Use the project with: ork --instance \"{ans['instance']}\"", 'WARN')
         except OSError as ex:
             default = False
@@ -1578,7 +1579,7 @@ class Wizard:
                  'OK')
         self.save_updates()
         if ans['storage'] != 'github' and not self.ctx.which('git'):
-            self.say('git is missing: Orchestrator needs it to keep the versions. '
+            self.say('git is missing: Orkestrator needs it to keep the versions. '
                      + GIT_FIX.get(self.ctx.platform, GIT_FIX_DEFAULT), 'WARN')
         try:
             self.running_before(others)

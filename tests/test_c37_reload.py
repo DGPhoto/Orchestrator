@@ -111,5 +111,5 @@ class ReloadTests(Env):
                 svc.tick()
                 self.assertIs(svc.config, original)
                 message = self.events('config_reload_rejected')[-1]['message']
-                self.assertIn('non consentita', message)
+                self.assertIn('not possible while running', message)
                 self.assertIn(field, message)

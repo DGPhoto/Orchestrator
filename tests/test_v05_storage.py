@@ -22,7 +22,7 @@ from orchestrator.core.util import read_json, write_json
 from orchestrator.ui.activity import describe
 
 ACCENTED = 'docs/Relazione finale àèìòù.txt'
-SPACED = 'cartella con spazi/nota del medico.txt'
+SPACED = 'cartella con spazi/nota del lettore.txt'
 DEEP = '/'.join(['livello molto profondo ' + str(i) * 20 for i in range(6)]) + '/file finale.txt'
 
 
@@ -42,7 +42,7 @@ class StorageEnv(Env):
         write_json(self.instance / 'project.json', self.project())
 
     def project_folder(self):
-        return self.root / 'Progetto Clinica àè'
+        return self.root / 'Progetto Libreria àè'
 
     def seed_folder(self):
         for rel, text in {'base.txt': 'base\n', 'src/keep.txt': 'keep\n', ACCENTED: 'relazione\n',
@@ -400,7 +400,7 @@ class GoogleDriveMode(StorageEnv):
 
     def project_folder(self):
         self.drive = self.root / 'G' / 'My Drive'
-        return self.drive / 'Progetto Clinica àè'
+        return self.drive / 'Progetto Libreria àè'
 
     def storage_cfg(self):
         return {'mode': 'gdrive', 'project_dir': str(self.pdir), 'scan_seconds': 0, 'backup_keep': 5}
@@ -496,7 +496,7 @@ class Detection(unittest.TestCase):
             self.assertTrue(storage_mod.is_excluded(rel), rel)
         for rel in ('src/env.py', 'docs/àè.txt', 'a b/c.txt'):
             self.assertFalse(storage_mod.is_excluded(rel), rel)
-        self.assertEqual(storage_mod.folder_name('Clinic: notes/2026?', 'x'), 'Clinic_ notes_2026_')
+        self.assertEqual(storage_mod.folder_name('Library: notes/2026?', 'x'), 'Library_ notes_2026_')
 
 
 class GithubAndCompat(Env):

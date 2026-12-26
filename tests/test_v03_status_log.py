@@ -18,7 +18,7 @@ class TTY(io.StringIO):
         return True
 
 
-LINES = ['2026-12-21 08:00:00 +00:00  INFO      Orchestrator started.',
+LINES = ['2026-12-21 08:00:00 +00:00  INFO      Orkestrator started.',
          '2026-12-21 08:24:00 +00:00  WARN      Task T03 — Checks failed.',
          '2026-12-21 09:00:00 +00:00  ERROR     Task T03 — This step failed.',
          '2026-12-21 09:05:00 +00:00  QUESTION  Task T03 — Work is on hold. Answer with: ork answer Q-007',
@@ -48,7 +48,7 @@ class Status(V03Case):
         self.assertEqual(self.ork('status'), 0)
         lines = self.out.getvalue().splitlines()
         self.assertLessEqual(len(lines), 8)
-        self.assertEqual(lines[0], 'Orchestrator: running')
+        self.assertEqual(lines[0], 'Orkestrator: running')
         self.assertIn('Project: Demo', lines[1])
         self.assertIn('Tasks: 2 done, 1 in progress, 1 blocked, 1 waiting', self.text)
         self.assertIn('Questions: 1 waiting for your answer. See them with: ork questions', self.text)
@@ -59,7 +59,7 @@ class Status(V03Case):
     def test_stopped_and_empty_instance(self):
         self.assertEqual(self.ork('status'), 0)
         self.assertEqual(self.out.getvalue().splitlines(), [
-            'Orchestrator: stopped (start it with: ork start)',
+            'Orkestrator: stopped (start it with: ork start)',
             f'Project: instance ({self.instance})',
             'Tasks: none yet', 'Questions: none', 'AI limits: none reached', 'Last error: none'])
 
@@ -73,7 +73,7 @@ class Status(V03Case):
         with colors_allowed():
             self.assertEqual(self.ork('status', stdout=self.out), 0)
         text = self.out.getvalue()
-        self.assertIn('\033[33mOrchestrator: running, work is paused', text)
+        self.assertIn('\033[33mOrkestrator: running, work is paused', text)
         self.assertIn('\033[31mWork is paused for safety', text)
         self.assertIn('\033[94mQuestions: 1', text)
         self.assertIn('\033[31mLast error', text)
@@ -84,7 +84,7 @@ class Status(V03Case):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('{broken', encoding='utf-8')
         self.assertEqual(self.ork('status'), 0)
-        self.assertIn('Orchestrator: stopped', self.text)
+        self.assertIn('Orkestrator: stopped', self.text)
 
 
 class Log(V03Case):

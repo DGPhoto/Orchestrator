@@ -96,10 +96,10 @@ class Dependencies(Env):
         plan = self.plan()
         plan['tasks'][0]['depends_on'] = ['T2']
         errors, _ = validate_plan(plan)
-        self.assertTrue(any('ciclo' in e for e in errors))
+        self.assertTrue(any('circular dependencies' in e for e in errors))
         plan['tasks'][0]['depends_on'] = ['T9']
         errors, _ = validate_plan(plan)
-        self.assertTrue(any('inesistente' in e for e in errors))
+        self.assertTrue(any('does not exist' in e for e in errors))
 
 
 class Conflicts(Env):
@@ -111,7 +111,7 @@ class Conflicts(Env):
         self.set_scenario({'code': [{'write': {'src/a.txt': 'part'}, 'text': STOP_TEXT}], 'review': [{'verdict': 'APPROVED'}]})
         svc = self.service()
         _, warnings = validate_plan(self.plan(), svc.config)
-        self.assertTrue(any('perimetri sovrapposti' in w for w in warnings))
+        self.assertTrue(any('the same files are allowed to both' in w for w in warnings))
         self.run_ticks(svc, 6)
         self.assertEqual(self.tstate(svc, 'T1')['status'], 'BLOCKED_HUMAN')
         self.assertIsNone(self.tstate(svc, 'T2'))  # mai avviato mentre T1 possiede il perimetro

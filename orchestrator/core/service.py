@@ -231,7 +231,7 @@ class Service:
         hours = self.limits().get('window_hours')
         w = c.setdefault('window', {'start': self.clock.now()})
         if hours and self.clock.now() - w.get('start', 0) >= hours * 3600:
-            self.log.info('BUDGET', 'Nuova finestra di budget: contatori della finestra azzerati (i cumulativi restano)', event='budget_window')
+            self.log.info('BUDGET', 'New budget period: its counters start from zero (the totals are kept)', event='budget_window')
             w.clear()
             w['start'] = self.clock.now()
         return w
@@ -275,7 +275,7 @@ class Service:
                     continue
                 pending.append(key)
                 if key not in announced:
-                    self.log.warn('GOVERNANCE', f"{task['id']}: approvazione {ap['id']} ({stage}) in attesa",
+                    self.log.warn('GOVERNANCE', f"{task['id']}: approval {ap['id']} ({stage}) is waiting",
                                   task=task['id'], event='blocked', title=task.get('title') or '',
                                   approval=ap['id'], stage=stage)
         if pending or 'approvals_announced' in self.svc:
@@ -305,25 +305,25 @@ class Service:
         new_plan = json.loads(j['text'])
         meta = self.svc.get('plan') or {'rev': 0, 'sha': None}
         if j['new_rev'] != j['old_rev'] + 1 or (meta.get('rev'), meta.get('sha')) not in ((j['old_rev'], j['old_sha']), (j['new_rev'], j['new_sha'])):
-            raise OrchestratorError('Revisione del journal del piano incoerente')
+            raise OrchestratorError('The record of the plan has an inconsistent revision')
         errors, _ = validate_plan(new_plan, self.config)
         if errors:
-            raise OrchestratorError('Piano nel journal non valido: ' + '; '.join(errors))
+            raise OrchestratorError('The recorded plan is not valid: ' + '; '.join(errors))
         if j['old_rev']:
             old = self.store.get(f"plan/revisions/{j['old_rev']:04d}.json", None)
             if not old or old.get('new_sha') != j['old_sha'] or plan_hash(old.get('plan')) != j['old_sha']:
-                raise OrchestratorError('Revisione precedente del journal incoerente')
+                raise OrchestratorError('The record of the plan has an inconsistent earlier revision')
             previous = old['plan']
         else:
             previous = None
         if delta(previous, new_plan) != j['delta']:
-            raise OrchestratorError('Delta del journal incoerente')
+            raise OrchestratorError('The record of the plan lists the wrong changes')
         if plan_hash(new_plan) != j['new_sha']:
-            raise OrchestratorError('Journal del piano incoerente: hash diverso')
+            raise OrchestratorError('The record of the plan does not match the plan')
         cur = self.store.get('plan/current.json', None)
         cur_sha = plan_hash(cur) if cur else None
         if cur_sha not in (j['old_sha'], j['new_sha']):
-            raise OrchestratorError('Piano installato diverso da quello atteso dal journal')
+            raise OrchestratorError('The installed plan is not the one expected by the record')
         write_json(self.store.state_dir / 'plan' / 'revisions' / f"{j['new_rev']:04d}.json",
                    {k: v for k, v in j.items() if k != 'text'} | {'plan': new_plan})
         if cur_sha != j['new_sha']:
@@ -335,7 +335,7 @@ class Service:
             t = self.store.task(tid)
             if t and t.get('started') and t.get('status') != DONE:
                 if t.get('integration_journal'):
-                    raise OrchestratorError(f'{tid}: journal di integrazione da riconciliare prima di modificare il mandato')
+                    raise OrchestratorError(f'{tid}: an interrupted merge must be completed before the task can change')
                 t.update(verdict=None, last_review=None, validation=[], validation_ok=False,
                          gate_mandate=None, validation_mandate=None, agent_status=None,
                          step=STEP_DEVELOP, mandate_changed=True, feedback='Mandato modificato: rivalutare il lavoro esistente secondo i nuovi requisiti.')
@@ -352,8 +352,8 @@ class Service:
         self.save_svc()
         (self.store.state_dir / 'plan' / 'journal.json').unlink(missing_ok=True)
         d = j['delta']
-        self.log.info('PLAN', f"Piano rev. {j['new_rev']} installato da {j['by']} ({(j['old_sha'] or '-')[:12]} -> {j['new_sha'][:12]}); "
-                      f"nuovi {d['added']}, modificati {list(d['changed'])}, rimossi {d['removed']}. Motivo: {j['reason'][:200]}",
+        self.log.info('PLAN', f"Plan revision {j['new_rev']} installed by {j['by']} ({(j['old_sha'] or '-')[:12]} -> {j['new_sha'][:12]}); "
+                      f"new {d['added']}, changed {list(d['changed'])}, removed {d['removed']}. Reason: {j['reason'][:200]}",
                       event='plan_installed', delta=d, old_sha=j['old_sha'], new_sha=j['new_sha'])
         self._last_report = 0.0
 
@@ -370,28 +370,28 @@ class Service:
                     n = tasks_by_id(new_plan)[tid]
                     for f in ('repository', 'integration_branch', 'development_branch'):
                         if old[tid].get(f) != n.get(f):
-                            errors.append(f'{tid} è avviato: {f} non può cambiare')
+                            errors.append(f'{tid} has started: {f} cannot change')
                     removed = set(old[tid].get('allowed_paths', [])) - set(n.get('allowed_paths', []))
                     if removed and s.get('status') != DONE:
-                        errors.append(f"{tid} è avviato: il perimetro può solo estendersi (rimossi {sorted(removed)}): il lavoro parziale verrebbe scartato")
+                        errors.append(f"{tid} has started: its allowed paths can only grow (removed {sorted(removed)}), or partial work would be discarded")
             for tid, fields in delta(self.plan, new_plan)['changed'].items():
                 if set(fields) - {'priority', 'status', 'stream'} and (self.store.task(tid) or {}).get('integration_journal'):
-                    errors.append(f'{tid}: journal di integrazione da riconciliare prima di modificare il mandato')
+                    errors.append(f'{tid}: an interrupted merge must be completed before the task can change')
         return errors, warnings
 
     def verify_installed_plan(self):
         meta = self.svc.get('plan')
         disk = self.store.get('plan/current.json', None)
         if not meta or not isinstance(meta.get('rev'), int) or meta['rev'] < 1 or disk is None:
-            raise StartupRefused('Metadati del piano installato mancanti o invalidi')
+            raise StartupRefused('The data of the installed plan is missing or not valid')
         rev = self.store.get(f"plan/revisions/{meta['rev']:04d}.json", None)
         if (self.store.service().get('plan') != meta or plan_hash(disk) != meta.get('sha') or plan_hash(self.plan) != meta.get('sha')
                 or not rev or rev.get('new_rev') != meta['rev'] or rev.get('new_sha') != meta['sha']
                 or plan_hash(rev.get('plan')) != meta['sha']):
-            raise StartupRefused('Hash o revisione del piano installato incoerente')
+            raise StartupRefused('The installed plan does not match its recorded revision')
         errors, _ = validate_plan(disk, self.config)
         if errors:
-            raise StartupRefused('Piano installato non valido: ' + '; '.join(errors))
+            raise StartupRefused('The installed plan is not valid: ' + '; '.join(errors))
 
     # ------------------------------------------------------------------ avvio e recupero
     def acquire(self):
@@ -404,12 +404,12 @@ class Service:
         Impostazioni e stato si rileggono con il lock in mano: quelli letti prima possono essere di un
         progetto sostituito nel frattempo (V34)."""
         if not self._plock.try_acquire():
-            raise InstanceBusy('Istanza già in esecuzione (lock del sistema operativo occupato)')
+            raise InstanceBusy('This project is already running (its lock is in use)')
         try:
             self._load()
         except (ConfigError, ValueError, TypeError, KeyError) as ex:
             self._plock.release()
-            raise StartupRefused(f'Configurazione o stato non leggibile: {ex}') from ex
+            raise StartupRefused(f'Settings or saved state not readable: {ex}') from ex
         except BaseException:
             self._plock.release()
             raise
@@ -419,7 +419,7 @@ class Service:
                 info = json.loads(lock.read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 info = {}
-            self.log.warn('ORCHESTRATOR', f"Lock residuo di una sessione terminata (pid {info.get('pid')}): sostituito", event='stale_lock')
+            self.log.warn('ORCHESTRATOR', f"Lock left by an ended session (pid {info.get('pid')}): replaced", event='stale_lock')
         write_json(lock, {'pid': os.getpid(), 'started': iso(self.clock.now())})
 
     def release(self):
@@ -430,7 +430,7 @@ class Service:
     def recover(self):
         j = self.store.get('plan/journal.json', None)
         if j:
-            self.log.warn('PLAN', 'Installazione del piano interrotta: completamento dal journal', event='plan_recover')
+            self.log.warn('PLAN', 'Interrupted plan installation: completed from its record', event='plan_recover')
             self._complete_plan_journal(j)
         if self.questions.upgraded:
             self.questions.save()  # V29: open questions of an earlier version, now in plain English
@@ -446,7 +446,7 @@ class Service:
                 if not t['job'].get('process_registry'):
                     pid = read_json(pidf, {}).get('pid') if pidf.exists() else t['job'].get('pid')
                 if pid and pid_alive(pid):
-                    self.block(t, 'technical', f"Processo dell'agente ancora attivo (pid {pid}) da una sessione interrotta: verificarlo",
+                    self.block(t, 'technical', f"A process of the agent (pid {pid}) from an interrupted session is still running",
                                {'topic': 'process_alive'})
                     continue
                 step = t['job'].get('step')
@@ -455,7 +455,7 @@ class Service:
                 if t.get('status') not in (DONE, BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED):
                     t['status'] = READY
                 self.store.save_task(t)
-                self.log.warn('TASK', f'{tid}: passo {step} interrotto da un arresto anomalo; si riprende dal punto sicuro (lavoro parziale conservato)',
+                self.log.warn('TASK', f'{tid}: step {step} interrupted by a sudden end; work goes on from the last safe point (partial work kept)',
                               task=tid, event='recovered')
 
     def refresh_process_holds(self, recover=False):
@@ -474,22 +474,22 @@ class Service:
         for tid, recs in holds.items():
             if not any(q.get('kind') == 'process_recovery' for q in self.questions.open_for(tid)):
                 q, new = self.questions.ask(task=tid, recipient=self.config.route_question('technical'),
-                    kind='process_recovery', topic='process_recovery', problem=f'{tid}: processi precedenti non riconciliati',
+                    kind='process_recovery', topic='process_recovery', problem=f'{tid}: earlier processes may still be running',
                     context='; '.join(r['marker'] + ': ' + r['reason'] for r in recs),
-                    recommendation='Attendere la terminazione o usare processes reconcile; non modificare i file di stato.',
-                    consequences='Il task e le attività in conflitto restano sospesi; ripresa automatica quando il registro è pulito.')
+                    recommendation='Wait until they end; do not change the state files.',
+                    consequences='The task, and those that touch the same files, wait; they go on by themselves when the processes have ended.')
                 if new:
-                    self.log.warn('PROCESS', f'{tid}: attesa riconciliazione ({q["id"]})', task=tid, event='process_hold',
+                    self.log.warn('PROCESS', f'{tid}: waiting for earlier processes to end ({q["id"]})', task=tid, event='process_hold',
                                   question=q['id'])
         for q in self.questions.items(OPEN):
             if q.get('kind') == 'process_recovery' and q.get('task') not in holds:
-                self.questions.withdraw(q['id'], 'Processi riconciliati automaticamente')
+                self.questions.withdraw(q['id'], 'The earlier processes have ended')
         if unknown:
-            self.enter_safe_mode('Processi non riconciliati (proprietario o clone sconosciuto): ' + '; '.join(r['marker'] for r in unknown), cause='processes')
+            self.enter_safe_mode('Earlier processes of an unknown task may still be running: ' + '; '.join(r['marker'] for r in unknown), cause='processes')
         mode = self.svc.get('safe_mode') or {}
         if not unknown and mode.get('cause') == 'processes':
             self.svc['safe_mode'] = None
-            self.log.info('PROCESS', 'Registro riconciliato: modalità protetta terminata', event='safe_mode_cleared')
+            self.log.info('PROCESS', 'The earlier processes have ended: protected mode ended', event='safe_mode_cleared')
         if not unknown and (old - set(holds) or had_unknown):
             self.recover_tasks(None if had_unknown else old - set(holds))
         # Never clear unrelated audit/plan/answer failures as a side effect.
@@ -532,7 +532,7 @@ class Service:
             if self._disk_error(ex):
                 raise  # the journal stays and is completed when there is space
             self.svc['answer_journal_error'] = str(ex) or type(ex).__name__
-            self.enter_safe_mode('Journal risposta da riconciliare: ' + self.svc['answer_journal_error'], cause='answer')
+            self.enter_safe_mode('The record of an answer must be reconciled: ' + self.svc['answer_journal_error'], cause='answer')
             self.save_svc()
 
     def start(self, approve_plan_by=None, recover_only=False, managed_token=None):
@@ -562,7 +562,7 @@ class Service:
             self.save_svc()
             if not managed_token:  # a managed start has just obeyed them; an automatic one was refused above
                 self._discard_carried_out()
-            self.log.info('ORCHESTRATOR', f'Avvio servizio, progetto {self.config.project_id}, pid {os.getpid()}', event='start',
+            self.log.info('ORCHESTRATOR', f'Service started, project {self.config.project_id}, pid {os.getpid()}', event='start',
                           config=self.config.redacted())
             controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
             self.refresh_process_holds(recover=True)
@@ -577,7 +577,7 @@ class Service:
             if self.plan is not None:
                 self.verify_installed_plan()
             elif self.svc.get('plan'):
-                raise StartupRefused('Piano installato mancante: ripristinare lo stato, non reinstallare')
+                raise StartupRefused('The installed plan is missing: restore the state folder, do not install the plan again')
             with process_scope(self.process_registry, '_answer'):
                 self.replay_answer()
             if self.plan is None:
@@ -591,16 +591,16 @@ class Service:
                 for w in warnings:
                     self.log.warn('PLAN', w, event='plan_warning')
                 if errors:
-                    raise StartupRefused('Piano non valido:\n- ' + '\n- '.join(errors))
-                self.install_plan(new, approve_plan_by, 'installazione iniziale')
+                    raise StartupRefused('The plan is not valid:\n- ' + '\n- '.join(errors))
+                self.install_plan(new, approve_plan_by, 'first installation')
             else:
                 self.verify_installed_plan()
-                self.log.info('PLAN', f"Revisione {self.svc['plan']['rev']} verificata ({self.svc['plan']['sha'][:12]})", event='plan_verified')
+                self.log.info('PLAN', f"Revision {self.svc['plan']['rev']} verified ({self.svc['plan']['sha'][:12]})", event='plan_verified')
                 disk = self.instance / 'plan.json'
                 if disk.exists():
                     try:
                         if plan_hash(read_json(disk)) != self.svc['plan']['sha']:
-                            self.log.warn('PLAN', 'plan.json su disco diverso dalla revisione installata: ignorato finché non viene applicato con "plan apply"',
+                            self.log.warn('PLAN', 'plan.json on the disk differs from the installed revision: it is ignored until it is applied with "plan apply"',
                                           event='plan_drift')
                     except (ValueError, OSError):
                         pass
@@ -631,7 +631,7 @@ class Service:
             # An OS/console interrupt is not an authenticated operator STOP.
             # Cancel safely and preserve work; allow the supervisor to recover.
             interrupted = not self.stopping
-            self.log.warn('ORCHESTRATOR', 'Interruzione esterna da tastiera, non STOP autorizzato', event='keyboard_interrupt')
+            self.log.warn('ORCHESTRATOR', 'Interrupted from the keyboard, not by an authorized stop', event='keyboard_interrupt')
         finally:
             self.shutdown()
         return EXIT_CRASH if interrupted else EXIT_STOPPED
@@ -657,7 +657,7 @@ class Service:
             self._settle_stops(saved)
         self.heartbeat()
         self.reports(force=True)
-        self.log.info('ORCHESTRATOR', 'Servizio arrestato', event='stopped')
+        self.log.info('ORCHESTRATOR', 'Service stopped', event='stopped')
         self.log.flush()  # activity.log lines still queued, within a time limit
         self.release()
 
@@ -680,7 +680,7 @@ class Service:
             source = (self.instance / 'project.json').read_bytes()
         except OSError as ex:
             if self._read_error != str(ex):
-                self.log.error('CONFIG', f'project.json illeggibile: {ex}', event='config_reload_rejected')
+                self.log.error('CONFIG', f'project.json not readable: {ex}', event='config_reload_rejected')
             self._read_error = str(ex)
             return True
         self._read_error = None
@@ -696,7 +696,7 @@ class Service:
                 self._checked_source = source
             if self._rejected != (source, str(ex)):
                 self._rejected = (source, str(ex))
-                self.log.error('CONFIG', f'project.json rifiutato: {ex}', event='config_reload_rejected',
+                self.log.error('CONFIG', f'project.json refused: {ex}', event='config_reload_rejected',
                                restart=sorted(getattr(ex, 'restart', ())),
                                summary=getattr(ex, 'summary', 'The new settings have a problem and were not applied. '
                                                'The previous settings remain in use. The reason is in '
@@ -705,7 +705,7 @@ class Service:
         if changes and self.jobs:
             digest = hashlib.sha256(source).hexdigest()
             jobs = [f'{tid} ({job.step})' for tid, job in sorted(self.jobs.items())]
-            message = 'ricarica di project.json in attesa di: ' + ', '.join(jobs)
+            message = 'project.json will be read again after: ' + ', '.join(jobs)
             now = self.clock.now()
             if not previous or previous['digest'] != digest:
                 if not previous:
@@ -716,7 +716,7 @@ class Service:
             if delay and not previous['warned'] and now - previous['since'] >= delay:
                 self.log.warn('CONFIG', message, event='config_reload_warning', digest=digest, jobs=jobs)
                 previous['warned'] = True
-            message = ('AVVISO: ' if previous['warned'] else '') + message
+            message = ('WARNING: ' if previous['warned'] else '') + message
             self._last_report = last_report if previous.get('message') == message else 0.0
             previous.update(jobs=jobs, message=message)
             self.svc['config_reload_pending'] = previous
@@ -731,7 +731,7 @@ class Service:
                 raise
         self._checked_source, self._rejected = source, None
         if changes:
-            self.log.info('CONFIG', 'project.json aggiornato: ' + ', '.join(changes),
+            self.log.info('CONFIG', 'project.json updated: ' + ', '.join(changes),
                           event='config_reloaded', changes=changes)
         return True
 
@@ -740,7 +740,7 @@ class Service:
         if self.plan is not None:
             errors, _ = validate_plan(self.plan, candidate, candidate.data['workers']['development'])
             if errors:
-                raise ReloadBlocked('Piano installato incompatibile: ' + '; '.join(errors))
+                raise ReloadBlocked('The installed plan does not fit these settings: ' + '; '.join(errors))
         for aid, agent in candidate.agents.items():
             if agent != self.config.agents.get(aid):
                 make_adapter(aid, agent, candidate.data['env'], self.clock)
@@ -751,7 +751,7 @@ class Service:
             try:
                 path.read_text(encoding='utf-8')
             except (OSError, ValueError) as ex:
-                raise ReloadBlocked(f'File di istruzioni non leggibile per roles.{role}: {path} ({type(ex).__name__})') from ex
+                raise ReloadBlocked(f'Instructions file not readable for roles.{role}: {path} ({type(ex).__name__})') from ex
 
     def apply_config(self, candidate):
         """Adopt valid settings while no step is running; the waiting work goes to the agents now in charge (V12)."""
@@ -783,7 +783,7 @@ class Service:
 
     def release_agents(self, replaced=()):
         """Forget what was waiting for an agent that is no longer in charge. Also at start: the settings may have
-        changed while Orchestrator was stopped. The usage limit of an agent still listed is kept: it is still true."""
+        changed while Orkestrator was stopped. The usage limit of an agent still listed is kept: it is still true."""
         active = set(self.config.data['roles'].values()) - set(replaced)
         for q in self.questions.items(OPEN):
             sid = q.get('service')
@@ -966,14 +966,14 @@ class Service:
         self.refresh_process_holds()
         self.store.tasks()  # aggiorna l'elenco dei file illeggibili prima di qualsiasi decisione
         if self.store.corrupt:
-            self.enter_safe_mode('File di stato illeggibili: ' + ', '.join(sorted(self.store.corrupt))[:300])
+            self.enter_safe_mode('State files not readable: ' + ', '.join(sorted(self.store.corrupt))[:300])
         if not self.log.audit_ok:
-            self.enter_safe_mode('Registro operativo non scrivibile: evidenze obbligatorie non garantite', automatic=True)
+            self.enter_safe_mode('The technical log cannot be written: the required records are not guaranteed', automatic=True)
             for job in self.jobs.values():
                 job.cancel.set()
         elif (self.svc.get('safe_mode') or {}).get('automatic') and self.svc['safe_mode'].get('audit'):
             self.svc['safe_mode'] = None
-            self.log.info('ORCHESTRATOR', 'Registro di nuovo scrivibile: modalità protetta automatica terminata', event='safe_mode_cleared')
+            self.log.info('ORCHESTRATOR', 'The technical log can be written again: automatic protected mode ended', event='safe_mode_cleared')
         if self._check_disk():
             pass  # no new step, nothing written in the project folder
         elif not self.stopping and not self.svc.get('paused') and not self.svc.get('safe_mode') and not self.svc.get('answer_journal_error') and not self._unknown_processes:
@@ -1026,18 +1026,18 @@ class Service:
         c = self.svc.get('counters', {})
         scope = w if lim.get('window_hours') else c
         if lim.get('development_hours') is not None and step == STEP_DEVELOP and scope.get('development_seconds', 0) >= lim['development_hours'] * 3600:
-            return (f"tempo di sviluppo {lim['development_hours']} h raggiunto",
+            return (f"development time limit of {lim['development_hours']} h reached",
                     f"the development time limit of {lim['development_hours']} h is reached")
         if lim.get('reviews') is not None and step == STEP_REVIEW and scope.get('reviews', 0) + sum(j.step == STEP_REVIEW for j in self.jobs.values()) >= lim['reviews']:
-            return f"limite di {lim['reviews']} review raggiunto", f"the limit of {lim['reviews']} reviews is reached"
+            return f"limit of {lim['reviews']} reviews reached", f"the limit of {lim['reviews']} reviews is reached"
         sessions = scope.get('sessions', 0) if scope is w else sum((c.get('sessions') or {}).values())
         if lim.get('agent_sessions') is not None and sessions + sum(j.step in AGENT_STEPS for j in self.jobs.values()) >= lim['agent_sessions']:
-            return (f"limite di {lim['agent_sessions']} sessioni raggiunto",
+            return (f"limit of {lim['agent_sessions']} sessions reached",
                     f"the limit of {lim['agent_sessions']} AI sessions is reached")
         if lim.get('cost_usd') is not None and scope.get('cost_usd', 0.0) >= lim['cost_usd']:
-            return f"limite di spesa {lim['cost_usd']} USD raggiunto", f"the spending limit of {lim['cost_usd']} USD is reached"
+            return f"spending limit of {lim['cost_usd']} USD reached", f"the spending limit of {lim['cost_usd']} USD is reached"
         if lim.get('session_wall_hours') is not None and self.clock.now() - self.svc.get('started', self.clock.now()) >= lim['session_wall_hours'] * 3600:
-            return (f"durata massima della sessione {lim['session_wall_hours']} h raggiunta",
+            return (f"session time limit of {lim['session_wall_hours']} h reached",
                     f"the engine has run for the {lim['session_wall_hours']} h allowed")
         return None
 
@@ -1054,16 +1054,16 @@ class Service:
         reasons, unchecked = [], None
         for d in task.get('depends_on', []):
             if d in self._process_holds:
-                reasons.append(f'{d}: processi da riconciliare')
+                reasons.append(f'{d}: earlier processes may still be running')
                 continue
             ds = states.get(d)
             dt = self.task(d)
             if dt and dt.get('status') == 'manual':
                 if not (ds and ds.get('status') == DONE):
-                    reasons.append(f'{d} (attività manuale) non completato')
+                    reasons.append(f'{d} (manual task) not completed')
                 continue
             if not ds or ds.get('status') != DONE:
-                reasons.append(f'{d} non completato')
+                reasons.append(f'{d} not completed')
                 continue
             sha = ds.get('integrated_sha')
             if dt and (dt['repository'] != task['repository']):
@@ -1071,15 +1071,15 @@ class Service:
             key = (task['repository'], task['integration_branch'], sha)
             if key not in self._branch_cache:
                 if not probe:
-                    unchecked = unchecked or f'verifica della base di {d} in attesa dello scheduler'
+                    unchecked = unchecked or f'the starting version for {d} is not checked yet'
                     continue
                 try:
                     self._branch_cache[key] = bool(sha) and self.pipeline.contains(task['repository'], task['integration_branch'], sha)
                 except Exception as ex:
-                    self.log.debug('SCHEDULER', f"{task['id']}: verifica della base non riuscita ({ex})", task=task['id'])
-                    return 'dep', f'verifica della base di {d} non riuscita'
+                    self.log.debug('SCHEDULER', f"{task['id']}: check of the starting version failed ({ex})", task=task['id'])
+                    return 'dep', f'check of the starting version for {d} failed'
             if not self._branch_cache[key]:
-                reasons.append(f"codice di {d} ({(sha or '-')[:12]}) assente da {task['integration_branch']}")
+                reasons.append(f"the code of {d} ({(sha or '-')[:12]}) is missing from {task['integration_branch']}")
         if reasons:
             return 'dep', '; '.join(reasons)
         return ('unchecked', unchecked) if unchecked else (None, '')
@@ -1089,35 +1089,35 @@ class Service:
         s = states.get(task['id'])
         st = task.get('status', 'approved')
         if task['id'] in self._process_holds:
-            return BLOCKED_TECHNICAL, 'Processi da riconciliare (ripresa automatica)'
+            return BLOCKED_TECHNICAL, 'Earlier processes may still be running (goes on by itself)'
         if s and s.get('status') == DONE:
-            return DONE, f"integrato {(s.get('integrated_sha') or '')[:12]}"
+            return DONE, f"merged {(s.get('integrated_sha') or '')[:12]}"
         if st == 'suspended' or (s and s.get('status') == SUSPENDED):
-            return SUSPENDED, (s or {}).get('suspended_reason') or 'sospeso nel piano'
+            return SUSPENDED, (s or {}).get('suspended_reason') or 'suspended in the plan'
         if st == 'manual':
-            return PENDING, 'attività manuale, fuori dall\'orchestratore'
+            return PENDING, 'manual task, done by a person'
         if st == 'proposed':
-            return PENDING, 'proposta non approvata: non eseguibile'
+            return PENDING, 'proposal not approved: it cannot start'
         if s and s.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL):
             b = s.get('blocked') or {}
             return s['status'], f"{b.get('question') or ''} {b.get('reason', '')}".strip()
         if task['id'] in self.jobs:
-            return RUNNING_STATUS[self.jobs[task['id']].step], 'in esecuzione'
+            return RUNNING_STATUS[self.jobs[task['id']].step], 'running'
         if s and s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
             return s['status'], s.get('waiting_reason', '')
         ok, why = self.deps_state(task, states, probe=False)
         if not ok:
             blocked_dep = any((states.get(d) or {}).get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED)
                               for d in task.get('depends_on', []))
-            return (BLOCKED_DEPENDENCY if blocked_dep or 'assente' in why else PENDING), why
+            return (BLOCKED_DEPENDENCY if blocked_dep or 'is missing from' in why else PENDING), why
         missing = self.missing_approvals(task, 'start')
         if missing:
-            return BLOCKED_HUMAN, 'approvazioni mancanti: ' + ', '.join(missing)
+            return BLOCKED_HUMAN, 'approvals missing: ' + ', '.join(missing)
         if s:
             if s.get('step') == STEP_DEVELOP and (s.get('verdict') in ('CHANGES_REQUIRED', 'VERIFICATION_PENDING') or s['counters'].get('validation_failures') or s.get('validation_progress')):
-                return FIXING, 'correzioni dopo gate o validazione'
-            return READY, f"prossimo passo: {s.get('step')}"
-        return READY, 'eseguibile'
+                return FIXING, 'corrections after the review or the checks'
+            return READY, f"next step: {s.get('step')}"
+        return READY, 'ready to start'
 
     def _parked(self, task):
         """Not approved to run (suspended, back to a proposal, no longer in the plan): no new step will
@@ -1183,7 +1183,7 @@ class Service:
                 if result['ok']:
                     states[tid] = self.store.task(tid)
                 elif tid not in self._redevelop_skipped:
-                    self.log.warn('TASK', f"{tid}: redevelop in attesa, {result['error']}",
+                    self.log.warn('TASK', f"{tid}: redevelop is waiting, {result['error']}",
                                   task=tid, event='redevelop_skipped')
                     self._redevelop_skipped.add(tid)
 
@@ -1195,8 +1195,8 @@ class Service:
             if hold:
                 if hold.kind == WAITING_BUDGET and self.svc.get('budget_notified') != hold.text:
                     self.svc['budget_notified'] = hold.text
-                    self.log.warn('BUDGET', f'Limite autorizzato raggiunto: {hold.text}; operazioni sospese in attesa', event='budget_reached')
-                    self.notify('budget', f'budget:{hold.text}', f'Limite raggiunto: {hold.text}. Operazioni degli agenti sospese, servizio attivo.')
+                    self.log.warn('BUDGET', f'Authorized limit reached: {hold.text}; work waits', event='budget_reached')
+                    self.notify('budget', f'budget:{hold.text}', f'Limit reached: {hold.text}. The AI assistants wait, the service is running.')
                 if hold.kind in (WAITING_SERVICE, WAITING_BUDGET) and (not s or s.get('status') != hold.kind or s.get('waiting_reason') != hold.text):
                     s = s or new_task_state(tid)
                     s.update(status=hold.kind, waiting_reason=hold.text)
@@ -1207,10 +1207,10 @@ class Service:
                 continue
             if s is None:
                 s = new_task_state(tid)
-                self.log.info('SCHEDULER', f"{tid}: selezionato ({task.get('priority')}, {task.get('stream')}): dipendenze soddisfatte, nessun conflitto",
+                self.log.info('SCHEDULER', f"{tid}: selected ({task.get('priority')}, {task.get('stream')}): dependencies done, no conflict",
                               task=tid, event='selected')
             elif s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
-                self.log.info('SCHEDULER', f'{tid}: ripresa automatica ({step})', task=tid, event='resumed')
+                self.log.info('SCHEDULER', f'{tid}: resumed by itself ({step})', task=tid, event='resumed')
             self.launch(task, s, step)
             states[tid] = s
 
@@ -1235,7 +1235,7 @@ class Service:
         if not delay:
             return None
         when = iso(delay['next_attempt'])
-        return Hold(WAITING_SERVICE, f"{delay['detail']} · prossimo tentativo {when}",
+        return Hold(WAITING_SERVICE, f"{delay['detail']} · next attempt {when}",
                     f'waits: {agent} is close to its usage limit; next attempt at {when}', delay)
 
     def _step_lane(self, task, step, running_steps, workers):
@@ -1243,15 +1243,15 @@ class Service:
         if step == STEP_DEVELOP:
             limit = int(workers.get('development', 1))
             if running_steps.count(step) >= limit:
-                return Hold('busy', 'worker di sviluppo occupati', f'waits for a free development slot (limit: {limit})')
+                return Hold('busy', 'development workers busy', f'waits for a free development slot (limit: {limit})')
         elif step == STEP_PUBLISH:
             limit = int(workers.get('validation', 1))
             if running_steps.count(step) >= limit:
-                return Hold('busy', 'validazione occupata', f'waits for a free test slot (limit: {limit})')
+                return Hold('busy', 'checks busy', f'waits for a free test slot (limit: {limit})')
         elif step == STEP_INTEGRATE:
             for j in self.jobs.values():
                 if j.step == step and j.task['repository'] == task['repository']:
-                    return Hold('busy', 'integrazione seriale per repository',
+                    return Hold('busy', 'one merge at a time in each repository',
                                 f"waits for {j.tid}: only one task at a time is merged into {task['repository']}")
         return None
 
@@ -1262,7 +1262,7 @@ class Service:
         limit = int(self.config.agents[agent].get('max_sessions', 1))
         if sum(j.agent == agent for j in self.jobs.values()) < limit:
             return None
-        return Hold('busy', f'{agent} occupato', f'waits: {agent} is busy with other tasks (limit: {limit} at a time)')
+        return Hold('busy', f'{agent} busy', f'waits: {agent} is busy with other tasks (limit: {limit} at a time)')
 
     def blocking_reason(self, task, s, step, states, anc, running_steps, workers, probe=True):
         """Hold se il task non può partire ora, altrimenti None. Non modifica nulla."""
@@ -1271,10 +1271,10 @@ class Service:
         holder = self.process_blocker(task)
         if holder is not None:
             whose = 'an earlier step of this task' if holder == tid else holder
-            return Hold('conflict', 'Processi residui da riconciliare',
+            return Hold('conflict', 'Earlier processes may still be running',
                         f'waits: a process left by {whose} has not ended yet')
         if self.quarantined(rid, ib):
-            return Hold(WAITING_SERVICE, f'branch {ib} in quarantena',
+            return Hold(WAITING_SERVICE, f'branch {ib} in quarantine',
                         f'waits: branch {ib} must be checked first, see the open questions')
         role = AGENT_STEPS.get(step)
         agent = self.pipeline.agent_for(step, s)
@@ -1293,10 +1293,10 @@ class Service:
             elif kind:
                 return Hold('dep', why)
             if self.missing_approvals(task, 'start'):
-                return Hold('approval', 'approvazioni mancanti')
+                return Hold('approval', 'missing approvals')
         if not (s and s.get('started')):
             if any(q.get('task') == tid for q in self.questions.items(OPEN)):
-                return Hold('question', 'domanda aperta')
+                return Hold('question', 'open question')
             # limite di candidati in attesa di review quando il reviewer non è disponibile
             pending_review = {x['id'] for x in states.values() if x.get('step') in (STEP_PUBLISH, STEP_REVIEW)
                               and x.get('status') not in (DONE, SUSPENDED) and not self._parked(self.task(x['id']))}
@@ -1304,7 +1304,7 @@ class Service:
             reviewer = self.config.role_agent('reviewer')
             if (unverified is None and len(pending_review) >= workers.get('max_unreviewed_candidates', 1)
                     and not self.services.usable(reviewer)):
-                return Hold(WAITING_SERVICE, 'troppi candidati in attesa di review',
+                return Hold(WAITING_SERVICE, 'too many candidates waiting for a review',
                             f"waits: {', '.join(sorted(pending_review))} must be reviewed first and {reviewer} is not available")
         # conflitti con i task attivi (avviati e non completati), salvo dipendenza esplicita
         blockers = []
@@ -1324,13 +1324,13 @@ class Service:
                 blockers.append(ot)
         if blockers:
             return Hold('conflict',
-                        '; '.join(f"conflitto con {ot['id']} attivo: " + '; '.join(task_conflicts(task, ot)) for ot in blockers),
+                        '; '.join(f"conflict with active task {ot['id']}: " + '; '.join(task_conflicts(task, ot)) for ot in blockers),
                         'waits ' + '; and '.join(f"for {ot['id']}: {conflict_text(task, ot)}" for ot in blockers))
         if unverified:
             return unverified
         net = f'network:{rid}'
         if not self.services.usable(net):
-            return Hold(WAITING_SERVICE, f'rete verso {rid} non disponibile', f'waits: the repository {rid} cannot be reached')
+            return Hold(WAITING_SERVICE, f'the network to {rid} is not available', f'waits: the repository {rid} cannot be reached')
         if role:
             if not self.services.usable(agent):
                 why = {WAITING_QUOTA: 'has reached its usage limit',
@@ -1345,7 +1345,7 @@ class Service:
         if step_lane:
             return step_lane
         if step == STEP_INTEGRATE and self.missing_approvals(task, 'integrate'):
-            return Hold('approval', 'approvazioni di integrazione mancanti')
+            return Hold('approval', 'approvals for the merge are missing')
         return None
 
     # ------------------------------------------------------------------ esecuzione
@@ -1367,7 +1367,7 @@ class Service:
         job.extra['service_generations'] = {sid: self.services.get(sid).get('generation', 0)
                                             for sid in (agent, f"network:{task['repository']}") if sid}
         self.jobs[tid] = job
-        self.log.info('SCHEDULER', f'{tid}: avvio passo {step}' + (f' con {agent}' if agent else ''), task=tid, agent=agent, event='step_start', step=step)
+        self.log.info('SCHEDULER', f'{tid}: step {step} started' + (f' with {agent}' if agent else ''), task=tid, agent=agent, event='step_start', step=step)
         if self.inline:
             self._run_job(job)
         else:
@@ -1466,22 +1466,22 @@ class Service:
                     words['program'] = missing.group(1)
                 q, new = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='service',
                                             topic=f'service_{ex.kind}', values=words,
-                                            problem=f'Il servizio {ex.sid} richiede un intervento umano: {ex.reason}',
+                                            problem=f'The service {ex.sid} needs a person: {ex.reason}',
                                             blocked=[tid], category='technical')
                 q['service'] = ex.sid
                 self.questions.save()
                 if new:
                     self.announce(q)
                     self.notify('service_requires_human', f'svc:{ex.sid}:{q["id"]}', f'{q["id"]}: {q["summary"]}')
-            t.update(status=WAITING_SERVICE, waiting_reason=f'{ex.sid}: intervento umano')
+            t.update(status=WAITING_SERVICE, waiting_reason=f'{ex.sid}: needs a person')
         elif kind == 'BranchQuarantine':
             qkey = f'{ex.repo}:{ex.branch}'
             self.svc.setdefault('quarantined', {})[qkey] = {'reason': ex.reason, 'since': iso(self.clock.now())}
-            self.log.critical('INTEGRATOR', f'Branch {ex.branch} di {ex.repo} in quarantena: {ex.reason}. Nessuna scrittura finché non è risolto',
+            self.log.critical('INTEGRATOR', f'Branch {ex.branch} of {ex.repo} in quarantine: {ex.reason}. Nothing is written until this is solved',
                               task=tid, event='quarantine')
             q, new = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='quarantine',
                                         topic='quarantine', values={'branch': f'{ex.branch} ({ex.repo})'},
-                                        problem=f'Branch {ex.branch} ({ex.repo}) in quarantena: {ex.reason}',
+                                        problem=f'Branch {ex.branch} ({ex.repo}) in quarantine: {ex.reason}',
                                         blocked=[tid], category='technical')
             q['quarantine'] = qkey
             self.questions.save()
@@ -1492,9 +1492,9 @@ class Service:
         else:
             t['counters']['errors'] = t['counters'].get('errors', 0) + 1
             detail = job.extra.get('traceback') or str(ex)
-            self.log.error('TASK', f'{tid}: errore nel passo {job.step}: {ex}', task=tid, event='step_error', detail=detail[-4000:])
+            self.log.error('TASK', f'{tid}: error in the step {job.step}: {ex}', task=tid, event='step_error', detail=detail[-4000:])
             if kind == 'unexpected' or t['counters']['errors'] >= 3:
-                self.block(t, 'technical', f'Errore nel passo {job.step}: {type(ex).__name__}: {ex}', {
+                self.block(t, 'technical', f'Error in the step {job.step}: {type(ex).__name__}: {ex}', {
                     'context': detail[-3000:], 'topic': 'missing_program' if isinstance(ex, CommandNotFound) else 'step_error',
                     'values': {'program': str(ex).removeprefix('Program not found: ').split('. Check', 1)[0],
                                'step': STEP_WORDS.get(job.step)}}, save=False)
@@ -1510,7 +1510,7 @@ class Service:
         applied = False
         if pending and t.get('status') == DONE:
             t.pop('redevelop_pending', None)
-            self.log.warn('TASK', f'{tid}: integrazione già effettuata, redevelop non applicabile',
+            self.log.warn('TASK', f'{tid}: already merged, redevelop does not apply',
                           task=tid, event='redevelop_superseded')
         elif pending:
             t['redevelop_pending'] = pending
@@ -1531,7 +1531,7 @@ class Service:
 
     def _redevelop_applied(self, tid):
         self._redevelop_skipped.discard(tid)
-        self.log.info('TASK', f'{tid}: richiesta differita applicata, ritorno in sviluppo',
+        self.log.info('TASK', f'{tid}: waiting request applied, back to development',
                       task=tid, event='redevelop_applied')
 
     def block(self, t, kind, reason, question=None, category='technical', save=True):
@@ -1541,7 +1541,7 @@ class Service:
         recipient = self.config.route_question(category if kind == 'human' else 'technical')
         q, new = self.questions.ask(task=tid, recipient=recipient, kind=question.get('kind', 'decision' if kind == 'human' else 'technical_block'),
                                     problem=reason, context=question.get('context', ''), alternatives=question.get('alternatives'),
-                                    recommendation=question.get('recommendation', ''), consequences=question.get('consequences', f'{tid} resta fermo; le attività indipendenti continuano.'),
+                                    recommendation=question.get('recommendation', ''), consequences=question.get('consequences', f'{tid} is on hold; independent tasks continue.'),
                                     phase=t.get('step'), branch=t.get('branch'), sha=t.get('expected_head'), category=category,
                                     topic=question.get('topic') or question.get('kind'), values=question.get('values'))
         status = BLOCKED_HUMAN if kind == 'human' else BLOCKED_TECHNICAL
@@ -1549,7 +1549,7 @@ class Service:
         if question.get('kind') in ('agent_stop', 'reviewer_stop', 'review_loop', 'regate_exhausted'):
             resume = STEP_DEVELOP
         t.update(status=status, blocked={'kind': kind, 'reason': reason[:2000], 'question': q['id'], 'since': iso(self.clock.now()), 'resume_step': resume})
-        self.log.warn('TASK', f'{tid}: {"decisione umana necessaria" if kind == "human" else "problema tecnico circoscritto"}; domanda {q["id"]} registrata per {recipient}. Lavoro parziale conservato',
+        self.log.warn('TASK', f'{tid}: {"a decision is needed" if kind == "human" else "technical problem of this task only"}; question {q["id"]} recorded for {recipient}. Partial work kept',
                       task=tid, event='blocked', **self.shown(q))
         if new:
             self.notify('question', f"q:{q['id']}", f"{q['id']} (task {tid}): {q['summary']} See the choices with: ork questions")
@@ -1563,7 +1563,7 @@ class Service:
 
     def announce(self, q):
         """One line in the log window for a question about the whole project."""
-        self.log.warn('QUESTIONS', f"{q['id']}: domanda registrata per {q['recipient']}", event='question_open', **self.shown(q))
+        self.log.warn('QUESTIONS', f"{q['id']}: question recorded for {q['recipient']}", event='question_open', **self.shown(q))
 
     # ------------------------------------------------------------------ stato generale
     def update_status(self):
@@ -1574,9 +1574,9 @@ class Service:
         if self.svc.get('safe_mode'):
             st, reason = SVC_SAFE_MODE, self.svc['safe_mode'].get('reason', '')
         elif self.stopping:
-            st, reason = SVC_STOPPED, 'arresto in corso: attesa dei passi in esecuzione'
+            st, reason = SVC_STOPPED, 'stopping: waiting for the running steps to end'
         elif self.svc.get('paused'):
-            st, reason = SVC_PAUSED, f"pausa richiesta da {self.svc.get('paused_by')}"
+            st, reason = SVC_PAUSED, f"pause requested by {self.svc.get('paused_by')}"
         elif self.svc.get('disk_low'):
             st, reason = SVC_PAUSED, self.svc['disk_low']['message']
         elif self.jobs:
@@ -1587,16 +1587,16 @@ class Service:
             approved = [t for t in self.tasks() if t.get('status', 'approved') == 'approved']
             remaining = [t for t in approved if t['id'] in self._process_holds or (states.get(t['id']) or {}).get('status') != DONE]
             if not remaining:
-                st, reason = SVC_WAITING_TASKS, 'tutte le attività autorizzate sono completate'
+                st, reason = SVC_WAITING_TASKS, 'all approved tasks are completed'
                 rev = (self.svc.get('plan') or {}).get('rev')
                 if self.svc.get('complete_notified') != rev and approved:
                     self.svc['complete_notified'] = rev
-                    self.log.info('ORCHESTRATOR', 'Tutte le attività del piano sono completate: attesa di nuovi task', event='plan_complete')
-                    self.notify('plan_complete', f'complete:{rev}', 'Tutte le attività autorizzate del piano sono completate. Il servizio resta attivo in attesa di nuovi task.')
+                    self.log.info('ORCHESTRATOR', 'All the tasks of the plan are completed: waiting for new tasks', event='plan_complete')
+                    self.notify('plan_complete', f'complete:{rev}', 'All the approved tasks of the plan are completed. The service keeps running and waits for new tasks.')
             else:
                 st_list = [(states.get(t['id']) or {}).get('status') for t in remaining]
                 if any(x == WAITING_BUDGET for x in st_list):
-                    st, reason = SVC_WAITING_BUDGET, self.svc.get('budget_notified') or 'limite raggiunto'
+                    st, reason = SVC_WAITING_BUDGET, self.svc.get('budget_notified') or 'limit reached'
                 elif (any(s['status'] == REQUIRES_HUMAN for s in services)
                       and (WAITING_SERVICE in st_list or self.questions.items(OPEN))):
                     # V29: a sign-in, a missing program or an ended subscription never end by waiting.
@@ -1604,7 +1604,7 @@ class Service:
                 elif any(x == WAITING_SERVICE for x in st_list) or any(s['status'] in WAITING for s in services):
                     st, reason = self.service_wait(states, remaining)
                 elif self.questions.items(OPEN) or any(self.missing_approvals(t, 'start') or ((states.get(t['id']) or {}).get('step') == STEP_INTEGRATE and self.missing_approvals(t, 'integrate')) for t in remaining):
-                    st, reason = SVC_WAITING_HUMAN, f'{len(self.questions.items(OPEN))} domande aperte o approvazioni mancanti'
+                    st, reason = SVC_WAITING_HUMAN, f'{len(self.questions.items(OPEN))} open questions or missing approvals'
                 else:
                     st, reason = SVC_IDLE, 'no task can start now'
         waiting = [f'{tid} {why}' for tid, why in self.waiting_tasks().items()]
@@ -1627,7 +1627,7 @@ class Service:
             lvl = 'WARN' if st in (SVC_SAFE_MODE, SVC_DEGRADED) or disk else 'INFO'
             if waiting and st == SVC_IDLE:
                 reason += ': ' + '; '.join(waiting)
-            self.log.emit(lvl, 'ORCHESTRATOR', f'Stato: {st}' + (f' ({reason})' if reason else ''), event='status', status=st,
+            self.log.emit(lvl, 'ORCHESTRATOR', f'Status: {st}' + (f' ({reason})' if reason else ''), event='status', status=st,
                           **({'disk': disk['message']} if disk else {}))
             if disk:
                 disk['told'] = True
@@ -1664,8 +1664,8 @@ class Service:
         for job in self.jobs.values():
             job.cancel.set()
         self.svc['safe_mode'] = {'reason': reason, 'since': iso(self.clock.now()), 'automatic': automatic, 'audit': automatic, 'cause': cause}
-        self.log.critical('ORCHESTRATOR', f'MODALITÀ PROTETTA: {reason}. Nessuna nuova operazione sui repository', event='safe_mode')
-        self.notify('safe_mode', f'safe:{reason}', f'Modalità protetta: {reason}')
+        self.log.critical('ORCHESTRATOR', f'PROTECTED MODE: {reason}. No new operation on the repositories', event='safe_mode')
+        self.notify('safe_mode', f'safe:{reason}', f'Protected mode: {reason}')
 
     # ------------------------------------------------------------------ notifiche
     def notify(self, event, key, message):
@@ -1688,8 +1688,8 @@ class Service:
                 run_process(cmd, self.instance, self.instance / 'logs' / 'notifications', 'notify', stdin_text=json.dumps(rec, ensure_ascii=False),
                             timeout=60, env=build_env(self.config.data['env'], extra={'ORCH_EVENT': event}))
             except Exception as ex:
-                self.log.warn('NOTIFY', f'Notifica non inviata: {ex}', event='notify_failed')
-        self.log.info('NOTIFY', f'Notifica {event}: {message[:200]}', event='notify')
+                self.log.warn('NOTIFY', f'Notification not sent: {ex}', event='notify_failed')
+        self.log.info('NOTIFY', f'Notification {event}: {message[:200]}', event='notify')
 
     # ------------------------------------------------------------------ report
     def display(self):
@@ -1715,7 +1715,7 @@ class Service:
             write_tolerant(self.instance / 'dashboard.html', dashboard_html(self.svc, self.plan or {'tasks': []}, states, disp, q, self.services.data,
                                                                             list(reversed(events)), now, set(self.jobs)), self.log)
         except Exception as ex:  # accessorio: mai fatale
-            self.log.warn('REPORT', f'Report non generati: {ex}', event='report_failed')
+            self.log.warn('REPORT', f'Reports not written: {ex}', event='report_failed')
 
     # ------------------------------------------------------------------ comandi dell'operatore
     def request_stop(self, who, now=False):
@@ -1730,7 +1730,7 @@ class Service:
         self.svc['managed_stop_nonce'] = self.manager_token
         self.svc['stop_by'] = who
         self._if_space(self.save_svc)  # if refused, process_control keeps the request until this is saved
-        self.log.info('ORCHESTRATOR', f'STOP richiesto da {who}' + (' (immediato: i passi in corso vengono interrotti, lavoro parziale conservato)' if now else ' (si attende la fine dei passi in corso)'),
+        self.log.info('ORCHESTRATOR', f'STOP requested by {who}' + (' (now: the running steps are interrupted, partial work kept)' if now else ' (after the running steps)'),
                       event='stop_requested')
 
     def _settle_stops(self, saved):
@@ -1783,8 +1783,8 @@ class Service:
                 denied = False
                 try:
                     if not controlauth.verify(self.instance, req):
-                        result = {'ok': False, 'error': 'richiesta senza firma valida: ignorata (solo la CLI dell\'operatore può inviare comandi)'}
-                        self.log.critical('OPERATOR', f'Richiesta non firmata in control/inbox ({f.name}, cmd {req.get("cmd")}, by {req.get("by")}): rifiutata',
+                        result = {'ok': False, 'error': 'request without a valid signature: ignored (only the command line of the operator can send commands)'}
+                        self.log.critical('OPERATOR', f'Unsigned request in control/inbox ({f.name}, cmd {req.get("cmd")}, by {req.get("by")}): refused',
                                           event='unsigned_request')
                     else:
                         result = self.handle(req)
@@ -1813,8 +1813,8 @@ class Service:
                 continue  # another stop in the folder can ask for more (--now)
             del self._carried_out[f.name]
             lvl = 'INFO' if result.get('ok') else 'WARN'
-            self.log.emit(lvl, 'OPERATOR', f"Comando {req.get('cmd')} da {req.get('by')}: {'eseguito' if result.get('ok') else 'rifiutato'}"
-                          + (' (non autorizzato)' if denied else '')
+            self.log.emit(lvl, 'OPERATOR', f"Command {req.get('cmd')} from {req.get('by')}: {'done' if result.get('ok') else 'refused'}"
+                          + (' (not authorized)' if denied else '')
                           + (f" ({result.get('error') or result.get('message')})" if result.get('error') or result.get('message') else ''),
                           event='operator_command', cmd=req.get('cmd'))
         if refused:
@@ -1826,7 +1826,7 @@ class Service:
         if who not in cfg.data['governance']['humans']:
             return {'ok': False, 'error': f"Unknown identity {who!r}. Use --as with an ID from governance.humans."}
         if (self.svc.get('safe_mode') or self._unknown_processes or self.svc.get('answer_journal_error')) and cmd not in ('pause', 'resume', 'stop', 'safe-mode-clear', 'answer', 'processes-reconcile', 'answer-journal-reconcile'):
-            return {'ok': False, 'error': 'modalità protetta: sono ammessi i comandi di arresto e riconciliazione'}
+            return {'ok': False, 'error': 'protected mode: only the commands to stop and to reconcile are accepted'}
         op = cfg.is_operator(who)
 
         def need(cond, roles=None):
@@ -1850,17 +1850,17 @@ class Service:
             need(op)
             # Reconciliation never scans/terminates active worker trees.
             if self.jobs:
-                return {'ok': False, 'error': 'Attendere la fine dei passi in corso'}
+                return {'ok': False, 'error': 'Wait for the running steps to end'}
             if a.get('marker'):
                 confirm_ended(self.process_registry, a['marker'], self.store.state_dir / 'processes-reconciled', who, a.get('reason', ''))
             self.refresh_process_holds(recover=True)
-            return {'ok': True, 'message': f"{len(self.svc.get('process_holds', []))} registri ancora da riconciliare"}
+            return {'ok': True, 'message': f"{len(self.svc.get('process_holds', []))} records still to be reconciled"}
         if cmd == 'answer-journal-reconcile':
             need(op)
             if not self.svc.get('answer_journal_error') or self.jobs or self._unknown_processes:
-                return {'ok': False, 'error': 'Nessun journal in errore o processi ancora in corso'}
+                return {'ok': False, 'error': 'No answer record with an error, or processes still running'}
             if not (a.get('reason') or '').strip():
-                return {'ok': False, 'error': 'motivo obbligatorio'}
+                return {'ok': False, 'error': 'a reason is required'}
             path = self.store.state_dir / 'answer-journal.json'
             if a.get('action') == 'archive':
                 dst = self.store.state_dir / 'answer-journal-reconciled' / f'{stamp()}.json'
@@ -1868,21 +1868,21 @@ class Service:
                 if path.exists():
                     os.replace(path, dst)
             elif a.get('action') != 'retry':
-                return {'ok': False, 'error': 'azione non valida'}
+                return {'ok': False, 'error': 'the action is not valid'}
             self.svc.pop('answer_journal_error', None)
             if (self.svc.get('safe_mode') or {}).get('cause') == 'answer':
                 self.svc['safe_mode'] = None
-            self.log.warn('QUESTIONS', f"Riconciliazione journal da {who}: {a['action']} ({a['reason']})", event='answer_reconcile')
+            self.log.warn('QUESTIONS', f"Answer record reconciled by {who}: {a['action']} ({a['reason']})", event='answer_reconcile')
             self.save_svc()
             if a.get('action') == 'retry':
                 self.replay_answer()
-            return {'ok': not bool(self.svc.get('answer_journal_error')), 'message': 'Journal riconciliato' if not self.svc.get('answer_journal_error') else 'Journal ancora in errore'}
+            return {'ok': not bool(self.svc.get('answer_journal_error')), 'message': 'Answer record reconciled' if not self.svc.get('answer_journal_error') else 'The answer record still has an error'}
         if cmd == 'safe-mode-clear':
             need(op)
             if self.jobs or residual_processes(self.process_registry) or self.svc.get('answer_journal_error'):
-                return {'ok': False, 'error': 'Processi in corso o da riconciliare'}
+                return {'ok': False, 'error': 'Processes are running or must be reconciled'}
             self.svc['safe_mode'] = None
-            self.log.info('ORCHESTRATOR', f'Modalità protetta terminata da {who}', event='safe_mode_cleared')
+            self.log.info('ORCHESTRATOR', f'Protected mode ended by {who}', event='safe_mode_cleared')
             return {'ok': True}
         if cmd == 'answer':
             return self.cmd_answer(who, a)
@@ -1892,7 +1892,7 @@ class Service:
                        if ap['id'] == ap_id and (not a.get('task') or t['id'] == a['task'])
                        and (not a.get('stage') or ap.get('stage', 'start') == a['stage'])]
             if len(matches) != 1:
-                return {'ok': False, 'error': 'Approvazione inesistente o ambigua: specificare --task e --stage'}
+                return {'ok': False, 'error': 'This approval does not exist or is not clear: add --task and --stage'}
             t, ap = matches[0]
             need(cfg.human_has_role(who, ap['role']), [ap['role']])
             got = self.store.get('approvals.json', {})
@@ -1900,8 +1900,8 @@ class Service:
             got[key] = {'by': who, 'at': iso(self.clock.now()), 'note': a.get('note', ''),
                         'task': t['id'], 'stage': ap.get('stage', 'start'), 'revision': self.svc['plan']['rev']}
             self.store.put('approvals.json', got)
-            self.log.info('GOVERNANCE', f'Approvazione {ap_id} per {t["id"]} registrata da {who}', event='approval')
-            self.notify('question', f'approval:{key}', f'Approvazione {ap_id} per {t["id"]} registrata a nome di {who}')
+            self.log.info('GOVERNANCE', f'Approval {ap_id} for {t["id"]} recorded, given by {who}', event='approval')
+            self.notify('question', f'approval:{key}', f'Approval {ap_id} for {t["id"]} recorded in the name of {who}')
             return {'ok': True}
         if cmd in ('plan-apply', 'scope-add', 'priority-set', 'task-suspend', 'task-reactivate'):
             need(cfg.can_approve_plan(who), cfg.data['governance']['plan_approvers'])
@@ -1913,7 +1913,7 @@ class Service:
             need(op)
             t = self.task(a['task'])
             if not t or t.get('status') != 'manual':
-                return {'ok': False, 'error': 'solo attività manuali'}
+                return {'ok': False, 'error': 'only for manual tasks'}
             s = self.store.task(t['id']) or new_task_state(t['id'])
             s.update(status=DONE, step=None, done_at=iso(self.clock.now()), manual_by=who, note=a.get('note', ''))
             self.store.save_task(s)
@@ -1922,14 +1922,14 @@ class Service:
             need(op)
             key = a['key']
             if key not in self.config.data['limits']:
-                return {'ok': False, 'error': f'limite sconosciuto {key}'}
+                return {'ok': False, 'error': f'unknown limit {key}'}
             self.svc.setdefault('budget_overrides', {})[key] = a.get('value')
             self.svc['budget_notified'] = None
             for tid, s in self.store.tasks().items():
                 if s.get('status') == WAITING_BUDGET:
                     s['status'] = READY
                     self.store.save_task(s)
-            self.log.info('BUDGET', f'Limite {key} impostato a {a.get("value")} da {who}', event='budget_set')
+            self.log.info('BUDGET', f'Limit {key} set to {a.get("value")} by {who}', event='budget_set')
             return {'ok': True}
         if cmd in ('service-enable', 'service-disable', 'service-retry'):
             need(op)
@@ -1942,12 +1942,12 @@ class Service:
         if cmd == 'integration-accept':
             need(op)
             return self.cmd_integration_accept(who, a)
-        return {'ok': False, 'error': f'comando sconosciuto {cmd}'}
+        return {'ok': False, 'error': f'unknown command {cmd}'}
 
     def cmd_answer(self, who, a):
         q = self.questions.get(a['question'])
         if q is None:
-            return {'ok': False, 'error': 'domanda inesistente'}
+            return {'ok': False, 'error': 'the question does not exist'}
         try:
             text, action = resolve(q, a['text'])
         except ValueError as ex:
@@ -1957,8 +1957,8 @@ class Service:
         a = {**a, 'text': text, 'action': action}
         if q['status'] != OPEN:
             if q.get('answered_by') == who and q.get('answer') == a['text'] and not self.store.get('answer-journal.json', None):
-                return {'ok': True, 'message': 'Risposta già registrata'}
-            return {'ok': False, 'error': f"domanda già {q['status']}"}
+                return {'ok': True, 'message': 'The answer was already recorded'}
+            return {'ok': False, 'error': f"the question is already {q['status']}"}
         if not (self.config.human_has_role(who, q['recipient']) or who == q['recipient'] or self.config.is_operator(who)):
             return {'ok': False, 'error': f"{who!r} cannot answer this question. Use --as with the recipient ({q['recipient']}), an identity with that role, or an operator."}
         if q.get('storage') and parse_choice(a.get('text')) is None:
@@ -1969,19 +1969,19 @@ class Service:
         if q.get('kind') == 'process_recovery' and action in (CHECK, PAUSE):
             return self.answer_process(q, who, action)
         if q.get('kind') == 'process_recovery' or self._unknown_processes or any(self.task(tid) and self.process_conflict(self.task(tid)) for tid in affected):
-            return {'ok': False, 'error': 'Processi da riconciliare prima della risposta'}
+            return {'ok': False, 'error': 'Earlier processes must end before the answer'}
         if affected & set(self.jobs):
             self._held |= affected
             return {'ok': True, 'deferred': True}
         if self.store.get('answer-journal.json', None):
-            return {'ok': False, 'error': 'Risposta precedente da riconciliare con riavvio'}
+            return {'ok': False, 'error': 'An earlier answer is still being saved: restart'}
         if action == ACCEPT:
             return self.accept_branch(q, who)
         self.store.put('answer-journal.json', {'who': who, 'args': a})
         result = self.replay_answer()
         if self.svc.get('answer_journal_error'):
             return {'ok': False, 'error': self.svc['answer_journal_error']}
-        return result or {'ok': True, 'message': 'Risposta in attesa di riconciliazione'}
+        return result or {'ok': True, 'message': 'The answer waits until earlier processes have ended'}
 
     def answer_process(self, q, who, action):
         """The question closes by itself when the process has ended: a choice only looks again, or pauses."""
@@ -2006,7 +2006,7 @@ class Service:
                 raise  # not a refusal: the answer stays in its folder and is carried out when there is space
             result = {'ok': False, 'error': str(ex)}
         if not result['ok']:
-            self.log.warn('INTEGRATOR', f"{branch}: accettazione non riuscita ({result['error']})", event='branch_not_accepted')
+            self.log.warn('INTEGRATOR', f"{branch}: not accepted ({result['error']})", event='branch_not_accepted')
             return {'ok': False, 'error': f'The branch {branch} could not be accepted, so nothing was changed. '
                                           'Try again in a few minutes. If it is refused again, correct the branch, '
                                           'then choose 2.'}
@@ -2023,10 +2023,10 @@ class Service:
     def _complete_answer(self, who, a):
         q = self.questions.get(a['question'])
         if q is None:
-            raise OrchestratorError(f'Domanda del journal inesistente: {a["question"]}')
+            raise OrchestratorError(f'The recorded answer is about a question that does not exist: {a["question"]}')
         if q['status'] == OPEN:
             self.questions.answer(q['id'], who, a['text'])
-        self.log.info('QUESTIONS', f"Risposta a {q['id']} registrata da {who}", task=q.get('task'), event='answer')
+        self.log.info('QUESTIONS', f"Answer to {q['id']} recorded, given by {who}", task=q.get('task'), event='answer')
         action = a.get('action')  # absent in a journal written by an earlier version
         if action == PAUSE:
             self.svc.update(paused=True, paused_by=who)
@@ -2072,23 +2072,23 @@ class Service:
                     t['status'] = READY
                     resumed.append(tid)
                 except TaskBlocked as ex:
-                    self.block(t, 'technical', f'Ripresa non sicura dopo la risposta: {ex.reason}', {'topic': 'resume_unsafe'})
+                    self.block(t, 'technical', f'Going on after the answer is not safe: {ex.reason}', {'topic': 'resume_unsafe'})
                     continue
                 except Exception as ex:
-                    self.block(t, 'technical', f'Ripresa non verificabile dopo la risposta: {ex}', {'topic': 'resume_unsafe'})
+                    self.block(t, 'technical', f'It could not be checked if going on after the answer is safe: {ex}', {'topic': 'resume_unsafe'})
                     continue
             elif t.get('status') == WAITING_SERVICE:
                 t['status'] = READY
             self.store.save_task(t)
         for tid in resumed:
-            self.log.info('TASK', f'{tid}: risposta ricevuta, rimesso in coda al passo {self.store.task(tid)["step"]}', task=tid, event='requeued')
+            self.log.info('TASK', f'{tid}: answer received, back in the queue for the step {self.store.task(tid)["step"]}', task=tid, event='requeued')
         self.save_svc()
         (self.store.state_dir / 'answer-journal.json').unlink(missing_ok=True)
-        return {'ok': True, 'message': f"ripresi: {', '.join(resumed) or 'nessuno'}"}
+        return {'ok': True, 'message': f"resumed: {', '.join(resumed) or 'none'}"}
 
     def hold_task(self, t):
         """Only this task waits (V23). Its new question is the way to continue; its files are free for the others."""
-        self.block(t, 'technical', 'Task messo in pausa su richiesta: ' + str((t.get('blocked') or {}).get('reason') or '')[:1500],
+        self.block(t, 'technical', 'Task put on hold as requested: ' + str((t.get('blocked') or {}).get('reason') or '')[:1500],
                    {'kind': 'task_on_hold'}, save=False)
         t.update(status=SUSPENDED, suspended_reason=f"on hold, as you asked: {t['blocked']['question']}")
         self.store.save_task(t)
@@ -2106,24 +2106,24 @@ class Service:
     def cmd_redevelop(self, tid, reason, who=None):
         task = self.task(tid)
         if not task:
-            return {'ok': False, 'error': 'task inesistente'}
+            return {'ok': False, 'error': 'the task does not exist'}
         if not isinstance(reason, str) or not reason.strip():
-            return {'ok': False, 'error': 'motivo obbligatorio'}
+            return {'ok': False, 'error': 'a reason is required'}
         if task.get('status') in ('manual', 'proposed'):
-            return {'ok': False, 'error': 'task non eseguibile'}
+            return {'ok': False, 'error': 'this task cannot be run'}
         if tid in self._process_holds:
-            return {'ok': False, 'error': 'processi da riconciliare'}
+            return {'ok': False, 'error': 'earlier processes may still be running'}
         t = self.store.task(tid) or new_task_state(tid)
         job = self.jobs.get(tid)
         if t.get('status') == DONE or t.get('integrated_sha'):
-            return {'ok': False, 'error': f'{tid} già completato'}
+            return {'ok': False, 'error': f'{tid} is already completed'}
         conflict = self.conflict_question(t)
         if ((t.get('step') == STEP_INTEGRATE and not t.get('redevelop_pending') and not conflict) or t.get('status') == RUNNING_STATUS[STEP_INTEGRATE]
                 or t.get('integration_journal') or (job and job.step == STEP_INTEGRATE)):
-            return {'ok': False, 'error': f'{tid} in integrazione'}
+            return {'ok': False, 'error': f'{tid} is being merged'}
         pending = t.get('redevelop_pending')
         if pending and (pending['reason'] != reason.strip() or (who and pending.get('by') != who)):
-            return {'ok': False, 'error': f"{tid}: redevelop già in attesa: {pending['reason']}"}
+            return {'ok': False, 'error': f"{tid}: redevelop is already waiting: {pending['reason']}"}
         if job:
             if not pending:
                 with self.store.lock:
@@ -2133,7 +2133,7 @@ class Service:
             self._held.add(tid)
             return {'ok': True, 'deferred': True, 'reason': reason.strip()}
         if t.get('publish_journal') or t.get('refresh_journal'):
-            return {'ok': False, 'error': 'operazione Git da riconciliare'}
+            return {'ok': False, 'error': 'an interrupted git operation must be completed first'}
 
         self._reset_development(t, reason)
         if conflict:
@@ -2148,7 +2148,7 @@ class Service:
             self.questions.withdraw(conflict['id'], f'Task sent back to the AI: {reason.strip()}'[:300])
         if pending:
             self._redevelop_applied(tid)
-        return {'ok': True, 'message': f'{tid} rimesso in sviluppo: {reason.strip()}'}
+        return {'ok': True, 'message': f'{tid} sent back to development: {reason.strip()}'}
 
     @staticmethod
     def _reset_development(t, reason):
@@ -2179,7 +2179,7 @@ class Service:
             new = json.loads(plan_text(self.plan))
             t = tasks_by_id(new).get(a['task'])
             if not t:
-                return {'ok': False, 'error': 'task inesistente'}
+                return {'ok': False, 'error': 'the task does not exist'}
             if cmd == 'priority-set':
                 t['priority'] = a['priority']
             elif cmd == 'task-suspend':
@@ -2187,16 +2187,16 @@ class Service:
             elif cmd == 'task-reactivate':
                 t['status'] = 'approved'
         if a.get('expected_sha') and a['expected_sha'] != (self.svc.get('plan') or {}).get('sha'):
-            return {'ok': False, 'error': 'hash del piano diverso da quello atteso: riletto il piano corrente?'}
+            return {'ok': False, 'error': 'the plan is not the expected one: read the present plan again'}
         if not (a.get('reason') or '').strip():
-            return {'ok': False, 'error': 'motivo obbligatorio'}
+            return {'ok': False, 'error': 'a reason is required'}
         errors, warnings = self.check_plan(new)
         if errors:
             return {'ok': False, 'error': '; '.join(errors)[:3000]}
         d = delta(self.plan, new)
         touched = set(d['changed']) | set(d['removed'])
         if touched & set(self._process_holds):
-            return {'ok': False, 'error': 'Riconciliare i processi prima di modificare i task coinvolti'}
+            return {'ok': False, 'error': 'Earlier processes must end before their tasks can change'}
         if touched & set(self.jobs):
             self._held |= touched  # nessun nuovo passo per questi task finché la modifica non è applicata
             return {'ok': True, 'deferred': True}
@@ -2210,14 +2210,14 @@ class Service:
                                                       'by': who, 'at': iso(self.clock.now()), 'id': f"plan-{self.svc['plan']['rev']}"})
                 self.store.save_task(s)
         self._branch_cache = {}
-        return {'ok': True, 'message': f"revisione {self.svc['plan']['rev']}", 'warnings': warnings}
+        return {'ok': True, 'message': f"revision {self.svc['plan']['rev']}", 'warnings': warnings}
 
     def cmd_integration_accept(self, who, a):
         if any(self.task(tid)['repository'] == a['repo'] for tid in self._process_holds):
-            return {'ok': False, 'error': 'Processi del repository da riconciliare'}
+            return {'ok': False, 'error': 'Earlier processes of this repository may still be running'}
         lk = self.pipeline.clone_lock(self.pipeline.integration_dir(a['repo'], a['branch']))
         if not lk.acquire(blocking=False):
-            return {'ok': False, 'error': 'clone di integrazione occupato da un passo in corso: riprovare'}
+            return {'ok': False, 'error': 'the integration clone is in use by a running step: try again'}
         try:
             return self._integration_accept(who, a)
         finally:
@@ -2227,12 +2227,12 @@ class Service:
         rid, branch = a['repo'], a['branch']
         d, rec = self.pipeline.ensure_integration(rid, branch) if self.pipeline.integration_dir(rid, branch).exists() else (None, None)
         if d is None:
-            return {'ok': False, 'error': 'clone di integrazione assente'}
+            return {'ok': False, 'error': 'the integration clone is missing'}
         g = self.pipeline.git('_integration')
         g.fetch(d)
         remote = g.remote_ref(d, branch)
         if remote is None or not g.ancestor(d, rec['head'], remote):
-            return {'ok': False, 'error': 'il remoto non discende dalla testa registrata: serve una riconciliazione manuale'}
+            return {'ok': False, 'error': 'the remote version does not descend from the recorded one: a person must reconcile them'}
         g.run(d, 'merge', '--ff-only', remote)
         old = rec['head']
         rec.update(head=remote, accepted_by=who, accepted_at=iso(self.clock.now()))
@@ -2241,5 +2241,5 @@ class Service:
         for q in self.questions.items(OPEN):
             if q.get('quarantine') == f'{rid}:{branch}':
                 self.questions.answer(q['id'], who, f'The present content of the branch was accepted ({remote[:12]}).')
-        self.log.info('INTEGRATOR', f'{branch}: nuova testa {remote[:12]} accettata da {who} (era {old[:12]})', event='integration_accept')
+        self.log.info('INTEGRATOR', f'{branch}: new version {remote[:12]} accepted by {who} (it was {old[:12]})', event='integration_accept')
         return {'ok': True}

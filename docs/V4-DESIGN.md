@@ -1,7 +1,7 @@
-# Orchestrator 4.0.0-rc1 — design e backlog
+# Orkestrator 4.0.0-rc1 — design e backlog
 
-Obiettivo della v4: rendere l'Orchestrator usabile da una persona **non esperta di informatica**
-(es. un medico che sviluppa i propri programmi) su **Windows, macOS e Linux**, senza conoscere git,
+Obiettivo della v4: rendere l'Orkestrator usabile da una persona **non esperta di informatica**
+(es. chi sviluppa da sé i propri programmi) su **Windows, macOS e Linux**, senza conoscere git,
 la riga di comando o la struttura interna del motore.
 
 Il motore 3.0.0-rc8 resta il nucleo: pipeline, gate, review, integrazione non cambiano semantica.
@@ -39,7 +39,7 @@ orchestrator/ui/            nuovo pacchetto
   platform_open.py          apertura di una nuova finestra di terminale per il log
 orchestrator/core/storage.py  modi di archiviazione (github / gdrive / local) e copia nella cartella progetto
 install.py                  installazione (solo Python), alla radice del repository
-launchers/                  ork / orchestrator (sh), ork.cmd / orchestrator.cmd, Orchestrator.command, ecc.
+launchers/                  ork / orkestrator (sh), ork.cmd / orkestrator.cmd, Orkestrator.command, ecc.
 ```
 
 ### Identità `human` (V01)
@@ -63,9 +63,9 @@ launchers/                  ork / orchestrator (sh), ork.cmd / orchestrator.cmd,
   contiene codici colore.
 
 ### Comandi semplici e finestra di log (V03)
-- Il comando per l'utente si chiama `ork` (nome breve) o `orchestrator` (nome per intero): sono equivalenti
-  in tutto (V16, vedi `docs/V4-V16.md`). Programmi di avvio `ork`/`orchestrator` (Linux/macOS) e
-  `ork.cmd`/`orchestrator.cmd` (Windows) in `launchers/`; `ork`, `ork.cmd` e `orchestrator.cmd` sono copiati
+- Il comando per l'utente si chiama `ork` (nome breve) o `orkestrator` (nome per intero, V40): sono equivalenti
+  in tutto (V16, vedi `docs/V4-V16.md`). Programmi di avvio `ork`/`orkestrator` (Linux/macOS) e
+  `ork.cmd`/`orkestrator.cmd` (Windows) in `launchers/`; `ork`, `ork.cmd` e `orkestrator.cmd` sono copiati
   anche nella cartella del motore.
 - L'istanza predefinita è salvata in un file di impostazioni utente (`home.py`: Windows
   `%APPDATA%\Orchestrator\settings.json`, macOS `~/Library/Application Support/Orchestrator/`,
@@ -95,7 +95,7 @@ launchers/                  ork / orchestrator (sh), ork.cmd / orchestrator.cmd,
 - Il menu è testabile con input e output iniettati.
 
 ### Archiviazione: GitHub, Google Drive, cartella locale (V05)
-L'utente ha **una cartella di progetto** (es. `C:\Progetto_Clinica`) che contiene sempre l'ultima
+L'utente ha **una cartella di progetto** (es. `C:\Il_mio_progetto`) che contiene sempre l'ultima
 versione approvata del programma, come **file normali, senza cartella `.git`**.
 - `storage.mode = "github"` (consigliato): il remoto è un repository GitHub, come oggi.
 - `storage.mode = "gdrive"`: se Google Drive per desktop è presente, la cartella di progetto si trova
@@ -161,10 +161,10 @@ Rifiuta di sovrascrivere un'istanza esistente senza conferma e non tocca mai un'
 Con conferma sposta **tutto** il contenuto dell'istanza (impostazioni, piano, template e stato del
 motore: `state/`, `logs/`, `control/`, ...) in `backup-<ora>/`, lasciando al loro posto i `backup-*`
 precedenti: il nuovo progetto parte vuoto e il motore non riprende il piano installato del vecchio.
-Si sostituisce solo un'istanza Orchestrator (cartella con `project.json`): ogni altra cartella non
+Si sostituisce solo un'istanza Orkestrator (cartella con `project.json`): ogni altra cartella non
 vuota è rifiutata anche con `--yes` e non viene toccata; una cartella che è o contiene la cartella
 del motore o quella delle impostazioni è sempre rifiutata. Subito prima di scrivere la procedura
-ricontrolla che l'istanza sia ancora un'istanza Orchestrator e ancora ferma.
+ricontrolla che l'istanza sia ancora un'istanza Orkestrator e ancora ferma.
 
 ### Installazione (V07)
 - L'utente scarica lo zip della release da GitHub, lo estrae, e fa doppio clic su
@@ -172,7 +172,7 @@ ricontrolla che l'istanza sia ancora un'istanza Orchestrator e ancora ferma.
   Se Python manca, `install.cmd`/`install.command` lo dicono in chiaro e aprono la pagina di download
   ufficiale (`https://www.python.org/downloads/`); su Windows propongono `winget install Python.Python.3.12`.
 - `install.py`: controlla la versione di Python; copia il motore in una cartella dedicata
-  (predefinito Windows `C:\Orchestrator`, macOS/Linux `~/Orchestrator`, modificabile);
+  (predefinito Windows `%LOCALAPPDATA%\Programs\Orkestrator`, macOS/Linux `~/Orkestrator`, modificabile);
   se git manca, propone di installarlo (Windows `winget install --id Git.Git -e`, macOS
   `xcode-select --install`, Linux mostra il comando per il gestore di pacchetti rilevato) e attende;
   crea i programmi di avvio e un'icona sul Desktop/menu (Windows `.lnk` via PowerShell, macOS
@@ -189,7 +189,7 @@ ricontrolla che l'istanza sia ancora un'istanza Orchestrator e ancora ferma.
 - `docs/guide/QUICKSTART-EN.md` e `docs/guide/GUIDA-RAPIDA-IT.md`: "per principianti", passo-passo
   con cosa si vede sullo schermo, dall'installazione di Python al primo task completato; sezione
   "Problemi comuni" (manca git, agente non autenticato, limite abbonamento, domanda aperta, PC spento
-  durante il lavoro); sezione **privacy**: non mettere mai dati di pazienti o dati personali nella
+  durante il lavoro); sezione **privacy**: non mettere mai dati di clienti o dati personali nella
   cartella di progetto né nelle descrizioni dei task, perché vengono inviati ai servizi AI.
 - README in testa con "Start here" per l'utente finale; la documentazione tecnica resta.
 

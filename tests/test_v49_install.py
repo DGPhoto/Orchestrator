@@ -1,4 +1,4 @@
-"""V49 (M1, M2): when install.py refuses, it names a command that works and an older Orchestrator."""
+"""V49 (M1, M2): when install.py refuses, it names a command that works and an older Orkestrator."""
 import os
 import re
 import shlex
@@ -101,21 +101,21 @@ class OlderOrchestrator(V07Case):
     def test_says_that_it_is_older_and_the_suggested_folder_works(self):
         old = self.old_engine(self.root / 'old')
         self.refused(old)
-        self.assertIn(f'The folder {old} contains an older Orchestrator (version 3.0.0-rc8).', self.text)
+        self.assertIn(f'The folder {old} contains an older Orkestrator (version 3.0.0-rc8).', self.text)
         self.assertIn('Nothing was changed.', self.text)
         self.assertEqual(self.install('--yes', '--target', self.suggested()), 0, self.text)
 
     def test_the_older_one_is_in_the_default_folder(self):
-        old = self.old_engine(self.home / 'Orchestrator')
+        old = self.old_engine(self.home / 'Orkestrator')
         self.refused(old)
-        self.assertEqual(self.suggested(), str(self.home / 'Orchestrator-4'))
+        self.assertEqual(self.suggested(), str(self.home / 'Orkestrator-4'))
         self.assertEqual(self.install('--yes', '--target', self.suggested()), 0, self.text)
 
     def test_a_download_of_version_4_is_not_called_older(self):
         copy = self.old_engine(self.root / 'copy', '4.0.0')
         self.refused(copy)
         self.assertNotIn('an older', self.text)
-        self.assertIn('an Orchestrator (version 4.0.0) that was not installed with this program', self.text)
+        self.assertIn('an Orkestrator (version 4.0.0) that was not installed with this program', self.text)
 
     def test_other_files_keep_the_general_message(self):
         self.target.mkdir()
@@ -128,8 +128,8 @@ class OlderOrchestrator(V07Case):
         old = self.old_engine(self.root / 'old')
         before = self.files(old)
         self.assertEqual(self.install('--uninstall', '--yes', '--target', str(old)), 1)
-        self.assertIn('No Orchestrator installation was found', self.text)
-        self.assertIn('an older Orchestrator (version 3.0.0-rc8)', self.text)
+        self.assertIn('No Orkestrator installation was found', self.text)
+        self.assertIn('an older Orkestrator (version 3.0.0-rc8)', self.text)
         self.assertNotIn('Give its folder', self.text)
         self.assertEqual(self.files(old), before)
 

@@ -206,7 +206,7 @@ class Status(MenuCase):
         self.assertTrue(lock.try_acquire())
         self.addCleanup(lock.release)
         self.ork('status')
-        self.assertIn('Orchestrator: running', self.text)
+        self.assertIn('Orkestrator: running', self.text)
         self.assertIn('Last error: none', self.text)
 
     def test_queued_request_says_where_the_reason_will_be(self):

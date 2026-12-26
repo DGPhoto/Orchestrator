@@ -70,14 +70,14 @@ class ClaudeCodeAdapter(Adapter):
         try:
             obj = strict_json(stdout)
         except ValueError:
-            return stdout, None, {'invalid': 'Envelope JSON Claude non valido'}
+            return stdout, None, {'invalid': 'The JSON reply of Claude is not valid'}
         if isinstance(obj, list):
             results = [x for x in obj if isinstance(x, dict) and x.get('type') == 'result']
             if len(results) != 1:
-                return stdout, None, {'invalid': 'Envelope Claude senza risultato univoco'}
+                return stdout, None, {'invalid': 'The reply of Claude does not have exactly one result'}
             obj = results[0]
         if not isinstance(obj, dict) or obj.get('type') != 'result':
-            return stdout, None, {'invalid': 'Envelope Claude senza risultato'}
+            return stdout, None, {'invalid': 'The reply of Claude has no result'}
         text = obj.get('result', '')
         cost = obj.get('total_cost_usd')
         if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
@@ -87,10 +87,10 @@ class ClaudeCodeAdapter(Adapter):
                 'usage': obj.get('usage') if isinstance(obj.get('usage'), dict) else {},
                 'structured_present': 'structured_output' in obj}
         if 'is_error' in obj and type(obj['is_error']) is not bool:
-            meta['invalid'] = 'Campo is_error non booleano'
+            meta['invalid'] = 'The field is_error is not true or false'
         if not isinstance(text, str):
-            meta['invalid'] = 'Campo result non testuale'
+            meta['invalid'] = 'The field result is not text'
             text = stdout
         if obj.get('subtype') == 'error_max_structured_output_retries':
-            meta['protocol_error'] = 'Tentativi di output strutturato esauriti dal provider'
+            meta['protocol_error'] = 'The provider used up its attempts to give a structured reply'
         return text, obj.get('structured_output'), meta

@@ -187,7 +187,7 @@ class Settings(Installed, V03Case):
 
     def test_menu(self):
         self.assertEqual(self.ork('menu', stdin=Keys('7', '2', '3', '0')), 0)
-        self.assertIn('Automatic updates of Orchestrator (all projects): on, stable', self.text)
+        self.assertIn('Automatic updates of Orkestrator (all projects): on, stable', self.text)
         self.assertIs(self.settings()['auto_update'], False)
         self.assertEqual(self.ork('menu', stdin=Keys('7', '2', '2', '0')), 0)
         self.assertEqual((self.settings()['auto_update'], self.settings()['update_channel']), (True, 'preview'))
@@ -405,7 +405,7 @@ class StartWithDamagedState(V03Case):
                 path.write_text(text, encoding='utf-8')
                 self.proc = FakeProc(code=2)
                 self.assertEqual(self.ork('start', '--no-log-window'), 1)
-                self.assertIn('Orchestrator could not start.', self.text)
+                self.assertIn('Orkestrator could not start.', self.text)
                 self.assertIn('state/service.json) is damaged', self.text)
                 self.assertIn('then run: ork start', self.text)
 

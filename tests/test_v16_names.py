@@ -1,4 +1,4 @@
-"""V16: the user command is ``ork`` (short name) or ``orchestrator`` (full name); the old short name is gone.
+"""V16: the user command is ``ork`` (short name) or ``orkestrator`` (full name); the old short name is gone.
 
 The launchers run for real only with ``sh`` and a stand-in ``python3`` in a private PATH (POSIX), or with
 ``cmd.exe`` and a stand-in engine package (native Windows only). Nothing is installed, no terminal opens.
@@ -34,26 +34,26 @@ def fake(folder, name, body):
 class LauncherFiles(unittest.TestCase):
     def test_short_and_full_launchers_exist_and_old_ones_are_gone(self):
         names = {p.name for p in (ROOT / 'launchers').iterdir()}
-        for name in ('ork', 'ork.cmd', 'orchestrator', 'orchestrator.cmd', 'Orchestrator.command'):
+        for name in ('ork', 'ork.cmd', 'orkestrator', 'orkestrator.cmd', 'Orkestrator.command'):
             self.assertIn(name, names)
         self.assertFalse({OLD, OLD + '.cmd'} & names)
 
     def test_full_name_is_the_same_launcher(self):
         launchers = ROOT / 'launchers'
-        self.assertEqual((launchers / 'orchestrator').read_bytes(), (launchers / 'ork').read_bytes())
-        self.assertEqual((launchers / 'orchestrator.cmd').read_bytes(), (launchers / 'ork.cmd').read_bytes())
+        self.assertEqual((launchers / 'orkestrator').read_bytes(), (launchers / 'ork').read_bytes())
+        self.assertEqual((launchers / 'orkestrator.cmd').read_bytes(), (launchers / 'ork.cmd').read_bytes())
 
     def test_launchers_call_the_ork_subcommand(self):
         launchers = ROOT / 'launchers'
-        self.assertIn('exec "$python" -m orchestrator ork "$@"', (launchers / 'orchestrator').read_text('ascii'))
-        raw = (launchers / 'orchestrator.cmd').read_bytes()
+        self.assertIn('exec "$python" -m orchestrator ork "$@"', (launchers / 'orkestrator').read_text('ascii'))
+        raw = (launchers / 'orkestrator.cmd').read_bytes()
         self.assertNotIn(b'\n', raw.replace(b'\r\n', b''))  # CRLF line endings for cmd.exe
         self.assertIn('-m orchestrator ork %*', raw.decode('ascii'))
-        self.assertIn('launchers/ork" "$@"', (launchers / 'Orchestrator.command').read_text('ascii'))
+        self.assertIn('launchers/ork" "$@"', (launchers / 'Orkestrator.command').read_text('ascii'))
 
     @unittest.skipUnless(POSIX, 'file mode')
     def test_posix_launchers_are_executable_in_the_repository(self):
-        for name in ('ork', 'orchestrator'):
+        for name in ('ork', 'orkestrator'):
             self.assertTrue(os.access(ROOT / 'launchers' / name, os.X_OK), name)
 
 
@@ -65,11 +65,11 @@ class PosixLaunchersAreEquivalent(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.engine = self.root / 'Orchestrator'
+        self.engine = self.root / 'Orkestrator'
         (self.engine / 'orchestrator').mkdir(parents=True)
         (self.engine / 'orchestrator' / '__init__.py').write_text('', encoding='utf-8')
         (self.engine / 'launchers').mkdir()
-        for name in ('ork', 'orchestrator'):
+        for name in ('ork', 'orkestrator'):
             shutil.copy2(ROOT / 'launchers' / name, self.engine / 'launchers' / name)
         shutil.copy2(ROOT / 'launchers' / 'ork', self.engine / 'ork')          # the copy made by install.py
         self.bin = self.root / 'bin'
@@ -95,7 +95,7 @@ class PosixLaunchersAreEquivalent(unittest.TestCase):
         for args in [()] + [(name,) for name in EVERY_COMMAND] + [('answer', 'Q-007', 'two words')]:
             with self.subTest(args=args):
                 short = self.run_launcher(self.engine / 'launchers' / 'ork', *args)
-                full = self.run_launcher(self.engine / 'launchers' / 'orchestrator', *args)
+                full = self.run_launcher(self.engine / 'launchers' / 'orkestrator', *args)
                 root = self.run_launcher(self.engine / 'ork', *args)
                 self.assertEqual(short, full)
                 self.assertEqual(short, root)
@@ -105,8 +105,8 @@ class PosixLaunchersAreEquivalent(unittest.TestCase):
     def test_full_name_works_through_a_symbolic_link(self):
         link_dir = self.root / 'links'
         link_dir.mkdir()
-        os.symlink(self.engine / 'launchers' / 'orchestrator', link_dir / 'orchestrator')
-        self.assertEqual(self.run_launcher(link_dir / 'orchestrator', 'status'),
+        os.symlink(self.engine / 'launchers' / 'orkestrator', link_dir / 'orkestrator')
+        self.assertEqual(self.run_launcher(link_dir / 'orkestrator', 'status'),
                          self.run_launcher(self.engine / 'launchers' / 'ork', 'status'))
 
 
@@ -119,41 +119,41 @@ class PosixLaunchersWithTheRealEngine(unittest.TestCase):
                    'HOME': str(tmp), 'XDG_CONFIG_HOME': str(tmp / 'cfg'), 'PYTHONDONTWRITEBYTECODE': '1',
                    'NO_COLOR': '1'}
             results = {}
-            for name in ('ork', 'orchestrator'):
+            for name in ('ork', 'orkestrator'):
                 for args in (('version',), ('help',), ('status',), ('nonsense',)):
                     done = subprocess.run(['sh', str(ROOT / 'launchers' / name), *args], cwd=tmp, env=env,
                                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
                     results.setdefault(args, []).append((done.returncode, done.stdout, done.stderr))
             for args, (short, full) in results.items():
                 self.assertEqual(short, full, args)
-            self.assertIn(f'Orchestrator {__version__}', results[('version',)][0][1])
+            self.assertIn(f'Orkestrator {__version__}', results[('version',)][0][1])
             self.assertIn('ork new-project', results[('status',)][0][2])
 
 
 @unittest.skipUnless(os.name == 'nt', 'cmd.exe exists only on Windows')
 class WindowsLaunchersInTheEngineFolder(unittest.TestCase):
-    """In the engine folder there is a folder "orchestrator" (the engine) and the file "orchestrator.cmd".
-    Typing "orchestrator" there must run orchestrator.cmd, exactly like "ork"."""
+    """In the engine folder there is a folder "orchestrator" (the engine) and the file "orkestrator.cmd".
+    Typing "orkestrator" there must run orkestrator.cmd, exactly like "ork"."""
 
     def test_full_name_runs_the_cmd_file_not_the_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
-            engine = Path(tmp) / 'Orchestrator'
+            engine = Path(tmp) / 'Orkestrator'
             (engine / 'orchestrator').mkdir(parents=True)
             (engine / 'orchestrator' / '__init__.py').write_text('', encoding='utf-8')
             (engine / 'orchestrator' / '__main__.py').write_text(
                 'import sys\nprint("engine", " ".join(sys.argv[1:]))\nsys.exit(4)\n', encoding='utf-8')
-            for name in ('ork', 'ork.cmd', 'orchestrator.cmd'):
+            for name in ('ork', 'ork.cmd', 'orkestrator.cmd'):
                 shutil.copy2(ROOT / 'launchers' / name, engine / name)
             env = {k: v for k, v in os.environ.items() if k.upper() not in ('PYTHONPATH', 'PYTHONHOME')}
             env['PATH'] = os.pathsep.join([str(Path(sys.executable).parent), env.get('PATH', '')])
             env['PYTHONDONTWRITEBYTECODE'] = '1'
             out = {}
-            for name in ('ork', 'orchestrator', 'ork.cmd', 'orchestrator.cmd'):
+            for name in ('ork', 'orkestrator', 'ork.cmd', 'orkestrator.cmd'):
                 done = subprocess.run(['cmd.exe', '/d', '/c', f'{name} status --now'], cwd=str(engine), env=env,
                                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
                 out[name] = (done.returncode, done.stdout.strip())
             self.assertEqual(out['ork'], (4, 'engine ork status --now'))
-            for name in ('orchestrator', 'ork.cmd', 'orchestrator.cmd'):
+            for name in ('orkestrator', 'ork.cmd', 'orkestrator.cmd'):
                 self.assertEqual(out[name], out['ork'], name)
 
 
@@ -199,7 +199,7 @@ class UserText(V03Case):
     def test_help_presents_both_names_and_uses_the_short_one(self):
         self.assertEqual(self.ork('help'), 0)
         top = '\n'.join(self.text.splitlines()[:2])
-        self.assertIn('ork is the short name of orchestrator', top)
+        self.assertIn('ork is the short name of orkestrator', top)
         self.assertIn('ork start', self.text)
         self.assertIsNone(OLD_WORD.search(self.text))
         self.assertEqual(commands.parser().prog, 'ork')
@@ -226,7 +226,7 @@ class UserText(V03Case):
 class ReleaseWithBothNames(V07Case):
     def make_release(self, folder, version):
         folder = super().make_release(folder, version)
-        for name in ('orchestrator', 'orchestrator.cmd'):
+        for name in ('orkestrator', 'orkestrator.cmd'):
             shutil.copy2(ROOT / 'launchers' / name, folder / 'launchers' / name)
         return folder
 
@@ -240,14 +240,14 @@ class Installer(ReleaseWithBothNames):
 
     def test_root_gets_both_windows_names_and_the_engine_folder_is_kept(self):
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
-        for name in ('ork.cmd', 'orchestrator.cmd'):
+        for name in ('ork.cmd', 'orkestrator.cmd'):
             self.assertEqual((self.target / name).read_bytes(), (ROOT / 'launchers' / name).read_bytes())
         self.assertTrue((self.target / 'orchestrator' / '__init__.py').is_file(), 'the engine folder is intact')
-        self.assertTrue((self.target / 'launchers' / 'orchestrator').is_file())
-        self.assertIn('orchestrator.cmd', self.manifest()['items'])
+        self.assertTrue((self.target / 'launchers' / 'orkestrator').is_file())
+        self.assertIn('orkestrator.cmd', self.manifest()['items'])
         self.assertNotIn('orchestrator', installer.ROOT_LAUNCHERS, 'would replace the engine folder')
         self.assertFalse((self.target / (OLD + '.cmd')).exists())
-        self.assertIn('ork.cmd', [a for argv in self.ex.calls for a in argv if 'Orchestrator.lnk' in a][0])
+        self.assertIn('ork.cmd', [a for argv in self.ex.calls for a in argv if 'Orkestrator.lnk' in a][0])
         self.assertIsNone(OLD_WORD.search(self.text))
         [doctor] = [argv for argv, _ in self.ex.runs if 'doctor' in argv]
         self.assertEqual(doctor[-2:], ['ork', 'doctor'])
@@ -256,18 +256,18 @@ class Installer(ReleaseWithBothNames):
         self.assertEqual(self.install('--yes', '--no-path', '--no-shortcuts', '--target', str(self.target),
                                       platform='linux'), 0, self.text)
         if POSIX:
-            self.assertTrue(os.access(self.target / 'launchers' / 'orchestrator', os.X_OK))
+            self.assertTrue(os.access(self.target / 'launchers' / 'orkestrator', os.X_OK))
         self.assertTrue((self.target / 'orchestrator').is_dir())
 
 
 class PosixPathHasBothNames(ReleaseWithBothNames):
-    """Linux and macOS: the PATH block of the shell profile makes both "ork" and "orchestrator" typeable."""
+    """Linux and macOS: the PATH block of the shell profile makes both "ork" and "orkestrator" typeable."""
     platform = 'linux'
 
     def resolve(self, profile_text):
         if os.name == 'nt':
             self.skipTest('POSIX shell profile')
-        script = profile_text + '\ncommand -v ork; command -v orchestrator'
+        script = profile_text + '\ncommand -v ork; command -v orkestrator'
         done = subprocess.run(['sh', '-c', script], capture_output=True, text=True,
                               env={'PATH': '/usr/bin:/bin'}, timeout=30)
         return done.stdout.splitlines()
@@ -280,7 +280,7 @@ class PosixPathHasBothNames(ReleaseWithBothNames):
     def test_installed_profile_finds_both_names(self):
         self.assertEqual(self.install('--yes', '--no-shortcuts', '--target', str(self.target)), 0, self.text)
         found = self.resolve((self.home / '.profile').read_text(encoding='utf-8'))
-        self.assertEqual(found, [str(self.target / 'ork'), str(self.target / 'launchers' / 'orchestrator')])
+        self.assertEqual(found, [str(self.target / 'ork'), str(self.target / 'launchers' / 'orkestrator')])
 
     def test_update_rewrites_a_block_written_before_this_change(self):
         self.assertEqual(self.install('--yes', '--no-shortcuts', '--target', str(self.target)), 0, self.text)
@@ -294,7 +294,7 @@ class PosixPathHasBothNames(ReleaseWithBothNames):
         self.assertTrue(text.startswith('# mine\n'))
         self.assertEqual(text.count(installer.PROFILE_BEGIN), 1)
         found = self.resolve(text)
-        self.assertEqual(found, [str(self.target / 'ork'), str(self.target / 'launchers' / 'orchestrator')])
+        self.assertEqual(found, [str(self.target / 'ork'), str(self.target / 'launchers' / 'orkestrator')])
 
 
 def v4_files():

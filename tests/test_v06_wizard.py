@@ -372,7 +372,7 @@ class EmptyRepositoryWithRealGit(WizardCase):
     def test_readme_when_there_are_no_files(self):
         keys = Keys('My app', '', '1', str(self.bare), '', *('',) * 6)
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
-        self.assertIn('It is empty: Orchestrator will put a first version in it.', self.text)
+        self.assertIn('It is empty: Orkestrator will put a first version in it.', self.text)
         self.assertEqual(self.files(), ['README.md'])
 
     def test_existing_history_is_not_touched(self):
@@ -426,7 +426,7 @@ class Choices(WizardCase):
         data['roles']['reviewer'] = data['roles']['coder']
         with self.assertRaises(ConfigError) as ctx:
             ProjectConfig(data, self.root)
-        self.assertIn('coder e reviewer devono essere agenti distinti', str(ctx.exception))
+        self.assertIn('the coder and the reviewer must be two different agents', str(ctx.exception))
 
     def test_unsigned_codex_is_reported(self):
         self.codex_signed_in = False
@@ -538,7 +538,7 @@ class ExistingProject(WizardCase):
         args = ('--name', 'My app', '--storage', 'github', '--github-url', GITHUB, '--yes',
                 '--instance-dir', str(other))
         self.assertNotEqual(self.new(*args), 0)
-        self.assertIn('not an Orchestrator project', self.text)
+        self.assertIn('not an Orkestrator project', self.text)
         self.assertNotIn('A project already exists', self.text)
         self.assertEqual(self.snapshot(other), before)
         self.assertIsNone(home.default_instance(self.system().settings))
@@ -549,7 +549,7 @@ class ExistingProject(WizardCase):
         (instance / 'notes.txt').write_text('mine', encoding='utf-8')
         keys = Keys('My app', 'Other app', '2', '', 'y', '', '', '', '', '', '')
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
-        self.assertIn('not an Orchestrator project', self.text)
+        self.assertIn('not an Orkestrator project', self.text)
         self.assertEqual(sorted(p.name for p in instance.iterdir()), ['notes.txt'])
         self.assert_complete(self.engine_instances / 'other-app')
 

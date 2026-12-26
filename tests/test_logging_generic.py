@@ -24,7 +24,7 @@ class Logging(Env):
         svc = self.service()
         svc.tick()
         text = (self.instance / 'logs' / 'orchestrator.log').read_text()
-        self.assertRegex(text, r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z INFO +T1 +T1: avvio passo develop')
+        self.assertRegex(text, r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z INFO +T1 +T1: step develop started')
         self.clock.advance(400)
         self.run_ticks(svc, 10)
         rows = list(read_events(self.instance / 'logs'))
@@ -70,7 +70,7 @@ class Logging(Env):
         (self.instance / 'dashboard.html').mkdir()
         self.run_ticks(svc, 8)
         self.assertEqual(self.tstate(svc, 'T1')['status'], 'DONE')
-        self.assertIn('non aggiornato', (self.instance / 'logs' / 'orchestrator.log').read_text())
+        self.assertIn('dashboard.html not updated', (self.instance / 'logs' / 'orchestrator.log').read_text())
 
     def test_48_temporary_write_error_retried(self):
         log = EventLog(self.root / 'w', 'p', echo=False)
@@ -142,10 +142,10 @@ class Generic(Env):
     def test_54_invalid_configs_rejected(self):
         base = self.project()
         for mutate, needle in (
-            (lambda d: d['roles'].update(reviewer='alpha'), 'distinti'),
-            (lambda d: d['repositories']['app']['integration_branches'].update(main={}), 'protetto'),
-            (lambda d: d.update(env={'set': {'TOKEN': 'abc'}}), 'chiaro'),
-            (lambda d: d['roles'].update(coder='ghost'), 'non configurato'),
+            (lambda d: d['roles'].update(reviewer='alpha'), 'must be two different agents'),
+            (lambda d: d['repositories']['app']['integration_branches'].update(main={}), 'is protected'),
+            (lambda d: d.update(env={'set': {'TOKEN': 'abc'}}), 'never the value itself'),
+            (lambda d: d['roles'].update(coder='ghost'), 'is not configured'),
             (lambda d: d['agents']['alpha'].update(capabilities=['review']), 'code'),
         ):
             d = read_json(self.instance / 'project.json')
@@ -156,7 +156,10 @@ class Generic(Env):
         ProjectConfig(base, self.instance)
 
     def test_55_engine_has_no_project_or_product_references(self):
-        banned = re.compile(r'(?i)\b(oktaware|oktabooks|claude|codex|anthropic|openai|tutor|david|marco|sara|feature/poc2)\b')
+        # Names of real projects or people are never written here: whoever wants to check them too lists them,
+        # separated by commas, in the environment variable ORCH_BANNED_NAMES (V40).
+        private = [re.escape(n.strip()) for n in os.environ.get('ORCH_BANNED_NAMES', '').split(',') if n.strip()]
+        banned = re.compile(r'(?i)\b(' + '|'.join(['claude', 'codex', 'anthropic', 'openai', 'feature/poc2', *private]) + r')\b')
         for f in (ROOT / 'orchestrator' / 'core').glob('*.py'):
             hits = banned.findall(f.read_text(encoding='utf-8'))
             self.assertEqual(hits, [], f'{f.name}: {hits}')

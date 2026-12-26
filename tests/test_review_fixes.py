@@ -95,7 +95,7 @@ class Security(Env):
         self.run_ticks(svc, 4)
         t = self.tstate(svc, 'T1')
         self.assertEqual(t['status'], 'BLOCKED_TECHNICAL')
-        self.assertIn('configurazione Git', t['blocked']['reason'])
+        self.assertIn('changed the git settings', t['blocked']['reason'])
 
     def test_c1_unsigned_or_forged_requests_rejected(self):
         svc = self.service()
@@ -123,7 +123,7 @@ class ScopeAndDiscard(Env):
         new['tasks'][0]['allowed_paths'] = ['src/b.txt']
         r = self.control(svc, 'plan-apply', plan=new, reason='restringo')
         self.assertFalse(r['ok'])
-        self.assertIn('perimetro può solo estendersi', r['error'])
+        self.assertIn('allowed paths can only grow', r['error'])
 
 
 class Concurrency(Env):

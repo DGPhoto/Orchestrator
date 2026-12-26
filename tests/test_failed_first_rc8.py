@@ -180,7 +180,7 @@ assert (temp/'same.txt').read_text()==name
                 link.symlink_to(target)
                 results, steps = run_validation({'steps':[suite(case('A'))]},self.src,self.logs,{})
                 self.assertFalse(validation_ok(results,steps))
-                self.assertIn('Link non isolabile',results[0]['tail'])
+                self.assertIn('Link that cannot be isolated',results[0]['tail'])
                 self.assertNotIn('progress',results[0]); link.unlink()
 
     def test_timeout_not_progress_and_pending_subset_not_green(self):

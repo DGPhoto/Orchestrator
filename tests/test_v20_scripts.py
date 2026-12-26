@@ -133,11 +133,11 @@ class LaunchersUseTheCheckedPython(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.engine = self.root / 'Orchestrator'
+        self.engine = self.root / 'Orkestrator'
         (self.engine / 'orchestrator').mkdir(parents=True)
         (self.engine / 'orchestrator' / '__init__.py').write_text('', encoding='utf-8')
         (self.engine / 'launchers').mkdir()
-        for name in ('ork', 'orchestrator', 'Orchestrator.command'):
+        for name in ('ork', 'orkestrator', 'Orkestrator.command'):
             shutil.copy2(ROOT / 'launchers' / name, self.engine / 'launchers' / name)
         shutil.copy2(ROOT / 'launchers' / 'ork', self.engine / 'ork')
         self.bin = self.root / 'bin'
@@ -174,7 +174,7 @@ class LaunchersUseTheCheckedPython(unittest.TestCase):
         self.python(self.bin, 'python3', ok=False)               # an old python3 first in PATH
         chosen = self.python(self.framework, 'python3.12', ok=True)
         self.save(str(chosen))
-        for launcher in (self.engine / 'ork', self.engine / 'launchers' / 'orchestrator'):
+        for launcher in (self.engine / 'ork', self.engine / 'launchers' / 'orkestrator'):
             done, calls = self.run_launcher(launcher, 'status')
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(calls, ['python3.12 -m orchestrator ork status'])
@@ -182,7 +182,7 @@ class LaunchersUseTheCheckedPython(unittest.TestCase):
     def test_window_launcher_too(self):
         self.python(self.bin, 'python3', ok=False)
         self.save(str(self.python(self.framework, 'python3.12', ok=True)))
-        done, calls = self.run_launcher(self.engine / 'launchers' / 'Orchestrator.command')
+        done, calls = self.run_launcher(self.engine / 'launchers' / 'Orkestrator.command')
         self.assertEqual(calls, ['python3.12 -m orchestrator ork'])
 
     def test_without_saved_python_an_old_one_is_skipped(self):
@@ -209,7 +209,7 @@ class LaunchersUseTheCheckedPython(unittest.TestCase):
 
 class WindowsLauncherText(unittest.TestCase):
     def test_saved_python_comes_first_and_is_checked(self):
-        for name in ('ork.cmd', 'orchestrator.cmd'):
+        for name in ('ork.cmd', 'orkestrator.cmd'):
             lines = (ROOT / 'launchers' / name).read_bytes().decode('ascii').split('\r\n')
             saved = next(i for i, line in enumerate(lines) if 'set /p SAVED=<"%ENGINE%launchers\\python-path"' in line)
             check = next(i for i, line in enumerate(lines) if line.startswith('if defined SAVED'))

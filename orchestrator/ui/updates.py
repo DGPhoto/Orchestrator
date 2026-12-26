@@ -19,13 +19,14 @@ from ..core.multiproject import PAUSED, RUNNING, STARTING, STOPPED, UNKNOWN, pro
 from ..core.util import INSTALL_MANIFEST, INSTALL_USERS, is_locked, pid_alive as _pid_alive, write_json
 from . import home
 
-REPOSITORY = 'https://github.com/DGPhoto/Orchestrator.git'   # where the versions of this program are published
+REPOSITORY = 'https://github.com/DGPhoto/Orkestrator.git'   # where the versions of this program are published
+OLD_REPOSITORIES = ('https://github.com/DGPhoto/Orchestrator.git',)  # the same place, under its earlier name (V40)
 CHANNELS = ('stable', 'preview')
 CHANNEL_TEXT = {'stable': 'finished versions only', 'preview': 'also trial versions, which may have more problems'}
 CHECK_SECONDS = 3600
 MIN_CHECK_SECONDS = 60
 WAIT_SECONDS = 600          # ork update: how long it follows an installation
-NOT_INSTALLED = ('This copy of Orchestrator does not update itself: it was not installed with the installation '
+NOT_INSTALLED = ('This copy of Orkestrator does not update itself: it was not installed with the installation '
                  'program. Get a new version by downloading it and starting its installation.')
 
 
@@ -81,9 +82,13 @@ def read_policy(base):
              and isinstance(repository, str) and bool(repository.strip()))
     if not right:
         return Policy(auto=False, channel=channel if channel in CHANNELS else 'stable', damaged=True)
-    return Policy(auto, channel, max(MIN_CHECK_SECONDS, seconds), repository,
+    return Policy(auto, channel, max(MIN_CHECK_SECONDS, seconds), current_repository(repository),
                   _program(data.get('python'), sys.executable), _program(data.get('git'), 'git'),
                   data.get('asked') is True)
+
+
+def current_repository(address):
+    return REPOSITORY if address in OLD_REPOSITORIES else address
 
 
 def new_settings(base, python=None, git=None, previous=None):
@@ -91,6 +96,7 @@ def new_settings(base, python=None, git=None, previous=None):
     previous = previous if isinstance(previous, dict) else {}
     data = {'schema': 1, 'auto_update': True, 'update_channel': 'stable', 'release_poll_seconds': CHECK_SECONDS,
             'repository': REPOSITORY, **previous}
+    data['repository'] = current_repository(data['repository'])
     data.update(runtime=str(runtime(base)), python=str(python or sys.executable), git=str(git or 'git'))
     return data
 
@@ -498,7 +504,7 @@ def cmd_update(a, ctx, source=None):
             ctx.sleep(1)
     except KeyboardInterrupt:
         ctx.write('')
-        ctx.write('An installation that has begun goes on by itself while Orchestrator is running. '
+        ctx.write('An installation that has begun goes on by itself while Orkestrator is running. '
                   'See its result with: ork update', 'WARN')
         return 130
 
@@ -532,7 +538,7 @@ def cmd_settings(a, ctx):
     except OSError as ex:
         raise Stop(f'The settings could not be saved in {settings_file(ctx.engine)}: {computer_reason(ex)}.', 1) from ex
     ctx.write('Saved. Automatic updates: ' + policy_text(policy), 'OK')
-    ctx.write('This is valid for all the projects on this computer that use this Orchestrator.')
+    ctx.write('This is valid for all the projects on this computer that use this Orkestrator.')
     return 0
 
 
@@ -549,5 +555,5 @@ def choice_of(policy):
 
 def ask_updates(io, current):
     """The question of the wizard and of the menu. ``io``: menu.Menu."""
-    return io.ask_choice('Should Orchestrator install its new versions by itself, between two pieces of work?',
+    return io.ask_choice('Should Orkestrator install its new versions by itself, between two pieces of work?',
                          UPDATE_CHOICES, current)

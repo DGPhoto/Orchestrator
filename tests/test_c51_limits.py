@@ -54,8 +54,8 @@ class ProviderLimits(unittest.TestCase):
         self.services.temporary('dev', WAITING_QUOTA, result.detail, result.reset_at, [900])
         restored = Services(self.store, self.clock, Mock())
         restored.repair_waits({})
-        self.assertIn('sessione 91%', restored.status('dev'))
-        self.assertIn('settimana 20%', restored.status('dev'))
+        self.assertIn('session 91%', restored.status('dev'))
+        self.assertIn('week 20%', restored.status('dev'))
         self.assertEqual(restored.get('dev')['until'], NOW + 120)
         self.clock.now.return_value = NOW + 179
         self.assertFalse(restored.usable('dev'))
@@ -86,7 +86,7 @@ class ProviderLimits(unittest.TestCase):
             for reset in calls:
                 self.services.temporary(sid, WAITING_QUOTA, 'usage limit', reset, [900])
             self.assertEqual(self.services.get(sid)['next_attempt'], NOW + 180)
-            self.assertIn('sessione 100%', self.services.status(sid))
+            self.assertIn('session 100%', self.services.status(sid))
 
     def test_exact_weekly_overrides_rounded(self):
         self.session(100, 100)
@@ -113,7 +113,7 @@ class ProviderLimits(unittest.TestCase):
         cmd = [sys.executable, '-c', f'print({output!r})']
         adapter = ClaudeCodeAdapter('other', {'quota': {'usage_command': cmd}}, {}, self.clock)
         windows = adapter.limits(NOW)
-        self.assertIn('sessione 30% usata, reset 2026-12-12T16:00:00Z', describe(windows))
+        self.assertIn('session 30% used, reset 2026-12-12T16:00:00Z', describe(windows))
         self.assertEqual(blocking_reset(windows), NOW + 106140)
         self.services.temporary('other', WAITING_QUOTA, '', blocking_reset(windows), [900])
         self.assertEqual(self.services.get('other')['next_attempt'], NOW + 106200)
@@ -170,8 +170,8 @@ class WaitingStatus(Env):
         output = StringIO()
         with redirect_stdout(output):
             cmd_status(self.instance)
-        self.assertIn('sessione 94%', output.getvalue())
-        self.assertIn('settimana 21%', output.getvalue())
+        self.assertIn('session 94%', output.getvalue())
+        self.assertIn('week 21%', output.getvalue())
         self.assertIn(iso(now + 240), output.getvalue())
         self.clock.advance(240)
         self.run_ticks(svc, 2)
@@ -194,10 +194,10 @@ class WaitingStatus(Env):
         with patch('orchestrator.cli.time.time', return_value=NOW), redirect_stdout(output), \
                 patch('orchestrator.adapters.quota_reset.ZoneInfo', return_value=dt.timezone.utc):
             self.assertEqual(cmd_status(self.instance), 0)
-        self.assertIn('Limiti alpha: sessione 18%', output.getvalue())
-        self.assertIn('settimana 32%', output.getvalue())
-        self.assertIn('Limiti beta: sessione 41%', output.getvalue())
-        self.assertIn('settimana 63%', output.getvalue())
+        self.assertIn('Limits alpha: session 18%', output.getvalue())
+        self.assertIn('week 32%', output.getvalue())
+        self.assertIn('Limits beta: session 41%', output.getvalue())
+        self.assertIn('week 63%', output.getvalue())
 
     def test_weekly_gate_before_launch_and_one_probe_per_dispatch(self):
         config = self.project()

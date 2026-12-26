@@ -79,13 +79,13 @@ class PrivacyTests(unittest.TestCase):
 
     def test_instance_and_options_paths_in_files_use_tilde(self):
         home = Path(self.instance).parent
-        history.open_session(self.instance, {'folder': str(home / 'Clinic')}, self.clock, home=home, boot=1.0)
+        history.open_session(self.instance, {'folder': str(home / 'Library')}, self.clock, home=home, boot=1.0)
         text = self.files()
         self.assertNotIn(str(home), text)
         last = history.last_session(self.instance)
         self.assertEqual(Path(last['instance']).parts, ('~', 'inst'))
-        self.assertEqual(Path(last['options']['folder']).parts, ('~', 'Clinic'))
-        self.assertEqual(Path(last['options']['folder'].replace('~', str(home), 1)), home / 'Clinic')
+        self.assertEqual(Path(last['options']['folder']).parts, ('~', 'Library'))
+        self.assertEqual(Path(last['options']['folder'].replace('~', str(home), 1)), home / 'Library')
 
     def test_unicode_is_kept_as_utf8(self):
         sid = history.open_session(self.instance, {}, self.clock, home='/h', boot=1.0)

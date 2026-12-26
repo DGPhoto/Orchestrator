@@ -114,7 +114,7 @@ class InstallerSeesEveryEngine(Base):
         use = InstallationUse(self.target, external, 'supervise').acquire()
         try:
             self.assertEqual(action(), installer.EXIT_BUSY, self.text)
-            self.assertIn(f'Orchestrator is running from {self.target} for: {external} (process {os.getpid()})',
+            self.assertIn(f'Orkestrator is running from {self.target} for: {external} (process {os.getpid()})',
                           self.text)
             self.assertIn('ork stop', self.text)
         finally:
@@ -237,7 +237,7 @@ class IconsAreAsked(Base):
     def setUp(self):
         super().setUp()
         (self.home / 'Desktop').mkdir()
-        self.icon = self.home / 'Desktop' / 'orchestrator.desktop'
+        self.icon = self.home / 'Desktop' / 'orkestrator.desktop'
 
     def icon_prompts(self):
         return [p for p in self.prompts if 'icon' in p]
@@ -245,7 +245,7 @@ class IconsAreAsked(Base):
     def test_enter_accepts_the_icons(self):
         self.answers = ['', 'n', 'n']                          # icons: Enter, PATH: no, first project: no
         self.assertEqual(self.install('--target', str(self.target)), 0, self.text)
-        self.assertEqual(self.icon_prompts(), ['Add an Orchestrator icon to your desktop and menu? [Y/n] '])
+        self.assertEqual(self.icon_prompts(), ['Add an Orkestrator icon to your desktop and menu? [Y/n] '])
         self.assertTrue(self.icon.is_file())
         self.assertTrue(self.manifest()['shortcuts_wanted'])
 
@@ -279,7 +279,7 @@ class IconsAreAsked(Base):
     def test_yes_option_and_no_shortcuts_option(self):
         self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
         self.assertTrue(self.icon.is_file())
-        self.assertIn('Add an Orchestrator icon to your desktop and menu? [Y/n] yes (--yes)', self.text)
+        self.assertIn('Add an Orkestrator icon to your desktop and menu? [Y/n] yes (--yes)', self.text)
         self.assertEqual(self.install('--uninstall', '--yes', '--target', str(self.target)), 0, self.text)
         self.assertEqual(self.install('--yes', '--no-shortcuts', '--target', str(self.target)), 0, self.text)
         self.assertFalse(self.icon.exists())

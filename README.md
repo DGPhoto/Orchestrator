@@ -1,8 +1,8 @@
-# Orchestrator
+# Orkestrator
 
 ## Start here
 
-New to Orchestrator, or never used a command line? Follow the step-by-step guide for beginners,
+New to Orkestrator, or never used a command line? Follow the step-by-step guide for beginners,
 from installing Python to your first finished task:
 
 - English: [docs/guide/QUICKSTART-EN.md](docs/guide/QUICKSTART-EN.md)

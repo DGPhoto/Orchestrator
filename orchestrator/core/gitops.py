@@ -148,7 +148,7 @@ class Git:
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             if self.stop_check and self.stop_check():
-                raise StopRequested('STOP o PAUSA durante attesa di rete')
+                raise StopRequested('Stop or pause while waiting for the network')
             (self.sleeper or time.sleep)(min(5, max(0, end - time.monotonic())))
 
     def _process(self, cwd, pre, args, timeout=None, answers=(0,)):
@@ -188,7 +188,7 @@ class Git:
         for attempt in range(len(delays) + 1):
             r = self._process(cwd, pre, args, timeout)
             if r.cancelled:
-                raise StopRequested('STOP durante Git; verificare il journal al riavvio')
+                raise StopRequested('Stop during a git command; its record is checked at the next start')
             transient = network and r.returncode != 0 and (r.timed_out or bool(NET.search(r.stderr)))
             if r.returncode == 0 and not r.timed_out:
                 return r
@@ -198,7 +198,7 @@ class Git:
                 self._wait(delays[attempt])
                 continue
             if transient:
-                raise NetworkUnavailable(f'git {args[0]}: rete non disponibile dopo {attempt + 1} tentativi; log {r.stderr_path}')
+                raise NetworkUnavailable(f'git {args[0]}: network not available after {attempt + 1} attempts; log {r.stderr_path}')
             if check:
                 raise GitError(f"git {' '.join(args[:2])}: exit {r.returncode}; log {r.stdout_path} / {r.stderr_path}\n{r.stderr[-800:]}")
             return r
@@ -207,7 +207,7 @@ class Git:
         # Exit code 1 of a question means "no" (merge-base --is-ancestor, diff --quiet).
         r = self._process(cwd, (), args, answers=(0, 1) if read_only(args) else (0,))
         if r.cancelled:
-            raise StopRequested('STOP durante Git')
+            raise StopRequested('STOP during Git')
         return -1 if r.timed_out else r.returncode
 
     # --- interrogazioni
@@ -231,7 +231,7 @@ class Git:
     def require_branch(self, cwd, branch):
         result = self._run_result(cwd, 'branch', '--show-current', check=False)
         if result.returncode or result.timed_out or result.stdout.strip() != branch:
-            raise IntegrityError(f'Branch inatteso in {cwd}: atteso {branch}; {self._evidence(result)}')
+            raise IntegrityError(f'Unexpected branch in {cwd}: expected {branch}; {self._evidence(result)}')
 
     def switch_verified(self, cwd, branch, expected_sha, track=None):
         """Verify branch AND exact commit before publishing or adopting a fresh clone.
@@ -242,12 +242,12 @@ class Git:
         args = ('--track', track) if track is not None else (expected_sha,)
         switched = self._run_result(cwd, 'switch', '-c', branch, *args, check=False)
         if switched.returncode or switched.timed_out:
-            raise IntegrityError(f'Switch fallito in {cwd}: atteso {branch}; {self._evidence(switched)}')
+            raise IntegrityError(f'Could not switch branch in {cwd}: expected {branch}; {self._evidence(switched)}')
         try:
             self.require_branch(cwd, branch)
             head = self._run_result(cwd, 'rev-parse', 'HEAD', check=False)
             if head.returncode or head.timed_out or head.stdout.strip() != expected_sha:
-                raise IntegrityError(f'HEAD inatteso in {cwd}: atteso {expected_sha}; {self._evidence(head)}')
+                raise IntegrityError(f'Unexpected HEAD in {cwd}: expected {expected_sha}; {self._evidence(head)}')
         except (IntegrityError, GitError) as ex:
             raise IntegrityError(f'{ex}; switch: {self._evidence(switched)}') from ex
 
@@ -259,7 +259,7 @@ class Git:
             return self.switch_verified(cwd, branch, expected_sha, track=track)
         head = self._run_result(cwd, 'rev-parse', 'HEAD', check=False)
         if head.returncode or head.timed_out or head.stdout.strip() != expected_sha:
-            raise IntegrityError(f'HEAD inatteso in {cwd}: atteso {expected_sha}; {self._evidence(head)}')
+            raise IntegrityError(f'Unexpected HEAD in {cwd}: expected {expected_sha}; {self._evidence(head)}')
 
     def remote_url(self, cwd):
         return self.run(cwd, 'remote', 'get-url', 'origin')
@@ -297,7 +297,7 @@ class Git:
         bad = [x for x in paths if not inside_root(cwd, x) or not (perimeter.allowed(x) or x in extra)
                or (Path(cwd) / x).is_symlink()]
         if bad and not prune:
-            raise IntegrityError(f'File fuori perimetro: {bad}')
+            raise IntegrityError(f'Files outside the allowed paths: {bad}')
         for x in bad:
             self.discard(cwd, x, x in tracked, ref)
         return [x for x in paths if x not in bad], bad
@@ -317,7 +317,7 @@ class Git:
 
     def discard(self, cwd, name, tracked, ref='HEAD'):
         if not inside_root(cwd, name):
-            raise IntegrityError(f'Percorso oltre la radice del repo, non lo tocco: {name!r}')
+            raise IntegrityError(f'Path outside the repository, left as it is: {name!r}')
         full = Path(cwd) / name
         self.keep_copy(cwd, name)
         if tracked:
@@ -372,7 +372,7 @@ class Git:
         self.unlock(cwd)
         current = self.branch(cwd)
         if current not in (old, new):
-            raise IntegrityError(f'Branch inatteso in {cwd}: {current}, attesi {old} o {new}')
+            raise IntegrityError(f'Unexpected branch in {cwd}: {current}, expected {old} or {new}')
         if not self.clean(cwd) or self.incomplete_operation(cwd):
             self.restore(cwd, keep=())
         if current != new:
@@ -381,7 +381,7 @@ class Git:
             else:
                 self.switch_verified(cwd, new, base)
         if self.sha(cwd) != base:
-            raise IntegrityError(f'{new}: commit di partenza inatteso')
+            raise IntegrityError(f'{new}: unexpected start commit')
 
     # --- scritture
     def clone(self, parent, url, dest):
@@ -398,10 +398,10 @@ class Git:
         self.fetch(cwd)
         if self.run(cwd, 'branch', '-r', '--list', f'origin/{branch}'):
             if not self.ancestor(cwd, f'origin/{branch}', 'HEAD'):
-                raise IntegrityError(f'{branch}: remoto avanzato o divergente; nessun reset o force push')
+                raise IntegrityError(f'{branch}: the remote branch moved or diverged; it is never reset or overwritten')
 
     def push(self, cwd, branch, allowed_branches, protected):
         self.require_branch(cwd, branch)
         if branch in protected or branch not in allowed_branches:
-            raise IntegrityError(f'Push vietato su {branch}')
+            raise IntegrityError(f'Push not allowed on {branch}')
         self.run(cwd, 'push', 'origin', f'HEAD:refs/heads/{branch}')

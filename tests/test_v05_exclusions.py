@@ -304,7 +304,7 @@ class FolderNotAvailable(StorageEnv):
 
     def test_mass_deletion_warns_and_does_not_recommend_import(self):
         svc = self.service()
-        for rel in ('base.txt', 'src/keep.txt', 'cartella con spazi/nota del medico.txt',
+        for rel in ('base.txt', 'src/keep.txt', 'cartella con spazi/nota del lettore.txt',
                     'docs/Relazione finale àèìòù.txt'):
             (self.pdir / rel).unlink()
         svc.tick()

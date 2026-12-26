@@ -1,7 +1,7 @@
 #!/bin/sh
 # Double-click launcher for macOS (Finder) and Linux (desktop icon): runs ork and keeps the
 # window open until Enter is pressed. Extra arguments are passed to ork
-# (the short name of the orchestrator command).
+# (the short name of the orkestrator command).
 # Works from the engine folder or from its launchers/ subfolder, also through a symbolic link.
 
 self=$0

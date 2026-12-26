@@ -99,7 +99,7 @@ def _locked(lock_path, fn):
                 except OSError:
                     time.sleep(0.01)
             else:
-                raise OSError('lock del registro occupato')
+                raise OSError('the log lock is in use')
             try:
                 fn()
             finally:
@@ -114,7 +114,7 @@ def _locked(lock_path, fn):
                 except OSError:
                     time.sleep(0.01)
             else:
-                raise OSError('lock del registro occupato')
+                raise OSError('the log lock is in use')
             try:
                 fn()
             finally:
@@ -213,7 +213,7 @@ class EventLog:
                 time.sleep(0.02 * (attempt + 1))
         self.failures += 1
         try:
-            print(f'[registro] scrittura non riuscita ({self.failures}): {err}', file=sys.stderr, flush=True)
+            print(f'[log] could not be written ({self.failures}): {err}', file=sys.stderr, flush=True)
             with open(self.dir / 'diagnostic-fallback.log', 'ab') as f:
                 f.write(payload_text)
         except Exception:

@@ -140,7 +140,7 @@ class ImportCommitIdentity(StorageEnv):
         log = [line.split('|') for line in self.origin_git('log', '--format=%s|%an|%ae|%cn|%ce', 'main').splitlines()]
         [imported] = [entry for entry in log if entry[0] == 'Changes made in the project folder']
         self.assertEqual(imported[1:], ['op', storage_mod.GIT_EMAIL, 'op', storage_mod.GIT_EMAIL])
-        merges = [entry for entry in log if entry[0].startswith('Merge') and entry[3] == 'Orchestrator']
+        merges = [entry for entry in log if entry[0].startswith('Merge') and entry[3] == 'Orkestrator']
         self.assertTrue(merges)  # the folder changed while a task was integrated: the engine merged
         for merge in merges:
             self.assertEqual(merge[2::2], [storage_mod.GIT_EMAIL, storage_mod.GIT_EMAIL])

@@ -207,13 +207,13 @@ class LongPaths(unittest.TestCase):
         # The longest expected log: default folder, 32 characters for the project and for the task,
         # a session folder with the longest mode, both log names complete.
         session = self.pipeline().agent_job_dir('t' * 32, 'recover-review').name
-        path = '\\'.join(['C:\\Orchestrator\\instances', 'p' * 32, 'logs\\agents', 't' * 32, session,
+        path = '\\'.join(['C:\\Orkestrator\\instances', 'p' * 32, 'logs\\agents', 't' * 32, session,
                           r.stderr_path.name])
         self.assertLess(len(path), 260)
         # The suite folder of a validation, with a very long test name, then a log of one test inside it.
         suite = Path(run_suite({'name': 'n' * 150, 'tests': [{'name': 'a', 'command': ['x']}]}, self.root / 'w',
                                self.root / 'v', {}, 30, only=[])['log']).parent.name
-        path = '\\'.join(['C:\\Orchestrator\\instances', 'p' * 32, 'logs\\validation', 't' * 32, suite,
+        path = '\\'.join(['C:\\Orkestrator\\instances', 'p' * 32, 'logs\\validation', 't' * 32, suite,
                           r.stderr_path.name])
         self.assertLess(len(path), 260)
 

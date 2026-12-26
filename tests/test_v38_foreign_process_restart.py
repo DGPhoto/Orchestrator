@@ -49,7 +49,7 @@ class ForeignProcessAtTheEndOfAStep(Env):
     def assertNoRepetition(self, expected):
         self.assertEqual([s for s in self.steps if s], expected)
         log = (self.instance / 'logs' / 'orchestrator.log').read_text(encoding='utf-8')
-        self.assertNotIn('Processo/gruppo non terminato', log)
+        self.assertNotIn('Process or group not ended', log)
 
     def test_restart_does_not_repeat_the_review(self):
         self.disturbed = 'review'

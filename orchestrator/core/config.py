@@ -15,8 +15,8 @@ from .plan import AUTONOMY_LEVELS
 from .procs import secret_like_name
 
 # Marker read by `ork doctor` (V33): the reason a name is refused in env.set.
-SECRET_IN_ENV_SET = ('nome da segreto: env.set arriva anche alla validazione; '
-                     'usare env.agent_private')
+SECRET_IN_ENV_SET = ('the name looks like a secret: env.set also reaches the checks; '
+                     'use env.agent_private')
 
 
 class ConfigError(OrchestratorError):
@@ -66,7 +66,7 @@ class RestartRequired(ConfigError):
         self.summary = ('These settings change only with a restart: '
                         + '; '.join(f'{name} ({why})' for name, why in restart.items())
                         + '. Nothing in the file was applied. Run: ork stop, then: ork start')
-        super().__init__('Modifica a caldo non consentita: ' + ', '.join(restart) + '. ' + self.summary,
+        super().__init__('Change not possible while running: ' + ', '.join(restart) + '. ' + self.summary,
                          [f'{name}: ' for name in restart])
 
 
@@ -191,31 +191,31 @@ AGENT_RELOAD_CHECKS = {
 # storage: these settings are read each time they are used. The others decide where the project is.
 STORAGE_LIVE = ('ignore', 'scan_seconds', 'backup', 'backup_keep', 'backup_days')
 WHY_REPOSITORIES = 'the working copies on this computer belong to these repositories and branches'
-WHY_STORAGE = 'the project folder is prepared when Orchestrator starts'
+WHY_STORAGE = 'the project folder is prepared when Orkestrator starts'
 WHY_PROJECT_ID = 'it identifies the saved work and the log'
 WHY_PROJECT_NAME = 'it is also the name of the project folder'
 
 
 def _validate_quota(path, quota, errors):
     if not isinstance(quota, dict):
-        errors.append(f'{path}: oggetto richiesto')
+        errors.append(f'{path}: a group of settings is required')
         return
     minimum = quota.get('min_remaining_percent', 0)
     if type(minimum) not in (int, float) or not 0 <= minimum <= 100:
-        errors.append(f'{path}.min_remaining_percent: numero da 0 a 100')
+        errors.append(f'{path}.min_remaining_percent: a number from 0 to 100')
     if 'usage_command' in quota and not _valid_command(quota['usage_command']):
-        errors.append(f'{path}.usage_command: lista non vuota di stringhe con eseguibile')
+        errors.append(f'{path}.usage_command: a list of texts that starts with a program')
     directory = quota.get('sessions_dir', '')
     if not isinstance(directory, str) or '\x00' in directory:
-        errors.append(f'{path}.sessions_dir: stringa richiesta')
+        errors.append(f'{path}.sessions_dir: a text is required')
     if 'usage_timeout_seconds' in quota and not _positive(quota['usage_timeout_seconds']):
-        errors.append(f'{path}.usage_timeout_seconds: numero positivo richiesto')
+        errors.append(f'{path}.usage_timeout_seconds: a positive number is required')
     alarm = quota.get('alarm_after_hours')
     if alarm is not None and not _nonnegative(alarm):
-        errors.append(f'{path}.alarm_after_hours: numero non negativo o null')
+        errors.append(f'{path}.alarm_after_hours: a number, zero or more, or null')
     delays = quota['backoff_seconds']
     if not isinstance(delays, list) or not all(map(_positive, delays)):
-        errors.append(f'{path}.backoff_seconds: lista di numeri positivi')
+        errors.append(f'{path}.backoff_seconds: a list of positive numbers')
 
 
 class ProjectConfig:
@@ -244,7 +244,7 @@ class ProjectConfig:
         try:
             return self.data['repositories'][rid]
         except KeyError:
-            raise ConfigError(f'Repository non configurato: {rid}')
+            raise ConfigError(f'Repository not configured: {rid}')
 
     def role_agent(self, role):
         return self.data['roles'].get(role)
@@ -314,7 +314,7 @@ class ProjectConfig:
                           if k not in old or k not in new or old[k] != new[k])
 
         def check(prefix, values, fields, checks):
-            errors.extend(f'{prefix}.{f}: valore non valido' for f in fields
+            errors.extend(f'{prefix}.{f}: value not valid' for f in fields
                           if f in values and f in checks and not checks[f](values[f]))
 
         changes, errors, restart = [], [], {}
@@ -324,7 +324,7 @@ class ProjectConfig:
             if key == 'workers':
                 for field in fields:
                     if field not in DEFAULTS['workers']:
-                        errors.append(f'workers.{field}: impostazione sconosciuta')
+                        errors.append(f'workers.{field}: unknown setting')
                     else:
                         changes.append(f'workers.{field}: {old[field]} -> {new[field]}')
             elif key == 'autonomy':
@@ -359,16 +359,16 @@ class ProjectConfig:
             elif isinstance(new, dict) or (new is None and isinstance(old, dict)):
                 changes.extend(f'{key}.{field}' for field in fields)
                 if key == 'limits':
-                    errors.extend(f'limits.{f}: numero non negativo o null' for f in fields
+                    errors.extend(f'limits.{f}: a number, zero or more, or null' for f in fields
                                   if new.get(f) is not None and not _nonnegative(new[f]))
                 else:
                     check(key, new or {}, fields, RELOAD_CHECKS.get(key, {}))
             elif key in RELOAD_CHECKS:
-                errors.append(f'{key}: oggetto richiesto')
+                errors.append(f'{key}: a group of settings is required')
             else:
                 changes.append(key)  # not a setting of the engine
         if errors:
-            raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors), errors)
+            raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
         if restart:
             raise RestartRequired(restart)
         return changes
@@ -395,12 +395,12 @@ class ProjectConfig:
         g, errors = self.data['governance'], []
         for field in ('operator_roles', 'plan_approvers'):
             if not _strings(g[field]):
-                errors.append(f'governance.{field}: lista di ruoli')
+                errors.append(f'governance.{field}: a list of roles')
         for hid, human in g['humans'].items():
             if not _strings(human.get('roles', [])):
-                errors.append(f'governance.humans.{hid}.roles: lista di ruoli')
+                errors.append(f'governance.humans.{hid}.roles: a list of roles')
         if not all(isinstance(v, str) and v for v in g['question_routing'].values()):
-            errors.append('governance.question_routing: un ruolo per ogni categoria')
+            errors.append('governance.question_routing: one role for each category')
         if not errors and not any(map(self.is_operator, g['humans'])):
             errors.append('governance.humans: at least one person needs one of the roles in '
                           'governance.operator_roles, or nobody could stop or resume the work')
@@ -415,37 +415,37 @@ class ProjectConfig:
         errors = list(getattr(self, 'storage_errors', []))
         monitoring = d['monitoring']
         if not isinstance(monitoring, dict):
-            errors.append('monitoring: oggetto richiesto')
+            errors.append('monitoring: a group of settings is required')
         elif not _nonnegative(monitoring.get('config_reload_warn_seconds', 300)):
-            errors.append('monitoring.config_reload_warn_seconds: numero non negativo richiesto')
+            errors.append('monitoring.config_reload_warn_seconds: a number, zero or more, is required')
         if d.get('schema_version') != 1:
-            errors.append(_problem('schema_version', 'schema_version deve essere 1'))
+            errors.append(_problem('schema_version', 'schema_version must be 1'))
         if 'autonomy' in d and d['autonomy'] not in AUTONOMY_LEVELS:
             errors.append('autonomy: use "autonomous", "balanced" or "supervised"')
         proj = d.get('project') or {}
         if not _ID.match(str(proj.get('id', ''))):
-            errors.append(_problem('project.id', 'project.id mancante o non valido'))
+            errors.append(_problem('project.id', 'project.id is missing or not valid'))
         repos = d.get('repositories')
         if not isinstance(repos, dict) or not repos:
-            errors.append('repositories: almeno un repository')
+            errors.append('repositories: at least one repository')
             repos = {}
         clone_names = {}
         for rid, r in repos.items():
             if not _ID.match(rid):
-                errors.append(_problem('repositories', f'repository id non valido: {rid}'))
+                errors.append(_problem('repositories', f'repository id not valid: {rid}'))
             if not r.get('url'):
-                errors.append(_problem(f'repositories.{rid}.url', f'repositories.{rid}.url obbligatorio'))
+                errors.append(_problem(f'repositories.{rid}.url', f'repositories.{rid}.url is required'))
             ib = r.get('integration_branches')
             if not isinstance(ib, dict) or not ib:
-                errors.append(f'repositories.{rid}.integration_branches: almeno un branch autorizzato')
+                errors.append(f'repositories.{rid}.integration_branches: at least one allowed branch')
                 ib = {}
             protected = set(r.get('protected_branches', []))
             for b, bc in ib.items():
                 field = f'repositories.{rid}.integration_branches.{b}'
                 if b in protected:
-                    errors.append(_problem(field, f'{rid}: {b} è protetto e non può essere un branch di integrazione automatica'))
+                    errors.append(_problem(field, f'{rid}: {b} is protected and cannot be an automatic integration branch'))
                 if not isinstance(bc, dict):
-                    errors.append(_problem(field, f'{rid}.integration_branches.{b} deve essere un oggetto'))
+                    errors.append(_problem(field, f'{rid}.integration_branches.{b} must be a group of settings'))
                     continue
                 rb = bc.get('reports_branch')
                 for kind, branch in [('integration', b), ('reports', rb)]:
@@ -454,24 +454,24 @@ class ProjectConfig:
                     key = (kind, safe_name(f'{rid}__{branch}').casefold())
                     prior = clone_names.setdefault(key, (rid, branch))
                     if prior != (rid, branch):
-                        errors.append(_problem(field, f'{rid}: collisione directory clone {branch} con {prior}'))
+                        errors.append(_problem(field, f'{rid}: the clone folders of {branch} and {prior} are the same'))
                 if rb and (rb in protected or rb in ib):
-                    errors.append(_problem(f'{field}.reports_branch', f'{rid}: il branch dei report {rb} è protetto'))
+                    errors.append(_problem(f'{field}.reports_branch', f'{rid}: the reports branch {rb} is protected'))
                 start = bc.get('start')
                 if start is not None and not re.fullmatch(r'[0-9a-f]{40}', str(start)):
-                    errors.append(_problem(f'{field}.start', f'{rid}.{b}.start deve essere uno SHA completo'))
+                    errors.append(_problem(f'{field}.start', f'{rid}.{b}.start must be a complete commit id'))
         agents = self.agents
         if not agents:
-            errors.append('agents: almeno un agente')
+            errors.append('agents: at least one agent')
         for aid, a in agents.items():
             _validate_quota(f'agents.{aid}.quota', a['quota'], errors)
             if not _ID.match(aid):
-                errors.append(_problem('agents', f'agent id non valido: {aid}'))
+                errors.append(_problem('agents', f'agent id not valid: {aid}'))
             if not _valid_command(a.get('command')):
-                errors.append(f'agents.{aid}.command: lista non vuota')
+                errors.append(f'agents.{aid}.command: a list with at least one word')
             commands = a.get('commands', {})
             if not isinstance(commands, dict) or not all(_valid_command(c) for c in commands.values()):
-                errors.append(f'agents.{aid}.commands: comandi non validi')
+                errors.append(f'agents.{aid}.commands: commands not valid')
             if a.get('input') not in ('stdin', 'file', 'arg'):
                 errors.append(f'agents.{aid}.input: stdin, file o arg')
             for k, v in (a.get('error_patterns') or {}).items():
@@ -479,7 +479,7 @@ class ProjectConfig:
                     try:
                         re.compile(p)
                     except re.error as ex:
-                        errors.append(f'agents.{aid}.error_patterns.{k}: regex non valida ({ex})')
+                        errors.append(f'agents.{aid}.error_patterns.{k}: regular expression not valid ({ex})')
             if not (a.get('structured_output') == 'auto' or type(a.get('structured_output')) is bool):
                 errors.append(f'agents.{aid}.structured_output: auto, true o false')
             if int(a.get('max_sessions', 1)) < 1:
@@ -487,100 +487,100 @@ class ProjectConfig:
         roles = d.get('roles') or {}
         for r in ROLE_NAMES:
             if r not in roles:
-                errors.append(_problem(f'roles.{r}', f'roles.{r} obbligatorio'))
+                errors.append(_problem(f'roles.{r}', f'roles.{r} is required'))
             elif roles[r] not in agents:
-                errors.append(f'roles.{r}: agente {roles[r]} non configurato')
+                errors.append(f'roles.{r}: agent {roles[r]} is not configured')
         if roles.get('coder') in agents and 'code' not in agents[roles['coder']]['capabilities']:
-            errors.append(_problem(f"agents.{roles['coder']}.capabilities", 'il coder deve avere la capacità "code"'))
+            errors.append(_problem(f"agents.{roles['coder']}.capabilities", 'the coder must have the capability "code"'))
         if roles.get('reviewer') in agents and 'review' not in agents[roles['reviewer']]['capabilities']:
-            errors.append(_problem(f"agents.{roles['reviewer']}.capabilities", 'il reviewer deve avere la capacità "review"'))
+            errors.append(_problem(f"agents.{roles['reviewer']}.capabilities", 'the reviewer must have the capability "review"'))
         if roles.get('coder') and roles.get('coder') == roles.get('reviewer'):
-            errors.append(_problem('roles.reviewer', 'coder e reviewer devono essere agenti distinti (review indipendente)'))
+            errors.append(_problem('roles.reviewer', 'the coder and the reviewer must be two different agents (independent review)'))
         w = d['workers']
         for field in ('development', 'validation'):
             if int(w.get(field, 1)) < 1:
                 errors.append(_problem(f'workers.{field}', f'workers.{field} >= 1'))
         if type(w['max_unreviewed_candidates']) is not int or w['max_unreviewed_candidates'] < 0:
-            errors.append('workers.max_unreviewed_candidates: intero non negativo')
+            errors.append('workers.max_unreviewed_candidates: a whole number, zero or more')
         protocol_limit = d['develop'].get('protocol_error_limit')
         if type(protocol_limit) is not int or protocol_limit < 1:
-            errors.append('develop.protocol_error_limit: intero >= 1')
+            errors.append('develop.protocol_error_limit: whole number >= 1')
         validation_limit = d['validation'].get('max_consecutive_failures')
         if type(validation_limit) is not int or validation_limit < 1:
-            errors.append('validation.max_consecutive_failures: intero >= 1 (stagnazione)')
+            errors.append('validation.max_consecutive_failures: whole number >= 1')
         validation = d['validation']
         for field in ('steps', 'pre_steps'):
             if not isinstance(validation[field], list):
-                raise ConfigError(f'validation.{field}: lista obbligatoria', [f'validation.{field}: '])
+                raise ConfigError(f'validation.{field}: a list is required', [f'validation.{field}: '])
             for step in validation[field]:
                 if not isinstance(step, dict):
-                    raise ConfigError(f'validation.{field}: oggetto obbligatorio', [f'validation.{field}: '])
+                    raise ConfigError(f'validation.{field}: a group of settings is required', [f'validation.{field}: '])
                 if field == 'pre_steps' and not _valid_command(step.get('command')):
-                    errors.append('validation.pre_steps: command non valido')
+                    errors.append('validation.pre_steps: command not valid')
         for step in [validation, *validation['steps'], *validation['pre_steps']]:
             timeout = step.get('timeout_seconds', validation['timeout_seconds'])
             if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-                errors.append('validation.timeout_seconds: numero positivo finito')
+                errors.append('validation.timeout_seconds: a positive number')
         names = set()
         for s in d['validation']['steps']:
             if not s.get('name') or s['name'] in names:
-                errors.append('validation.steps: nome obbligatorio e univoco')
+                errors.append('validation.steps: a name is required and must be used once')
             names.add(s.get('name'))
             typ = s.get('type', 'command')
             if typ not in ('command', 'http_smoke', 'test_suite'):
-                errors.append(f"validation.steps.{s.get('name')}: tipo {typ} non supportato")
+                errors.append(f"validation.steps.{s.get('name')}: type {typ} not supported")
             if typ == 'test_suite':
                 label = f"validation.steps.{s.get('name')}"
                 if 'command' in s:
-                    errors.append(f'{label}: test_suite usa tests, non command')
+                    errors.append(f'{label}: test_suite uses tests, not command')
                 parallelism = s.get('parallelism', 1)
                 if type(parallelism) is not int or not 1 <= parallelism <= 32:
-                    errors.append(f'{label}.parallelism: intero fra 1 e 32')
+                    errors.append(f'{label}.parallelism: whole number from 1 to 32')
                 cases = s.get('tests')
                 if not isinstance(cases, list) or not cases:
-                    errors.append(f'{label}.tests: lista non vuota')
+                    errors.append(f'{label}.tests: a list with at least one test')
                     cases = []
                 case_names = set()
                 for case in cases:
                     if not isinstance(case, dict):
-                        errors.append(f'{label}.tests: oggetto obbligatorio')
+                        errors.append(f'{label}.tests: a group of settings is required')
                         continue
                     name = case.get('name')
                     if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', name)
                             or name.casefold() in case_names):
-                        errors.append(f'{label}.tests: nome valido e univoco obbligatorio (case-insensitive)')
+                        errors.append(f'{label}.tests: a valid name is required, used once (capital letters do not count)')
                     else:
                         case_names.add(name.casefold())
                     command = case.get('command')
                     if (not isinstance(command, list) or not command or
                             any(not isinstance(arg, str) or '\x00' in arg for arg in command) or not command[0]):
-                        errors.append(f'{label}.tests.{name}: command non valido')
+                        errors.append(f'{label}.tests.{name}: command not valid')
                     if type(case.get('parallel_safe', False)) is not bool:
-                        errors.append(f'{label}.tests.{name}.parallel_safe: booleano')
+                        errors.append(f'{label}.tests.{name}.parallel_safe: true or false')
                     timeout = case.get('timeout_seconds', s.get('timeout_seconds', d['validation']['timeout_seconds']))
                     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-                        errors.append(f'{label}.tests.{name}.timeout_seconds: numero positivo finito')
+                        errors.append(f'{label}.tests.{name}.timeout_seconds: a positive number')
             elif not _valid_command(s.get('command')):
-                errors.append(f"validation.steps.{s.get('name')}: command obbligatorio")
+                errors.append(f"validation.steps.{s.get('name')}: command is required")
             if typ == 'http_smoke' and not s.get('url'):
-                errors.append(f"validation.steps.{s.get('name')}: url obbligatorio")
+                errors.append(f"validation.steps.{s.get('name')}: url is required")
         labels = d['review']['verdict_labels']
         if set(labels) != set(VERDICTS) or len(set(labels.values())) != len(VERDICTS):
-            errors.append('review.verdict_labels: una etichetta distinta per ciascun verdetto')
+            errors.append('review.verdict_labels: a different label for each verdict')
         humans = d['governance']['humans']
         for hid in humans:
             if not _ID.match(hid):
-                errors.append(f'governance.humans: id non valido {hid}')
+                errors.append(f'governance.humans: id not valid {hid}')
         for k, v in (d['env'].get('set') or {}).items():
             if not isinstance(v, str) or not v.startswith('$'):
-                errors.append(f'env.set.{k}: solo riferimenti a variabili ($NOME), mai valori in chiaro')
+                errors.append(f'env.set.{k}: only the name of a variable ($NAME), never the value itself')
             # V33 (C59): env.set reaches validation, which runs code written by the agents.
             if secret_like_name(k):
                 errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET}')
             elif isinstance(v, str) and v.startswith('$') and secret_like_name(v[1:]):
-                errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET} (riferimento {v})')
+                errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET} (it reads {v})')
         if errors:
-            raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors), errors)
+            raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
 
 
 # Errors that malformed but syntactically valid JSON can raise while settings are merged and checked.
@@ -592,12 +592,12 @@ def structure_errors(data):
     is read by key, a list where a list is read. Null counts as wrong: the engine reads these
     sections by key. Each item is ``"<setting>: <reason>"``, like the other validation errors."""
     if not isinstance(data, dict):
-        return [f'{ROOT_FIELD}: oggetto JSON richiesto ({{...}})']
+        return [f'{ROOT_FIELD}: a JSON object is required ({{...}})']
     errors = []
 
     def need(value, kind, field):
         if not isinstance(value, kind):
-            errors.append(f"{field}: {'oggetto' if kind is dict else 'lista'} richiesto")
+            errors.append(f"{field}: {'a group of settings' if kind is dict else 'a list'} is required")
             return False
         return True
 
@@ -655,23 +655,23 @@ def load_config(instance_dir, source=None):
             source = path.read_bytes()
         data = json.loads(source.decode('utf-8-sig'))
     except FileNotFoundError:
-        raise ConfigError(f'project.json assente in {root}')
+        raise ConfigError(f'project.json is missing in {root}')
     except json.JSONDecodeError as ex:
-        raise ConfigError(f'project.json non è JSON valido: {ex}') from ex
+        raise ConfigError(f'project.json is not valid JSON: {ex}') from ex
     except RecursionError as ex:
-        raise ConfigError('project.json non è JSON valido: annidamento eccessivo') from ex
+        raise ConfigError('project.json is not valid JSON: too many brackets inside each other') from ex
     except ValueError as ex:  # also UnicodeDecodeError
-        raise ConfigError(f'project.json non è leggibile: {ex}') from ex
+        raise ConfigError(f'project.json cannot be read: {ex}') from ex
     errors = structure_errors(data)
     if errors:
-        raise ConfigError('Configurazione non valida:\n- ' + '\n- '.join(errors), errors)
+        raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
     try:
         config = ProjectConfig(data, root)
     except ConfigError:
         raise
     except STRUCTURE_ERRORS as ex:
         # Safety net for shapes not listed in structure_errors: still a settings problem.
-        raise ConfigError(f'Configurazione non valida:\n- {ROOT_FIELD}: struttura non valida '
+        raise ConfigError(f'Settings not valid:\n- {ROOT_FIELD}: wrong structure '
                           f'({type(ex).__name__}: {ex})') from ex
     config.source = source
     return config

@@ -76,6 +76,15 @@ def failed_at_once(process, platform, sleep):
     return code not in (None, 0)
 
 
+def why_not_started(ex):
+    """Why a program did not start, in plain words (V40)."""
+    if isinstance(ex, FileNotFoundError):
+        return 'a program it needs was not found'
+    if isinstance(ex, PermissionError):
+        return 'this computer did not allow it'
+    return 'the program for it did not start'
+
+
 def open_log_window(instance, platform=None, which=shutil.which, popen=subprocess.Popen, env=None,
                     python=None, engine=ENGINE_DIR, sleep=time.sleep):
     """Return (opened, message). Never raises for a missing or failing terminal. A window that fails at once
@@ -87,7 +96,7 @@ def open_log_window(instance, platform=None, which=shutil.which, popen=subproces
         try:
             process = popen(argv, **options)
         except (OSError, ValueError) as ex:
-            problem = f'Could not open a log window ({type(ex).__name__}). '
+            problem = f'Could not open a log window: {why_not_started(ex)}. '
             continue
         if not failed_at_once(process, platform, sleep):
             return True, 'The activity log opened in a new window.'

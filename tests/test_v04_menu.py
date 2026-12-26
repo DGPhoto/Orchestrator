@@ -88,15 +88,15 @@ class OpensTheMenu(MenuCase):
     def test_orch_alone_in_a_terminal_opens_the_menu(self):
         self.out = Terminal()
         self.assertEqual(self.orch_default(stdin=Terminal('0\n'), stdout=self.out), 0)
-        self.assertIn('Orchestrator menu', self.text)
+        self.assertIn('Orkestrator menu', self.text)
         self.assertIn('Goodbye', self.text)
-        self.assertNotIn('Orchestrator commands:', self.text)
+        self.assertNotIn('Orkestrator commands:', self.text)
 
     def test_orch_alone_without_a_terminal_still_shows_the_help(self):
         # Scripts and pipes cannot answer a menu: they keep getting the command list.
         self.assertEqual(self.orch_default(stdin=Terminal('0\n')), 0)
-        self.assertIn('Orchestrator commands:', self.text)
-        self.assertNotIn('Orchestrator menu', self.text)
+        self.assertIn('Orkestrator commands:', self.text)
+        self.assertNotIn('Orkestrator menu', self.text)
 
     def test_orch_menu_lists_the_choices_of_the_design(self):
         self.assertEqual(self.session('0'), 0)
@@ -111,7 +111,7 @@ class OpensTheMenu(MenuCase):
         ctx = self.system(stdin=Terminal('0\n'), stdout=self.out)
         with patch('orchestrator.ui.commands.System', lambda: ctx):
             self.assertEqual(cli.main(['ork', '--instance', str(self.instance)]), 0)
-        self.assertIn('Orchestrator menu', self.text)
+        self.assertIn('Orkestrator menu', self.text)
 
     def test_help_names_the_menu(self):
         self.assertIn('ork menu', commands.HELP)
@@ -165,7 +165,7 @@ class InputHandling(MenuCase):
         self.clock.hooks.append(interrupt)
         self.assertEqual(self.session('1', '0'), 0)
         self.assertEqual(len(self.popen_calls), 1)
-        self.assertIn('Orchestrator was already launched (process 4242)', self.text)
+        self.assertIn('Orkestrator was already launched (process 4242)', self.text)
         self.assertNotIn('Cancelled', self.text)
         self.assertEqual(self.menus_shown(), 2)
 
@@ -188,9 +188,9 @@ class ReusesTheSimpleCommands(MenuCase):
     def test_status_doctor_settings_and_new_project(self):
         self.assertEqual(self.session('3', '9', '7', '', '8', '0'), 0)
         self.assertIn('Status: Show what is happening right now.', self.text)
-        self.assertIn('Orchestrator: stopped', self.text)
+        self.assertIn('Orkestrator: stopped', self.text)
         self.assertIn('Python 3.12.1', self.text)
-        self.assertIn("Orchestrator's files for this project: " + str(self.instance), self.text)
+        self.assertIn("Orkestrator's files for this project: " + str(self.instance), self.text)
         self.assertIn('Automatic checks: test', self.text)
         self.assertIn(str(self.instance / 'project.json'), self.text)
         self.assertIn('No AI assistant was found', self.text)
@@ -212,18 +212,18 @@ class ReusesTheSimpleCommands(MenuCase):
 
     def test_stop_asks_before_stopping(self):
         self.assertEqual(self.session('2', '0'), 0)
-        self.assertIn('Orchestrator is not running.', self.text)
+        self.assertIn('Orkestrator is not running.', self.text)
         lock = ProcessLock(self.instance / 'instance.lock')
         self.assertTrue(lock.try_acquire())
         self.addCleanup(lock.release)
         self.assertEqual(self.session('2', 'n', '0'), 0)
-        self.assertIn('Stop Orchestrator?', self.text)
+        self.assertIn('Stop Orkestrator?', self.text)
         self.assertIn('Nothing was changed.', self.text)
         self.assertEqual(self.inbox(), [])
         self.clock.hooks.append(lock.release)  # the engine stops while the menu waits
         self.assertEqual(self.session('2', 'y', '0'), 0)
         self.assertEqual([r['cmd'] for r in self.inbox()], ['stop'])
-        self.assertIn('Orchestrator stopped.', self.text)
+        self.assertIn('Orkestrator stopped.', self.text)
 
 
 class Questions(MenuCase):
@@ -327,7 +327,7 @@ class Approvals(MenuCase):
     def test_pending_approvals_are_counted_and_explained(self):
         self.assertEqual(self.session('4', '', '0'), 0)
         self.assertIn('4) Questions and approvals (2)', self.text)
-        self.assertIn('1) Approval OK-START for task A1 "Esempio"', self.text)
+        self.assertIn('1) Approval OK-START for task A1 "Example"', self.text)
         self.assertIn('You are asked for permission to start the work on this task.', self.text)
         self.assertIn('2) Approval OK-MERGE for task A1', self.text)
         self.assertIn('You are asked for permission to put the finished work into the project.', self.text)
@@ -412,7 +412,7 @@ class NewTask(MenuCase):
         self.check_new_task(req['args']['plan'])
         self.assertTrue(controlauth.verify(self.instance, req))
         self.assertEqual(self.plan_on_disk(), req['args']['plan'])  # plan.json stays equal to the plan
-        self.assertIn('Task T02 will be added to the plan when Orchestrator starts.', self.text)
+        self.assertIn('Task T02 will be added to the plan when Orkestrator starts.', self.text)
 
     def test_refused_revision_leaves_plan_json_alone(self):
         self.install_plan(self.example_plan())
@@ -459,7 +459,7 @@ class NewTask(MenuCase):
     def test_an_approval_not_yet_read_is_not_lost_by_a_new_task(self):
         self.with_approvals()
         self.assertEqual(self.session('4', '1', 'y', '6', '0'), 0)
-        self.assertIn('An approval you gave has not been read by Orchestrator yet', self.text)
+        self.assertIn('An approval you gave has not been read by Orkestrator yet', self.text)
         self.assertNotIn('Title (a few words', self.text)
         self.assertEqual([r['cmd'] for r in self.inbox()], ['approve'])
 
@@ -467,7 +467,7 @@ class NewTask(MenuCase):
         self.with_approvals()
         approve = self.key(lambda: cli.post(self.instance, 'approve', 'human', {'id': 'OK-START', 'task': 'A1'}), 'y')
         self.assertEqual(self.session('6', *self.ANSWERS, approve, '0'), 0)
-        self.assertIn('An approval you gave has not been read by Orchestrator yet', self.text)
+        self.assertIn('An approval you gave has not been read by Orkestrator yet', self.text)
         self.assertEqual([r['cmd'] for r in self.inbox()], ['approve'])
 
     def test_approvals_to_give_again_are_named_before_the_confirmation(self):
@@ -523,7 +523,7 @@ class NewTask(MenuCase):
         self.assertEqual(self.session('6', *self.ANSWERS, 'y', '0'), 0)
         self.assertEqual(self.plan_on_disk(), edited)
         [req] = self.inbox()
-        self.assertEqual(req['args']['plan']['tasks'][0]['title'], 'Esempio')  # based on the installed plan
+        self.assertEqual(req['args']['plan']['tasks'][0]['title'], 'Example')  # based on the installed plan
 
     def test_while_the_engine_starts_the_first_plan_also_gets_the_request(self):
         self.write_state('launcher.json', {'pid': 4242, 'epoch': self.clock.now()})

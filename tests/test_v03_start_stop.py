@@ -147,7 +147,7 @@ class Stop(V03Case):
         [req] = self.inbox()
         self.assertEqual((req['cmd'], req['by'], req['args']), ('stop', 'human', {'now': False}))
         self.assertIn('Waiting', self.text)
-        self.assertIn('Orchestrator stopped.', self.text)
+        self.assertIn('Orkestrator stopped.', self.text)
 
     def test_stop_now_and_timeout_message(self):
         lock = ProcessLock(self.instance / 'instance.lock')
@@ -157,7 +157,7 @@ class Stop(V03Case):
         [req] = self.inbox()
         self.assertEqual(req['args'], {'now': True})
         self.assertIn('will stop by itself', self.text)
-        self.assertNotIn('Orchestrator stopped.', self.text)
+        self.assertNotIn('Orkestrator stopped.', self.text)
 
     def test_stop_refused_by_engine(self):
         lock = ProcessLock(self.instance / 'instance.lock')
@@ -179,7 +179,7 @@ class Stop(V03Case):
         self.clock.hooks.append(lambda: alive.update(value=False))
         self.assertEqual(self.ork('stop', pid_alive=lambda pid: alive['value']), 0)
         self.assertEqual([r['cmd'] for r in self.inbox()], ['stop'])
-        self.assertIn('Orchestrator stopped.', self.text)
+        self.assertIn('Orkestrator stopped.', self.text)
 
 
 class PauseResume(V03Case):

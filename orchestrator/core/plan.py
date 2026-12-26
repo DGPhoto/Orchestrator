@@ -145,10 +145,10 @@ def task_conflicts(t, u):
         return reasons
     shared = set(t.get('shared_resources', [])) & set(u.get('shared_resources', []))
     if shared:
-        reasons.append('risorse condivise: ' + ', '.join(sorted(shared)))
+        reasons.append('shared resources: ' + ', '.join(sorted(shared)))
     hits = [(a, b) for a in t.get('allowed_paths', []) for b in u.get('allowed_paths', []) if patterns_overlap(a, b)]
     if hits:
-        reasons.append('perimetri sovrapposti: ' + ', '.join(f'{a}~{b}' for a, b in hits[:5]))
+        reasons.append('the same files are allowed to both: ' + ', '.join(f'{a}~{b}' for a, b in hits[:5]))
     return reasons
 
 
@@ -205,18 +205,18 @@ def validate_plan(plan, config=None, workers=1, previous=None):
     quelle che non lo erano già (senza `previous`, tutte)."""
     errors, warnings = [], []
     if not isinstance(plan, dict):
-        return ['il piano deve essere un oggetto JSON'], []
+        return ['the plan must be a JSON object'], []
     if plan.get('schema_version') != 1:
-        errors.append('schema_version deve essere 1')
+        errors.append('schema_version must be 1')
     tasks = plan.get('tasks')
     if not isinstance(tasks, list) or not tasks:
-        return errors + ['tasks: lista non vuota'], warnings
+        return errors + ['tasks: a list with at least one task'], warnings
     ids = [t.get('id') for t in tasks]
     dup = sorted({i for i in ids if ids.count(i) > 1})
     if dup:
-        errors.append('ID duplicati: ' + ', '.join(map(str, dup)))
+        errors.append('duplicate ids: ' + ', '.join(map(str, dup)))
     if len({str(i).casefold() for i in ids}) != len(ids):
-        errors.append('ID in conflitto su filesystem case-insensitive')
+        errors.append('ids that differ only in capital letters')
     idset = set(ids)
     prios = plan.get('priorities') or []
     branches = set()
@@ -224,56 +224,56 @@ def validate_plan(plan, config=None, workers=1, previous=None):
         tid = t.get('id')
         for f in REQUIRED:
             if f not in t or t[f] in (None, ''):
-                errors.append(f'{tid}: campo obbligatorio {f}')
+                errors.append(f'{tid}: required field {f}')
         if tid is not None and not _ID.match(str(tid)):
-            errors.append(f'ID non valido: {tid}')
+            errors.append(f'ID not valid: {tid}')
         if t.get('status', 'approved') not in TASK_STATUS:
-            errors.append(f"{tid}: status deve essere uno di {', '.join(TASK_STATUS)}")
+            errors.append(f"{tid}: status must be one of {', '.join(TASK_STATUS)}")
         if prios and t.get('priority') not in prios:
-            errors.append(f"{tid}: priorità {t.get('priority')} non dichiarata in priorities")
+            errors.append(f"{tid}: priority {t.get('priority')} is not listed in priorities")
         for d in t.get('depends_on', []):
             if d not in idset:
-                errors.append(f'{tid}: dipendenza inesistente {d}')
+                errors.append(f'{tid}: depends on {d}, which does not exist')
             if d == tid:
-                errors.append(f'{tid}: dipende da sé stesso')
+                errors.append(f'{tid}: depends on itself')
         indep = set(t.get('independent_of', []))
         if indep & set(t.get('depends_on', [])):
-            errors.append(f'{tid}: independent_of non può contraddire depends_on')
+            errors.append(f'{tid}: independent_of cannot contradict depends_on')
         paths = t.get('allowed_paths')
         if not isinstance(paths, list) or (not paths and t.get('status', 'approved') == 'approved'):
-            errors.append(f'{tid}: allowed_paths deve essere una lista non vuota')
+            errors.append(f'{tid}: allowed_paths must be a list with at least one path')
             paths = []
         for p in paths:
             if not isinstance(p, str) or not p or p.startswith(('/', '.')) or '..' in p.split('/') or '\\' in p or ':' in p:
-                errors.append(f'{tid}: percorso non valido {p!r}')
+                errors.append(f'{tid}: path not valid {p!r}')
         if not isinstance(t.get('acceptance_criteria', []), list):
-            errors.append(f'{tid}: acceptance_criteria deve essere una lista')
+            errors.append(f'{tid}: acceptance_criteria must be a list')
         for ap in t.get('approval_required', []):
             if not isinstance(ap, dict) or not ap.get('id') or ap.get('stage', 'start') not in ('start', 'integrate') or not ap.get('role'):
-                errors.append(f'{tid}: approval_required richiede id, role e stage start|integrate')
+                errors.append(f'{tid}: approval_required needs id, role and stage start|integrate')
         if config is not None and t.get('repository'):
             try:
                 repo = config.repo(t['repository'])
                 if t.get('integration_branch') not in repo.get('integration_branches', {}):
-                    errors.append(f"{tid}: branch di integrazione non autorizzato {t.get('integration_branch')}")
+                    errors.append(f"{tid}: integration branch not allowed {t.get('integration_branch')}")
                 dev = t.get('development_branch') or (repo.get('development_branch_prefix', 'orchestrator/') + str(tid).lower())
                 key = (t['repository'], dev.casefold())
                 if key in branches:
-                    errors.append(f'{tid}: development_branch duplicato {dev}')
+                    errors.append(f'{tid}: development_branch given twice {dev}')
                 branches.add(key)
                 report_branches = {b.get('reports_branch') for b in repo.get('integration_branches', {}).values()}
                 if dev and (dev in repo.get('protected_branches', []) or dev in repo.get('integration_branches', {}) or dev in report_branches):
-                    errors.append(f'{tid}: branch di sviluppo {dev} non ammesso')
+                    errors.append(f'{tid}: development branch {dev} not allowed')
             except OrchestratorError as ex:
                 errors.append(f'{tid}: {ex}')
             if t.get('status', 'approved') == 'approved':
                 names = t.get('validation')
                 known = {s['name'] for s in config.data['validation']['steps']}
                 if not known or (names not in (None, 'default') and (not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in known for n in names) or len(set(names)) != len(names))):
-                    errors.append(f'{tid}: selezione di validazione vuota o non valida')
+                    errors.append(f'{tid}: the selection of checks is empty or not valid')
             for svc in t.get('required_roles', []):
                 if svc not in config.data.get('roles', {}):
-                    errors.append(f'{tid}: ruolo non configurato {svc}')
+                    errors.append(f'{tid}: role not configured {svc}')
     # cicli
     graph = {t.get('id'): [d for d in t.get('depends_on', []) if d in idset] for t in tasks}
     color = {}
@@ -282,7 +282,7 @@ def validate_plan(plan, config=None, workers=1, previous=None):
         color[n] = 1
         for m in graph.get(n, []):
             if color.get(m) == 1:
-                errors.append('ciclo di dipendenze: ' + ' -> '.join(path + [n, m]))
+                errors.append('circular dependencies: ' + ' -> '.join(path + [n, m]))
             elif color.get(m) is None:
                 dfs(m, path + [n])
         color[n] = 2
@@ -296,7 +296,7 @@ def validate_plan(plan, config=None, workers=1, previous=None):
     known = concurrent_conflicts(previous) if previous else {}
     for pair, (first, second, reasons) in concurrent_conflicts(plan).items():
         if pair not in known:
-            warnings.append(f"{first} e {second} possono essere attivi insieme: {'; '.join(reasons)}")
+            warnings.append(f"{first} and {second} can be active at the same time: {'; '.join(reasons)}")
     return errors, warnings
 
 
@@ -308,11 +308,11 @@ def compare_revisions(old, new, done_ids):
         if tid not in old_t:
             continue
         if tid not in new_t:
-            errors.append(f'{tid} è completato: non si può rimuovere dal piano')
+            errors.append(f'{tid} is completed: it cannot be removed from the plan')
             continue
         for f in sorted((set(old_t[tid]) | set(new_t[tid])) - {'priority', 'status', 'stream'}):
             if canonical_json(old_t[tid].get(f)) != canonical_json(new_t[tid].get(f)):
-                errors.append(f'{tid} è completato: il campo {f} non può cambiare (serve un nuovo task o una riapertura autorizzata)')
+                errors.append(f'{tid} is completed: the field {f} cannot change (add a new task)')
     return errors
 
 
@@ -335,9 +335,9 @@ def with_scope_added(plan, task_id, paths):
     new = copy.deepcopy(plan)
     t = tasks_by_id(new).get(task_id)
     if t is None:
-        raise PlanError(f'Task inesistente: {task_id}')
+        raise PlanError(f'The task does not exist: {task_id}')
     for p in paths:
         if p in t['allowed_paths']:
-            raise PlanError(f'Percorso già presente: {p}')
+            raise PlanError(f'Path already in the list: {p}')
     t['allowed_paths'] = t['allowed_paths'] + list(paths)
     return new

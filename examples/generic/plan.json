@@ -7,9 +7,9 @@
   "tasks": [
     {
       "id": "A1",
-      "title": "Esempio",
-      "description": "Aggiungere la funzione X",
-      "objective": "X disponibile",
+      "title": "Example",
+      "description": "Add the function X",
+      "objective": "X is available",
       "stream": "core",
       "priority": "P1",
       "repository": "app",
@@ -19,7 +19,7 @@
         "tests/*"
       ],
       "acceptance_criteria": [
-        "test verdi"
+        "the tests pass"
       ]
     }
   ]

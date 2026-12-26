@@ -48,7 +48,7 @@ GATE = ('# Gate automatico (claude-reviewer)\n\n- Task: T02\n- SHA: `abcdef12345
 def build(root, home=None):
     """A fake instance with tasks in every phase."""
     root = Path(root)
-    write(root / 'project.json', {'project': {'id': 'demo', 'name': 'Demo clinic'}, 'autonomy': 'balanced'})
+    write(root / 'project.json', {'project': {'id': 'demo', 'name': 'Demo library'}, 'autonomy': 'balanced'})
     tasks = [
         task('T01', 'Set up', priority='P1'),
         task('T02', 'Login page', approval_required=[]),
@@ -157,7 +157,7 @@ class ModelTest(Base):
 
     def test_engine_progress_waiting_quotas_next(self):
         m = self.model()
-        self.assertEqual(m['project'], 'Demo clinic')
+        self.assertEqual(m['project'], 'Demo library')
         self.assertEqual(m['engine']['state'], 'running')
         self.assertEqual(m['progress']['done'], 1)
         self.assertEqual(m['progress']['total'], 11)
@@ -422,7 +422,7 @@ class TolerantTest(Base):
         write(other / 'project.json', {'project': {'id': 'other', 'name': 'Second'}})
         with mock.patch.object(pr, 'collect', side_effect=[self.model(), RuntimeError('x')]):
             multi = pr.collect_all([self.inst, other], self.clock, TZ, home=self.home)
-        self.assertEqual([p['project'] for p in multi['projects']], ['Demo clinic', 'other'])
+        self.assertEqual([p['project'] for p in multi['projects']], ['Demo library', 'other'])
         self.assertTrue(multi['projects'][1]['problems'])
         multi = pr.collect_all([self.inst, other], self.clock, TZ, home=self.home, changed_files=None)
         md, page = pr.render_markdown(multi), pr.render_html(multi)
@@ -491,7 +491,7 @@ class TerminalTest(Base):
 
     def test_content(self):
         text = pr.render_terminal(self.model(), color=False)
-        for part in ('Project: Demo clinic', 'Orchestrator: running, working', 'Plan: 1 of 11 tasks done (9%)',
+        for part in ('Project: Demo library', 'Orkestrator: running, working', 'Plan: 1 of 11 tasks done (9%)',
                      '[waiting for your answer] T06 Needs answer', 'Answer with: ork answer Q-002 "your answer"',
                      'codex: subscription limit reached, available again at 2027-01-15 11:00 +01:00',
                      'Next up: T10 Next first, T09 Later', 'Review: approved — The login page works'):
@@ -501,7 +501,7 @@ class TerminalTest(Base):
 EXPECTED_MD_SMALL = '''# Progress: Small &lt;b&gt;\\*x\\*&lt;/b&gt;
 
 - Report of: 2027-01-15 09:00 +01:00
-- Orchestrator: **Stopped** — not running (start it with: ork start)
+- Orkestrator: **Stopped** — not running (start it with: ork start)
 - Plan: **0 of 1** tasks done (0%) · 0 in progress · 1 waiting for you · 0 blocked · 0 not started
 
 ## Waiting for you
@@ -534,7 +534,7 @@ Nothing else is planned.
 
 EXPECTED_HTML_SMALL_BODY = '''<section><h1>Progress: Small &lt;b&gt;*x*&lt;/b&gt;</h1>
 <p class="muted">Report of 2027-01-15 09:00 +01:00</p>
-<p class="WARN">Orchestrator: <b>Stopped</b> — not running (start it with: ork start)</p>
+<p class="WARN">Orkestrator: <b>Stopped</b> — not running (start it with: ork start)</p>
 <p>Plan: <b>0 of 1</b> tasks done (0%) · 0 in progress · 1 waiting for you · 0 blocked · 0 not started</p><div class="bar" role="img" aria-label="0% done"><span style="width:0%"></span></div>
 <h2>Waiting for you</h2>
 <ul>

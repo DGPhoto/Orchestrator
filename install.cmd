@@ -1,5 +1,5 @@
 @echo off
-rem Orchestrator installation for Windows: double-click this file.
+rem Orkestrator installation for Windows: double-click this file.
 rem It looks for Python 3.10 or newer and starts install.py. If Python is missing,
 rem it explains what to do, offers winget (after asking) and opens the official download page.
 setlocal
@@ -25,7 +25,7 @@ goto finish
 
 :notextracted
 echo.
-echo The Orchestrator files are still inside the zip file. Extract the zip first:
+echo The Orkestrator files are still inside the zip file. Extract the zip first:
 echo 1. Close this window.
 echo 2. Right-click the downloaded zip file and choose "Extract All", then "Extract".
 echo 3. Open the extracted folder and double-click install.cmd there.
@@ -34,12 +34,12 @@ goto finish
 
 :oldpython
 echo.
-echo Orchestrator needs Python 3.10 or newer. The Python on this computer is too old.
+echo Orkestrator needs Python 3.10 or newer. The Python on this computer is too old.
 goto offer
 
 :nopython
 echo.
-echo Python is not installed. Orchestrator needs Python 3.10 or newer.
+echo Python is not installed. Orkestrator needs Python 3.10 or newer.
 if defined STOREALIAS echo The "python" command on this computer only opens the Microsoft Store: it is not Python itself.
 
 :offer

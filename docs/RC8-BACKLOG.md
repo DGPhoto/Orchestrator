@@ -1,8 +1,8 @@
-# RC8 — backlog from BRIC Release 35 operations on rc7
+# RC8 — backlog from the operation of a real multi-task project on rc7
 
-These are engine changes requested while running a real multi-task release (BRIC Archive 34R2rc35)
-on 3.0.0-rc7, 12–13 Dec 2026. The IDs are findings in the BRIC repository's
-`review/FINDINGS_INDEX.md`, which holds the evidence and the status. Each item is to be implemented
+These are engine changes requested while running a release of a real multi-task project
+on 3.0.0-rc7, 12–13 Dec 2026. The IDs are findings in the review index of
+that project, which holds the evidence and the status. Each item is to be implemented
 with tests on this branch. **rc8 is not installed on a running instance until that instance's release
 is closed.**
 

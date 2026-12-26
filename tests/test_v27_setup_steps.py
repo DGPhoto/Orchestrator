@@ -47,7 +47,7 @@ def printed(line):
 
 
 class MacOSInstallation(unittest.TestCase):
-    """docs/V4-V07.md, "macOS: install.command cannot be opened": before any Orchestrator code runs."""
+    """docs/V4-V07.md, "macOS: install.command cannot be opened": before any Orkestrator code runs."""
 
     STEPS = {'en': ('right-click (or Control-click) `install.command` and choose **Open**',
                     'choose **Open** again',
@@ -74,12 +74,12 @@ class MacOSInstallation(unittest.TestCase):
             self.assertIn(installer.MAC_OPEN_STEPS, found['install'], lang)
 
     def mark_screen(self, answer):
-        """What the installer prints on a simulated Mac whose Orchestrator files carry the download mark."""
+        """What the installer prints on a simulated Mac whose Orkestrator files carry the download mark."""
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            target = home / 'Orchestrator'
+            target = home / 'Orkestrator'
             (target / 'launchers').mkdir(parents=True)
-            (target / 'launchers' / 'Orchestrator.command').write_text('x', encoding='utf-8')
+            (target / 'launchers' / 'Orkestrator.command').write_text('x', encoding='utf-8')
             (target / 'ork').write_text('x', encoding='utf-8')
             marks = {'on': True}
             calls = []
@@ -110,9 +110,9 @@ class MacOSInstallation(unittest.TestCase):
         shown, calls = self.mark_screen('y')
         self.assertEqual(len(calls), 1, 'the mark is removed after the yes')
         for lang, found in guide_sections().items():
-            lines = screen(found['install'], '== Opening Orchestrator with a double-click (macOS)')
+            lines = screen(found['install'], '== Opening Orkestrator with a double-click (macOS)')
             self.assertIn('\n'.join(lines), shown, lang)
-            self.assertIn('Remove this mark from the Orchestrator files in ~/Orchestrator? [y/n] y', lines, lang)
+            self.assertIn('Remove this mark from the Orkestrator files in ~/Orkestrator? [y/n] y', lines, lang)
 
     def test_after_a_no_the_installer_shows_the_steps_quoted_in_the_guides(self):
         shown, calls = self.mark_screen('n')
@@ -194,7 +194,7 @@ class GitHubSetup(WizardCase):
 
     def test_the_guides_show_the_questions_the_wizard_asks(self):
         # Each of these is a step where the reader must answer: the guide shows it and says what to answer.
-        needed = ('The repository can be used. It is empty: Orchestrator will put a first version in it.',
+        needed = ('The repository can be used. It is empty: Orkestrator will put a first version in it.',
                   'If you already have files for this project, type their folder; press Enter to start with '
                   'a short description file (README):',
                   '(It is created at the end, when you confirm the whole project.)',

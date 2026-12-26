@@ -80,7 +80,7 @@ DEFAULT_BRANCH = 'main'
 # V22 (X15): metadati tecnici Git, mai mostrati all'utente. Un solo indirizzo impersonale per tutti i
 # commit del motore (dominio riservato `.invalid`, RFC 2606), definito solo qui. Eccezione in docs/V4-V22.md.
 GIT_EMAIL = 'engine@orchestrator.invalid'
-ENGINE_IDENTITY = {'name': 'Orchestrator', 'email': GIT_EMAIL}
+ENGINE_IDENTITY = {'name': 'Orkestrator', 'email': GIT_EMAIL}
 # Contenuto identico byte per byte fra commit e cartella, nomi non citati, percorsi lunghi su Windows.
 GIT_OPTS = ('-c', 'core.autocrlf=false', '-c', 'core.quotepath=false', '-c', 'core.longpaths=true',
             '-c', 'core.precomposeunicode=true', '-c', 'commit.gpgsign=false')
@@ -111,7 +111,7 @@ def _load_default_ignore(path=DEFAULT_IGNORE_FILE):
     try:
         return path.read_text(encoding='utf-8')
     except OSError as ex:  # installazione incompleta: meglio fermarsi che copiare file di sistema
-        raise ImportError(f'Orchestrator is incomplete: {path} is missing ({ex}). Install it again.') from ex
+        raise ImportError(f'Orkestrator is incomplete: {path} is missing ({ex}). Install it again.') from ex
 
 
 DEFAULT_IGNORE = _load_default_ignore()
@@ -478,7 +478,7 @@ def apply_defaults(data, root):
         url = str(origin_path(root, rid))
         if repo.get('url') not in (None, url):
             errors.append(f'repositories.{rid}.url: remove this field. With storage mode "{mode}" the history '
-                          'is kept inside the instance folder and Orchestrator sets the address itself')
+                          'is kept inside the instance folder and Orkestrator sets the address itself')
         repo['url'] = url
         if repo.get('push', True) is not True:
             errors.append(f'repositories.{rid}.push: remove this field or set it to true; '
@@ -1144,7 +1144,7 @@ class Storage:
         if not self.available():
             raise FolderUnavailable(
                 f'The project folder {self.project_dir} is not available (for example Google Drive is not '
-                'running or a disk is disconnected). Nothing was changed. Orchestrator will check again.')
+                'running or a disk is disconnected). Nothing was changed. Orkestrator will check again.')
 
     # --- avvio
     def resolve_project_dir(self):
@@ -1390,7 +1390,7 @@ class Storage:
             'changed_again': ('Files in the project folder changed again after your answer, so nothing was done. '
                               'Nothing was overwritten. Please choose again.', 'Files',
                               'Choose 1 if you made these changes on purpose.'),
-            'confirm': ('Orchestrator was updated after your answer and cannot tell whether these files are still '
+            'confirm': ('Orkestrator was updated after your answer and cannot tell whether these files are still '
                         'the ones you saw, so nothing was done. Nothing was overwritten. Please choose again.',
                         'Files', 'Choose 1 if you made these changes on purpose.'),
             'conflict': ('Your changes in the project folder could not be combined with the latest approved version: '
@@ -1473,8 +1473,8 @@ class Storage:
         except FileExistsError:
             st['stagings'].pop(name, None)
             self.save(st)
-            raise StorageError(f'{name} already exists in the project folder and was not made by Orchestrator. '
-                               'Nothing was removed. Orchestrator will try again with another name.')
+            raise StorageError(f'{name} already exists in the project folder and was not made by Orkestrator. '
+                               'Nothing was removed. Orkestrator will try again with another name.')
         root = self.project_dir / name / 'new'
         with tarfile.open(tar, encoding='utf-8') as tf:
             for m, rel in self._members(tf, ex):
@@ -1583,7 +1583,7 @@ class Storage:
             first = sorted(failed)[0]
             raise StorageError(
                 f'{len(failed)} file(s) could not be written in the project folder and keep the previous '
-                f'version; Orchestrator will try again. First: {first}: {failed[first]}')
+                f'version; Orkestrator will try again. First: {first}: {failed[first]}')
         sha = j['commit']
         if discard is not None:
             self.ctx.log.warn('STORAGE', f'Changes set aside in {discard}', event='storage_discard')
@@ -2183,8 +2183,8 @@ class Storage:
                 # Un file con quel nome c'era già: non è del motore, non si tocca mai.
                 b.update(partial=None, partial_owned=None, partial_sha256=None)
                 self.save(st)
-                raise StorageError(f'{partial.name} already exists and was not made by Orchestrator; it was left '
-                                   'as it is. Orchestrator will try again with another name.')
+                raise StorageError(f'{partial.name} already exists and was not made by Orkestrator; it was left '
+                                   'as it is. Orkestrator will try again with another name.')
             except (OrchestratorError, OSError):
                 if b.get('partial_owned'):  # disco pieno, errore di scrittura: il parziale non si accumula
                     self._settle_partial(st, tmp)
@@ -2327,7 +2327,7 @@ class Storage:
         except (OSError, StorageError):
             where = ''
         raise StorageError(f'the saved history backup {path.name} is not valid: {problem}{where}. '
-                           'Orchestrator will save it again.')
+                           'Orkestrator will save it again.')
 
     # --- risposte
     def record_decision(self, q, choice, who):
@@ -2424,8 +2424,8 @@ class Storage:
                 # Nome occupato da un file non del motore: resta, al giro dopo si usa un'altra cartella (V37).
                 dec['aside'] = f'{aside}-{secrets.token_hex(3)}'
                 self.save(st)
-                raise StorageError(f'{dst} already exists and was not made by Orchestrator; it was left as it is. '
-                                   'Orchestrator will try again with another folder.')
+                raise StorageError(f'{dst} already exists and was not made by Orkestrator; it was left as it is. '
+                                   'Orkestrator will try again with another folder.')
             if file_hash(dst) != want:
                 # Salvato di nuovo fra il controllo e lo spostamento: torna al suo posto, nuova domanda dopo.
                 self._put_back(dst, src, rel)
@@ -2455,7 +2455,7 @@ class Storage:
         gi = p.git('_integration')
         head = rec['head']
         if gi.sha(d) != head:
-            raise StorageError('The project history changed outside Orchestrator; import postponed')
+            raise StorageError('The project history changed outside Orkestrator; import postponed')
         exported = st['exported']
         base = exported['commit'] or head
         ex = self._ex = self.exclusions(head)

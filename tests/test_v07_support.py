@@ -60,7 +60,7 @@ class V07Case(unittest.TestCase):
         self.home = self.root / 'home'
         self.home.mkdir()
         self.src = self.make_release(self.root / 'download', '4.0.0-test')
-        self.target = self.root / 'Orchestrator'
+        self.target = self.root / 'Orkestrator'
         self.env = {'XDG_CONFIG_HOME': str(self.root / 'config'), 'APPDATA': str(self.root / 'appdata'),
                     'PATH': '/usr/bin', 'SystemDrive': 'D:'}
         self.ex = FakeExecutor()
@@ -78,11 +78,11 @@ class V07Case(unittest.TestCase):
         (folder / 'orchestrator' / '__pycache__').mkdir()
         (folder / 'orchestrator' / '__pycache__' / 'engine.cpython-312.pyc').write_bytes(b'x')
         (folder / 'launchers').mkdir()
-        for name in ('ork', 'ork.cmd', 'Orchestrator.command'):
+        for name in ('ork', 'ork.cmd', 'Orkestrator.command'):
             shutil.copy2(ROOT / 'launchers' / name, folder / 'launchers' / name)
         (folder / 'schemas').mkdir()
         (folder / 'schemas' / 'project.schema.json').write_text('{}', encoding='utf-8')
-        (folder / 'README.md').write_text(f'Orchestrator {version}\n', encoding='utf-8')
+        (folder / 'README.md').write_text(f'Orkestrator {version}\n', encoding='utf-8')
         for name in ('install.py', 'install.cmd', 'install.command'):
             shutil.copy2(ROOT / name, folder / name)
         (folder / 'tests').mkdir()

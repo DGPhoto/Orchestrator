@@ -231,7 +231,7 @@ class EndToEnd(Base):
         clock = Clock()
         fake = SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep)
         with patch.object(procs, 'group_live', lambda pid: None), patch.object(procs, 'time', fake):
-            with self.assertRaisesRegex(procs.ProcessRegistryError, r'dopo 3\.0 s di attesa'):
+            with self.assertRaisesRegex(procs.ProcessRegistryError, r'after waiting 3\.0 s'):
                 self.run_with(DEAD)
         self.assertEqual(len(list(self.registry.iterdir())), 1)     # the record is kept
         self.assertEqual(self.kills.calls, [])

@@ -98,7 +98,7 @@ class Questions(V03Case):
 class Simple(V03Case):
     def test_version(self):
         self.assertEqual(self.orch_default('version'), 0)
-        self.assertEqual(self.text.strip(), f'Orchestrator {__version__} (Python 3.12.1)')
+        self.assertEqual(self.text.strip(), f'Orkestrator {__version__} (Python 3.12.1)')
 
     def test_help_and_no_arguments(self):
         for args in (['help'], [], ['--help']):
@@ -184,7 +184,7 @@ class Launchers(unittest.TestCase):
                 out = subprocess.run(['sh', str(launcher), 'version'], cwd=tmp, env=env,
                                      capture_output=True, text=True, timeout=60)
                 self.assertEqual(out.returncode, 0, out.stderr)
-                self.assertIn(f'Orchestrator {__version__}', out.stdout)
+                self.assertIn(f'Orkestrator {__version__}', out.stdout)
             out = subprocess.run(['sh', str(link), 'status'], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(out.returncode, 2)
             self.assertIn('ork new-project', out.stderr)

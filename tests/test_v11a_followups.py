@@ -21,7 +21,7 @@ class PointerInUse(Base):
             results = self.updater.step()
         self.assertEqual(self.kinds(results), ['available', 'retry_later'])
         self.assertEqual(results[1].message,
-                         'Version 4.0.0 could not be installed yet (no permission to change the Orchestrator '
+                         'Version 4.0.0 could not be installed yet (no permission to change the Orkestrator '
                          'folder, or a file is in use). Will try again at 08:15.')
         self.assertEqual(results[1].version, '4.0.0')
         self.assertNotIn('Could not check', results[1].message)
@@ -49,7 +49,7 @@ class PointerInUse(Base):
 
     def test_install_text_on_another_day(self):
         text = updates.message_install_later({'tag': 'engine/4.0.1'}, 'disk', NOW + 86400, NOW, UTC)
-        self.assertEqual(text, 'Version 4.0.1 could not be installed yet (the Orchestrator folder could not be '
+        self.assertEqual(text, 'Version 4.0.1 could not be installed yet (the Orkestrator folder could not be '
                                'written). Will try again at 2027-01-16 08:00.')
 
 

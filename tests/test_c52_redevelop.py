@@ -40,7 +40,7 @@ class Redevelop(Env):
         audit = [line for line in events.splitlines() if json.loads(line).get('event') == 'operator_command']
         self.assertTrue(any(all(v in line for v in ('task-redevelop', 'op', 'T1', 'nuovo mandato'))
                             for line in audit))
-        self.assertTrue(any('po' in line and 'non autorizzato' in line for line in audit))
+        self.assertTrue(any('po' in line and 'not authorized' in line for line in audit))
 
     def test_publish_deferred_then_develop_before_validation(self):
         svc = self.service()

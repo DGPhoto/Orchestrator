@@ -1,7 +1,7 @@
-"""V49 (D1): ork and orchestrator always run the engine of their own installation.
+"""V49 (D1): ork and orkestrator always run the engine of their own installation.
 
 Small stand-in engines, started for real with the Python of this test, from folders that hold another
-Orchestrator or files named like Python modules. The POSIX launchers run under sh, the .cmd ones under
+Orkestrator or files named like Python modules. The POSIX launchers run under sh, the .cmd ones under
 cmd.exe (only on Windows); elsewhere the Python line of the .cmd files is taken out and run alone.
 """
 import json
@@ -45,10 +45,10 @@ class Base(unittest.TestCase):
         (package / 'part.py').write_text(f'PART = {name!r}\n', encoding='utf-8')
         (package / '__main__.py').write_text(MAIN, encoding='utf-8')
         (folder / 'launchers').mkdir()
-        for launcher in ('ork', 'orchestrator', 'ork.cmd', 'orchestrator.cmd', 'Orchestrator.command'):
+        for launcher in ('ork', 'orkestrator', 'ork.cmd', 'orkestrator.cmd', 'Orkestrator.command'):
             shutil.copy2(ROOT / 'launchers' / launcher, folder / 'launchers' / launcher)
         (folder / 'launchers' / 'python-path').write_text(sys.executable + '\n', encoding='utf-8')
-        for launcher in ('ork', 'ork.cmd', 'orchestrator.cmd'):
+        for launcher in ('ork', 'ork.cmd', 'orkestrator.cmd'):
             shutil.copy2(ROOT / 'launchers' / launcher, folder / launcher)
         return folder
 
@@ -92,9 +92,9 @@ class PosixLaunchers(Base):
 
     def test_the_installed_engine_runs_from_every_folder(self):
         link = self.root / 'link'
-        link.symlink_to(self.engine / 'launchers' / 'orchestrator')
+        link.symlink_to(self.engine / 'launchers' / 'orkestrator')
         launchers = [self.engine / 'ork', self.engine / 'launchers' / 'ork',
-                     self.engine / 'launchers' / 'orchestrator', link]
+                     self.engine / 'launchers' / 'orkestrator', link]
         for what, folder in self.folders():
             for launcher in launchers:
                 with self.subTest(folder=what, launcher=launcher.name):
@@ -103,7 +103,7 @@ class PosixLaunchers(Base):
     def test_typed_by_name_from_another_engine(self):
         other = self.make_engine(self.root / 'download', 'other')
         path = os.pathsep.join([str(self.engine), str(self.engine / 'launchers'), self.env.get('PATH', '')])
-        for name in ('ork', 'orchestrator'):
+        for name in ('ork', 'orkestrator'):
             with self.subTest(name=name):
                 self.check(self.run_in([SH, '-c', name + ' version'], other, PATH=path), other, ('version',))
 
@@ -114,7 +114,7 @@ class PosixLaunchers(Base):
 
     def test_the_icon_too(self):
         other = self.make_engine(self.root / 'download', 'other')
-        done = self.run_in([SH, str(self.engine / 'launchers' / 'Orchestrator.command'), 'status'], other)
+        done = self.run_in([SH, str(self.engine / 'launchers' / 'Orkestrator.command'), 'status'], other)
         self.assertEqual(done.returncode, 7, done.stderr)
         self.assertEqual(json.loads(done.stdout.splitlines()[0])['engine'], 'installed')
 
@@ -124,7 +124,7 @@ class WindowsPythonLine(Base):
 
     def test_the_installed_engine_runs_from_every_folder(self):
         folders = self.folders()
-        for name in ('ork.cmd', 'orchestrator.cmd'):
+        for name in ('ork.cmd', 'orkestrator.cmd'):
             text = (ROOT / 'launchers' / name).read_bytes().decode('ascii')
             found = re.findall(r'(?m)^%PYEXE% -c "([^"%!^]*)" -m orchestrator ork %\*\r$', text)
             self.assertEqual(len(found), 1, name)
@@ -137,7 +137,7 @@ class WindowsPythonLine(Base):
                     self.check(done, folder, ('log', 'a b'))
 
     def test_no_empty_entry_in_the_python_path(self):
-        for name in ('ork.cmd', 'orchestrator.cmd'):
+        for name in ('ork.cmd', 'orkestrator.cmd'):
             lines = (ROOT / 'launchers' / name).read_bytes().decode('ascii').split('\r\n')
             settings = [line for line in lines if 'set "PYTHONPATH=' in line]
             self.assertEqual(settings, ['if defined PYTHONPATH set "PYTHONPATH=%ENGINE%;%PYTHONPATH%"',
@@ -148,7 +148,7 @@ class WindowsPythonLine(Base):
 class WindowsLaunchers(Base):
     def test_the_installed_engine_runs_from_every_folder(self):
         for what, folder in self.folders():
-            for name in ('ork.cmd', 'launchers\\ork.cmd', 'launchers\\orchestrator.cmd'):
+            for name in ('ork.cmd', 'launchers\\ork.cmd', 'launchers\\orkestrator.cmd'):
                 with self.subTest(folder=what, name=name):
                     line = f'cmd.exe /d /s /c ""{self.engine}\\{name}" log "a b""'
                     self.check(self.run_in(line, folder), folder, ('log', 'a b'))

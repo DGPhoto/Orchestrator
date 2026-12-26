@@ -1,6 +1,6 @@
 #!/bin/sh
-# Orchestrator launcher for Linux and macOS: ork start | stop | status | log | doctor | help ...
-# "ork" and "orchestrator" are the same launcher: the short and the full name of the command.
+# Orkestrator launcher for Linux and macOS: ork start | stop | status | log | doctor | help ...
+# "ork" and "orkestrator" are the same launcher: the short and the full name of the command.
 # Works from the engine folder or from its launchers/ subfolder, also through a symbolic link.
 
 self=$0
@@ -43,7 +43,7 @@ for candidate in "$saved" python3.15 python3.14 python3.13 python3.12 python3.11
 done
 if [ -z "$python" ]; then
     if [ -n "$old" ]; then
-        echo "Orchestrator needs Python 3.10 or newer. Download it from https://www.python.org/downloads/" >&2
+        echo "Orkestrator needs Python 3.10 or newer. Download it from https://www.python.org/downloads/" >&2
     else
         echo "Python is not installed. Download it from https://www.python.org/downloads/ and try again." >&2
     fi
@@ -54,7 +54,7 @@ PYTHONPATH="$engine${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
 
 # Always the engine of this installation (V49). "python -m" looks in the current folder first: another
-# Orchestrator there, or a file named like a Python module (json.py), would be used instead. So "-m" is
+# Orkestrator there, or a file named like a Python module (json.py), would be used instead. So "-m" is
 # used only from the engine folder itself or from a folder without anything that Python can import.
 other=
 if [ "$(pwd -P 2>/dev/null)" != "$(CDPATH= cd -- "$engine" && pwd -P)" ]; then

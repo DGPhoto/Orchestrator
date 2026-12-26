@@ -1,5 +1,5 @@
 #!/bin/sh
-# Orchestrator installation for macOS: double-click this file in Finder.
+# Orkestrator installation for macOS: double-click this file in Finder.
 # It looks for Python 3.10 or newer and starts install.py. If Python is missing,
 # it explains what to do and opens the official download page.
 
@@ -41,9 +41,9 @@ done
 if [ -z "$python" ]; then
     echo
     if [ -n "$old" ]; then
-        echo "Orchestrator needs Python 3.10 or newer. The Python on this Mac is too old."
+        echo "Orkestrator needs Python 3.10 or newer. The Python on this Mac is too old."
     else
-        echo "Python is not installed. Orchestrator needs Python 3.10 or newer."
+        echo "Python is not installed. Orkestrator needs Python 3.10 or newer."
     fi
     echo "1. The download page opens now: $url"
     echo "2. Download and install the latest Python for macOS."
