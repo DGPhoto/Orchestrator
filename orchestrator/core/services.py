@@ -60,7 +60,7 @@ class Services:
         if s['status'] != AVAILABLE:
             waited = self.clock.now() - (s.get('since') or self.clock.now())
             s['waited_seconds'] = s.get('waited_seconds', 0.0) + max(0.0, waited)
-            self.log.info(sid.upper(), f'{sid}: servizio di nuovo disponibile dopo {int(waited // 60)} minuti',
+            self.log.info(sid.upper(), f'{sid}: service available again after {int(waited // 60)} minutes',
                           agent=sid, event='service_available')
             s.pop('provider_limits', None)
             s.update(status=AVAILABLE, reason=None, since=None, until=None, next_attempt=None, attempts=0, tasks=[])
@@ -124,7 +124,7 @@ class Services:
         if reset_at is not None:
             # piccolo margine: non riprendere prima del ripristino effettivo; se è già passato, subito
             nxt = max(reset_at + (60 if windows else 30), now)
-            source = 'orario dichiarato dal servizio'
+            source = 'time given by the service'
         else:
             delays = backoff or [900]
             nxt = now + min(MAX_RESET_DELAY, max(1, delays[min(s['attempts'] - 1, len(delays) - 1)]))
@@ -152,8 +152,8 @@ class Services:
             s['tasks'].append(task)
         self.save()
         level = 'WARN'
-        msg = (f'{sid}: {"quota temporaneamente esaurita" if status == WAITING_QUOTA else "servizio temporaneamente non disponibile"}'
-               f'; prossimo tentativo {iso(nxt)} ({source}, tentativo {s["attempts"]})')
+        msg = (f'{sid}: {"usage limit reached for now" if status == WAITING_QUOTA else "service not available for now"}'
+               f'; next attempt {iso(nxt)} ({source}, attempt {s["attempts"]})')
         self.log.emit(level, sid.upper(), msg, agent=sid, task=task, event='service_wait',
                       status=status, next_attempt=iso(nxt), reset_at=iso(reset_at) if reset_at else None)
         return first
@@ -169,7 +169,7 @@ class Services:
             s['tasks'].append(task)
         self.save()
         if changed:
-            self.log.error(sid.upper(), f'{sid}: intervento umano necessario ({reason[:200]})', agent=sid,
+            self.log.error(sid.upper(), f'{sid}: a person is needed ({reason[:200]})', agent=sid,
                            event='service_requires_human')
         return changed
 
@@ -180,7 +180,7 @@ class Services:
         if enabled:
             s.update(status=AVAILABLE, reason=None, since=None, until=None, next_attempt=None, attempts=0)
         else:
-            s.update(status=DISABLED, reason=f'disattivato da {who}', since=self.clock.now())
+            s.update(status=DISABLED, reason=f'disabled by {who}', since=self.clock.now())
         self.save()
 
     def retry_now(self, sid):

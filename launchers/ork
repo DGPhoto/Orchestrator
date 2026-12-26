@@ -1,0 +1,74 @@
+#!/bin/sh
+# Orkestrator launcher for Linux and macOS: ork start | stop | status | log | doctor | help ...
+# "ork" and "orkestrator" are the same launcher: the short and the full name of the command.
+# Works from the engine folder or from its launchers/ subfolder, also through a symbolic link.
+
+self=$0
+while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case $target in
+        /*) self=$target ;;
+        *) self=$(dirname -- "$self")/$target ;;
+    esac
+done
+here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+if [ -f "$here/orchestrator/__init__.py" ]; then
+    engine=$here
+else
+    engine=$(CDPATH= cd -- "$here/.." && pwd)
+fi
+
+# First the Python that the installation checked (saved in launchers/python-path), then the same
+# names as install.command; each one must be Python 3.10 or newer.
+saved=
+if [ -f "$engine/launchers/python-path" ]; then
+    IFS= read -r saved < "$engine/launchers/python-path" || true
+fi
+python=
+old=
+for candidate in "$saved" python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 python3 python; do
+    [ -n "$candidate" ] || continue
+    found=$(command -v "$candidate" 2>/dev/null) || continue
+    # On macOS without Apple's developer tools, /usr/bin/python3 only opens an installation window.
+    # Only macOS has xcode-select (V31): on Linux /usr/bin/python3 is a normal Python.
+    if [ "$found" = /usr/bin/python3 ] && [ "$(uname -s 2>/dev/null)" = Darwin ] \
+            && ! xcode-select -p >/dev/null 2>&1; then
+        continue
+    fi
+    if "$found" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
+        python=$found
+        break
+    fi
+    old=$found
+done
+if [ -z "$python" ]; then
+    if [ -n "$old" ]; then
+        echo "Orkestrator needs Python 3.10 or newer. Download it from https://www.python.org/downloads/" >&2
+    else
+        echo "Python is not installed. Download it from https://www.python.org/downloads/ and try again." >&2
+    fi
+    exit 1
+fi
+
+PYTHONPATH="$engine${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+
+# Always the engine of this installation (V49). "python -m" looks in the current folder first: another
+# Orkestrator there, or a file named like a Python module (json.py), would be used instead. So "-m" is
+# used only from the engine folder itself or from a folder without anything that Python can import.
+other=
+if [ "$(pwd -P 2>/dev/null)" != "$(CDPATH= cd -- "$engine" && pwd -P)" ]; then
+    for file in ./*.py ./*.pyc ./*.so ./*/__init__.*; do
+        if [ -e "$file" ]; then
+            other=1
+            break
+        fi
+    done
+fi
+if [ -z "$other" ]; then
+    exec "$python" -m orchestrator ork "$@"
+fi
+# The same as "-m", after removing the current folder (the empty entry) from the places Python looks in.
+# No environment variable (PYTHONSAFEPATH) for this: the programs of the projects would inherit it.
+exec "$python" -c "import sys; sys.path[:] = [p for p in sys.path if p]; del sys.argv[1]; import runpy; runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)" \
+    -m orchestrator ork "$@"

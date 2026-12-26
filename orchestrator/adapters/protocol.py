@@ -30,6 +30,14 @@ class ProtocolError(ValueError):
     """Invalid, missing or ambiguous agent protocol; not a coding failure."""
 
 
+class Contradiction(ProtocolError):
+    """The reply says two different things: repeating it cannot decide which one is true."""
+
+
+def _same_kind(ex):
+    return Contradiction if isinstance(ex, Contradiction) else ProtocolError
+
+
 def schema_for(mode):
     if mode == 'recover_code':
         return {**CODE_SCHEMA, 'properties': {**CODE_SCHEMA['properties'],
@@ -41,7 +49,7 @@ def unique_object(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
-            raise ProtocolError(f'Campo JSON duplicato: {key}')
+            raise Contradiction(f'The reply has the same JSON field twice: {key}')
         obj[key] = value
     return obj
 
@@ -61,7 +69,7 @@ def protocol_object(text, required=False, field='status'):
         try:
             return strict_json(text)
         except (ValueError, TypeError) as ex:
-            raise ProtocolError(f'JSON di protocollo non valido: {ex}') from ex
+            raise _same_kind(ex)(f'The JSON of the reply is not valid: {ex}') from ex
     fences = re.findall(r'(?is)```json[ \t]*\r?\n(.*?)\r?\n?[ \t]*```', text)
     if fences:
         objects = []
@@ -70,16 +78,16 @@ def protocol_object(text, required=False, field='status'):
                 value = strict_json(block)
             except ValueError as ex:
                 if required or re.search(r'"' + field + r'"\s*:', block):
-                    raise ProtocolError(f'Blocco JSON di protocollo non valido: {ex}') from ex
+                    raise _same_kind(ex)(f'The JSON block of the reply is not valid: {ex}') from ex
                 continue
             if required or (isinstance(value, dict) and field in value):
                 objects.append(value)
         if len(objects) > 1:
-            raise ProtocolError('Più oggetti JSON di protocollo: risposta ambigua')
+            raise Contradiction('The reply has more than one JSON object, so it is not clear')
         if objects:
             return objects[0]
     if required:
-        raise ProtocolError('Oggetto JSON di protocollo assente')
+        raise ProtocolError('The reply has no JSON object')
     return None
 
 
@@ -131,43 +139,43 @@ def legacy_fields(text):
             if key == 'DOMANDA':
                 key = 'QUESTION'
             if key in fields and fields[key] != value:
-                raise ProtocolError(f'Campo {key} contraddittorio')
+                raise Contradiction(f'The field {key} contradicts itself')
             fields[key] = value
             continue
         token = _STATUS_TOKEN.match(value)
         if not token:
-            raise ProtocolError('Dichiarazione STATUS malformata o sconosciuta')
+            raise ProtocolError('The STATUS line is malformed or unknown')
         status = token[1].upper()
         tail = value[token.end():].lstrip('*_` \t')
         following = tail.lstrip(' .,!;:—–-()[]*_`\t')
         if tail.startswith('?') or _ALTERNATIVE.match(following) or _STATUS_TOKEN.match(following):
-            raise ProtocolError('Dichiarazione STATUS ambigua')
+            raise Contradiction('The STATUS declaration can be read in two ways')
         statuses.append(status)
         for other in _INLINE_STATUS.findall(tail):
             if other.upper() not in STATUSES or other.upper() != status:
-                raise ProtocolError('Dichiarazioni STATUS contraddittorie sulla stessa riga')
+                raise Contradiction('Contradictory STATUS declarations on the same line')
     if len(set(statuses)) > 1:
-        raise ProtocolError('Dichiarazioni STATUS contraddittorie')
+        raise Contradiction('Contradictory STATUS declarations')
     return (statuses[0] if statuses else None), fields
 
 
 def validate_code(obj):
     if not isinstance(obj, dict) or set(obj) != set(CODE_SCHEMA['required']):
-        raise ProtocolError('Oggetto sviluppo non conforme allo schema')
+        raise ProtocolError('The development reply does not follow the schema')
     if not all(isinstance(obj[k], str) for k in ('status', 'report', 'question', 'category', 'recommendation')):
-        raise ProtocolError('Campi testuali sviluppo non validi')
+        raise ProtocolError('The text fields of the development reply are not valid')
     if obj['status'] not in STATUSES or obj['category'] not in CATEGORIES:
-        raise ProtocolError('Status o categoria non ammessi')
+        raise ProtocolError('Status or category not allowed')
     if not isinstance(obj['options'], list) or not all(isinstance(v, str) for v in obj['options']):
-        raise ProtocolError('Options deve essere una lista di stringhe')
+        raise ProtocolError('Options must be a list of texts')
     if obj['status'] == 'STOP' and not obj['question'].strip():
-        raise ProtocolError('STOP senza domanda precisa')
+        raise ProtocolError('STOP without a precise question')
     return obj
 
 
 def normalize_code(text, structured=None, explicit=False):
     if not isinstance(text, str):
-        raise ProtocolError('Output sviluppo non testuale')
+        raise ProtocolError('The development output is not text')
     obj = structured if explicit or structured is not None else protocol_object(text, field='status')
     if explicit or obj is not None:
         obj = validate_code(obj)
@@ -176,11 +184,11 @@ def normalize_code(text, structured=None, explicit=False):
         if text and not text.strip().startswith(('{', '[')):
             status, _ = legacy_fields(text)
             if status and status != obj['status']:
-                raise ProtocolError('STATUS testuale e strutturato contraddittori')
+                raise ProtocolError('The STATUS in the text and the one in the JSON contradict each other')
         return obj
     status, fields = legacy_fields(text)
     if status is None:
-        raise ProtocolError('Dichiarazione STATUS assente')
+        raise ProtocolError('The STATUS declaration is missing')
     category = fields.get('CATEGORY', 'technical').lower()
     if category not in CATEGORIES:
         category = 'technical'
@@ -189,7 +197,7 @@ def normalize_code(text, structured=None, explicit=False):
     if status == 'STOP' and not question:
         question = '\n'.join(line for line in text.splitlines() if not _LABEL.match(line)).strip()
         if not question:
-            raise ProtocolError('STOP senza motivazione')
+            raise ProtocolError('STOP without a reason')
     return {'status': status, 'report': text, 'question': question, 'category': category,
             'options': [v.strip() for v in fields.get('OPTIONS', '').split('|') if v.strip()],
             'recommendation': fields.get('RECOMMENDATION', '')}
@@ -198,9 +206,9 @@ def normalize_code(text, structured=None, explicit=False):
 def normalize_review(text, structured=None, explicit=False):
     obj = structured if explicit or structured is not None else protocol_object(text, required=True, field='verdict')
     if not isinstance(obj, dict) or set(obj) != set(REVIEW_SCHEMA['required']):
-        raise ProtocolError('Oggetto review non conforme allo schema')
+        raise ProtocolError('The review reply does not follow the schema')
     if not all(isinstance(obj[k], str) and obj[k].strip() for k in REVIEW_SCHEMA['required']):
-        raise ProtocolError('Campi review assenti o non testuali')
+        raise ProtocolError('Fields of the review are missing or are not text')
     return obj
 
 
@@ -214,27 +222,28 @@ def check_recovered_code(original, recovered):
     raw = original.get('structured')
     try:
         protocol_object(text, field='status')
-    except ProtocolError as ex:
-        if 'duplicato' in str(ex) or 'ambigua' in str(ex):
-            raise ProtocolError('Contraddizione JSON originale: serve chiarimento umano') from ex
+    except Contradiction as ex:
+        raise ProtocolError('The original JSON contradicts itself: a person must clarify it') from ex
+    except ProtocolError:
+        pass  # not readable, but not contradictory: the repeated reply can clear it
     known = raw.get('status') if isinstance(raw, dict) else None
     if not isinstance(known, str) or known not in STATUSES:
         known = None
     try:
         declared, _ = legacy_fields(text)
-    except ProtocolError as ex:
-        if 'contraddittor' in str(ex) or 'ambigua' in str(ex):
-            raise ProtocolError('Contraddizione originale: serve chiarimento umano') from ex
+    except Contradiction as ex:
+        raise ProtocolError('The original reply contradicts itself: a person must clarify it') from ex
+    except ProtocolError:
         declared = None
     if known and declared and known != declared:
-        raise ProtocolError('Contraddizione originale fra canali')
+        raise ProtocolError('The two parts of the original reply contradict each other')
     expected = known or declared
     if expected and recovered['status'] != expected:
-        raise ProtocolError('Recupero ha cambiato lo stato originale')
+        raise ProtocolError('The repeated reply changed the original status')
     if not expected:
         # Do not infer completion from an empty response, or silently manufacture
         # evidence. Require an original, non-protocol narrative line verbatim.
         lines = [line.strip() for line in text.splitlines()
                  if len(line.strip()) >= 12 and not _LABEL.match(line)]
         if not any(line in recovered['report'] for line in lines):
-            raise ProtocolError('Recupero senza citazione della risposta originale')
+            raise ProtocolError('The repeated reply does not quote the original one')

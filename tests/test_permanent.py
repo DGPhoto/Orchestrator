@@ -55,7 +55,7 @@ class Permanent(Env):
         # limite di spesa
         svc.svc['counters']['cost_usd'] = 5.0
         svc.svc['budget_overrides']['cost_usd'] = 4.0
-        self.assertIn('spesa', svc.budget_reason('develop'))
+        self.assertIn('spending limit', svc.budget_reason('develop'))
 
     def test_25_recoverable_agent_error_continues(self):
         self.set_scenario({'code': [{'exit': 3, 'stderr': 'boom imprevisto'}, {'write': {'src/a.txt': 'A'}, 'status': 'DONE'}],
@@ -97,8 +97,8 @@ class Permanent(Env):
         r = subprocess.run([sys.executable, '-m', 'orchestrator', '--instance', str(self.instance), 'supervise', '--approve-plan', '--as', 'op'],
                            cwd=ROOT, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('nessun riavvio', r.stdout)
-        self.assertEqual(r.stdout.count('avvio servizio'), 1)
+        self.assertIn('it is not started again', r.stdout)
+        self.assertEqual(r.stdout.count('service start: '), 1)
 
 
 class Integrity(Env):
@@ -123,7 +123,7 @@ class Integrity(Env):
         t = self.tstate(svc, 'T1')
         self.assertEqual(t['status'], 'DONE')
         self.assertEqual(git(self.root / 'other', 'ls-remote', str(self.remote), 'refs/heads/dev').split()[0], t['integrated_sha'])
-        self.assertTrue(any('base aggiornata' in r for r in (self.instance / 'logs' / 'orchestrator.log').read_text().splitlines()))
+        self.assertTrue(any('with a merge; new checks and a new review' in r for r in (self.instance / 'logs' / 'orchestrator.log').read_text().splitlines()))
 
     def test_safe_mode_when_audit_log_unavailable(self):
         from unittest.mock import patch
@@ -197,7 +197,7 @@ class Persistence(Env):
         new['tasks'][0]['description'] = 'altro'
         r = self.control(svc, 'plan-apply', plan=new, reason='x')
         self.assertFalse(r['ok'])
-        self.assertIn('completato', r['error'])
+        self.assertIn('is completed', r['error'])
         r = self.control(svc, 'plan-apply', who='guest', plan=new, reason='x')
         self.assertFalse(r['ok'])
 
@@ -268,7 +268,7 @@ class Persistence(Env):
         self.run_ticks(svc, 4)
         t = self.tstate(svc, 'T1')
         self.assertEqual(t['status'], 'BLOCKED_TECHNICAL')
-        self.assertIn('HEAD', t['blocked']['reason'])
+        self.assertIn('commit or checkout not allowed', t['blocked']['reason'])
         self.assertNotEqual(svc.svc['status'], 'STOPPED')
 
     def test_stop_now_interrupts_running_agent_and_keeps_work(self):

@@ -1,6 +1,7 @@
 """Regressioni per i rilievi della review indipendente della rc1 (C1, H1–H3, M1, M5, M6)."""
 import json
 import os
+import queue
 import sys
 import time
 
@@ -8,6 +9,70 @@ from helpers import Env, Service, git, read_json, unittest, write_json
 from orchestrator.core.plan import plan_text
 
 HOOK = '#!/bin/sh\necho hook > "{marker}"\n'
+
+# V46: tells a real block from a slow computer. It is not a target: the wait ends as soon as the tasks are done.
+LIMIT_SECONDS = 600
+PULSE_SECONDS = 0.05  # the coordinator keeps ticking while the workers run, as in the service loop
+# The fake agent counts its calls in a file next to the scenario. Two agents at the same time can read it half
+# written, so each process gets its own copy (here every call does the same action: no count is needed).
+OWN_SCENARIO = '''import os, runpy, shutil, sys
+shared = os.environ['FAKE_SCENARIO']
+own = shared + '.' + str(os.getpid())
+shutil.copyfile(shared, own)
+os.environ['FAKE_SCENARIO'] = own
+del sys.argv[0]
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+
+
+def describe(svc, tids):
+    lines = [f"service: {svc.svc.get('status')} {svc.svc.get('status_reason') or ''}".rstrip()]
+    for tid in tids:
+        t = svc.store.task(tid) or {}
+        job = svc.jobs.get(tid)
+        why = t.get('waiting_reason') or (t.get('blocked') or {}).get('reason')
+        lines.append(f"{tid}: {t.get('status', 'not started')}, step {t.get('step')}, "
+                     + (f'running {job.step}' if job else 'no running job') + (f', {why}' if why else ''))
+    return '\n'.join(lines)
+
+
+def run_until_done(case, svc, tids):
+    """Tick until every task is DONE, at once when a job ends. Fail on a blocked task or at LIMIT_SECONDS."""
+    finished = queue.SimpleQueue()
+    run_job = svc._run_job
+
+    def observed(job):
+        try:
+            run_job(job)
+        finally:
+            finished.put(job)
+
+    svc._run_job = observed
+    end = time.monotonic() + LIMIT_SECONDS
+    while True:
+        svc.tick()
+        states = [(svc.store.task(t) or {}).get('status') for t in tids]
+        if all(s == 'DONE' for s in states):
+            return
+        if any(str(s).startswith('BLOCKED') for s in states):
+            case.fail('a task is blocked and nobody will answer:\n' + describe(svc, tids))
+        if time.monotonic() >= end:
+            case.fail(f'tasks not completed in {LIMIT_SECONDS} seconds:\n' + describe(svc, tids))
+        try:
+            job = finished.get(timeout=PULSE_SECONDS)
+        except queue.Empty:
+            continue
+        job.thread.join()  # the result is there and the thread is ending: the next tick collects it
+
+
+def stop_jobs(svc):
+    """After a failure no worker may go on in a folder that is being removed."""
+    svc.cancel_all.set()
+    jobs = list(svc.jobs.values())
+    for job in jobs:
+        job.cancel.set()
+    for job in jobs:
+        job.thread.join(30)
 
 
 class Security(Env):
@@ -30,7 +95,7 @@ class Security(Env):
         self.run_ticks(svc, 4)
         t = self.tstate(svc, 'T1')
         self.assertEqual(t['status'], 'BLOCKED_TECHNICAL')
-        self.assertIn('configurazione Git', t['blocked']['reason'])
+        self.assertIn('changed the git settings', t['blocked']['reason'])
 
     def test_c1_unsigned_or_forged_requests_rejected(self):
         svc = self.service()
@@ -58,7 +123,7 @@ class ScopeAndDiscard(Env):
         new['tasks'][0]['allowed_paths'] = ['src/b.txt']
         r = self.control(svc, 'plan-apply', plan=new, reason='restringo')
         self.assertFalse(r['ok'])
-        self.assertIn('perimetro può solo estendersi', r['error'])
+        self.assertIn('allowed paths can only grow', r['error'])
 
 
 class Concurrency(Env):
@@ -73,19 +138,20 @@ class Concurrency(Env):
         p = self.project()
         p['workers'] = {'development': 2, 'validation': 2, 'max_unreviewed_candidates': 3}
         p['agents']['alpha']['max_sessions'] = 2
+        for a in p['agents'].values():
+            a['timeout_seconds'] = LIMIT_SECONDS  # a slow fake agent is not a failed one
+            for command in (a['command'], *a['commands'].values()):
+                command[1:1] = ['-c', OWN_SCENARIO]
         write_json(self.instance / 'project.json', p)
         self.set_scenario({'code': [{'write': {'src/a.txt': 'A', 'lib/b.txt': 'B', 'doc/c.txt': 'C', 'tools/d.txt': 'D'}, 'status': 'DONE', 'sleep': 0.3}],
                            'review': [{'verdict': 'APPROVED', 'sleep': 0.2}]})
         svc = Service(self.instance, inline=False, echo=False)
         svc.start('op')
         self.addCleanup(svc.release)
-        end = time.time() + 90
-        while time.time() < end:
-            svc.tick()
-            if all((svc.store.task(t) or {}).get('status') == 'DONE' for t in ('T1', 'T2', 'T3', 'T4')):
-                break
-            time.sleep(0.05)
-        states = {t: svc.store.task(t)['status'] for t in ('T1', 'T2', 'T3', 'T4')}
+        self.addCleanup(stop_jobs, svc)
+        tids = ('T1', 'T2', 'T3', 'T4')
+        run_until_done(self, svc, tids)
+        states = {t: svc.store.task(t)['status'] for t in tids}
         self.assertEqual(set(states.values()), {'DONE'}, states)
         errors = [r for r in __import__('orchestrator.core.eventlog', fromlist=['x']).read_events(self.instance / 'logs') if r['level'] in ('ERROR', 'CRITICAL')]
         self.assertEqual(errors, [])

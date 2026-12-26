@@ -73,7 +73,7 @@ class Review(Env):
             pending = svc.svc['config_reload_pending']
             self.assertEqual(pending['since'], start)
             self.assertEqual(pending['warned'], elapsed >= 10)
-            self.assertEqual('AVVISO' in pending['message'], elapsed >= 10)
+            self.assertEqual('WARNING' in pending['message'], elapsed >= 10)
         self.assertEqual(len(self.events('config_reload_warning')), 1)
 
     def test_deferred_reason_and_application(self):

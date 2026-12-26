@@ -8,11 +8,10 @@ import os
 import shutil
 import stat
 import sys
-import uuid
 from contextvars import copy_context
 from pathlib import Path
 
-from .procs import CommandNotFound, run_process
+from .procs import LOG_LABEL, CommandNotFound, run_process, unique_dir
 from .util import safe_name, stamp
 from .validation_progress import digest
 
@@ -42,10 +41,10 @@ def _lexically_inside(parent, target):
 def _copy(source, dest, cancel, **kw):
     def copy_file(src, dst):
         if _cancelled(cancel):
-            raise InterruptedError('copia annullata')
+            raise InterruptedError('copy cancelled')
         return shutil.copy2(src, dst)
     if _cancelled(cancel):
-        raise InterruptedError('copia annullata')
+        raise InterruptedError('copy cancelled')
     return shutil.copytree(source, dest, copy_function=copy_file, **kw)
 
 
@@ -59,7 +58,7 @@ def _snapshot(source, dest, cancel=None):
     root = Path(source).resolve()
     for directory, dirs, files in os.walk(root, followlinks=False):
         if _cancelled(cancel):
-            raise InterruptedError('snapshot annullato')
+            raise InterruptedError('isolated copy cancelled')
         dirs[:] = [n for n in dirs if n.casefold() != '.git']
         for name in dirs + [n for n in files if n.casefold() != '.git']:
             p = Path(directory) / name
@@ -68,14 +67,14 @@ def _snapshot(source, dest, cancel=None):
                 target = Path(os.readlink(p))
                 if (target.is_absolute() or target.drive or not _lexically_inside(p.parent.relative_to(root), target)
                         or not _below(p.resolve(strict=True), root)):
-                    raise ValueError(f'Link non isolabile: {p.relative_to(root)}')
+                    raise ValueError(f'Link that cannot be isolated: {p.relative_to(root)}')
                 # Git metadata is excluded from copies, even if linked locally.
                 if any(part.casefold() == '.git' for part in p.resolve(strict=True).relative_to(root).parts):
-                    raise ValueError(f'Link a metadati Git: {p.relative_to(root)}')
+                    raise ValueError(f'Link to Git metadata: {p.relative_to(root)}')
             elif getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0):
-                raise ValueError(f'Reparse point non isolabile: {p.relative_to(root)}')
+                raise ValueError(f'Reparse point that cannot be isolated: {p.relative_to(root)}')
             elif not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
-                raise ValueError(f'File speciale non isolabile: {p.relative_to(root)}')
+                raise ValueError(f'Special file that cannot be isolated: {p.relative_to(root)}')
     _copy(root, dest, cancel, symlinks=True, ignore=lambda _d, names: [n for n in names if n.casefold() == '.git'])
 
 
@@ -123,7 +122,7 @@ def _remove_tree(path):
     info = root.lstat()
     if (not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0)
             & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-        raise OSError(f'Root di pulizia non sicura: {root}')
+        raise OSError(f'Unsafe folder for the cleanup: {root}')
 
     def onexc(fn, name, error):
         _retry_readonly_delete(root, fn, name, error)
@@ -149,7 +148,7 @@ def _case(case, index, snapshot, directory, env, timeout, cancel):
     result = {'name': name, 'command': ' '.join(case['command']), 'exit': -1,
               'log': '', 'stderr_log': '', 'tail': '', 'complete': False, 'directory': str(root)}
     if _cancelled(cancel):
-        result['tail'] = 'annullato'
+        result['tail'] = 'cancelled'
         return result
     # Each child gets its own copy and temporary location. A failure during
     # preparation must not be interpreted as a complete test result.
@@ -157,7 +156,7 @@ def _case(case, index, snapshot, directory, env, timeout, cancel):
         _copy(snapshot, work, cancel, symlinks=True)
         tmp.mkdir()
     except (OSError, ValueError) as ex:
-        result['tail'] = f'Preparazione directory isolata fallita: {ex}'
+        result['tail'] = f'The isolated folder could not be prepared: {ex}'
         return result
     run_env = {**env, 'TMPDIR': str(tmp), 'TMP': str(tmp), 'TEMP': str(tmp),
                'PWD': str(work), 'XDG_CACHE_HOME': str(tmp / 'cache')}
@@ -166,7 +165,7 @@ def _case(case, index, snapshot, directory, env, timeout, cancel):
     if not executable.is_absolute() and ('/' in command[0] or '\\' in command[0]):
         path = (work / executable).resolve()
         if not _below(path, work):
-            result['tail'] = 'Eseguibile relativo fuori dalla directory isolata'
+            result['tail'] = 'The relative program is outside the isolated folder'
             return result
         command[0] = str(path)
     # The caller copies the process registry ContextVar into EACH worker.
@@ -187,7 +186,7 @@ def _case(case, index, snapshot, directory, env, timeout, cancel):
         _remove_tree(tmp)
     except OSError as ex:
         # No successful gate if isolated workspace cleanup is uncertain.
-        result.update(exit=-1, complete=False, tail=result['tail'] + f'\nPulizia directory fallita: {ex}')
+        result.update(exit=-1, complete=False, tail=result['tail'] + f'\nThe folder could not be removed: {ex}')
     return result
 
 
@@ -247,23 +246,25 @@ def run_suite(step, cwd, log_dir, env, timeout, cancel=None, only=None):
     cases = step['tests']
     known = {case['name'] for case in cases}
     chosen = set(only) if only is not None else known
-    directory = (Path(log_dir) / f'{stamp()}-{uuid.uuid4().hex}-suite-{safe_name(step["name"])}').resolve()
-    if _below(directory, Path(cwd).resolve()):
-        raise ValueError('La directory dei log della suite deve essere esterna alla working tree')
-    directory.mkdir(parents=True)
+    base = Path(log_dir).resolve()
+    if _below(base, Path(cwd).resolve()):
+        raise ValueError('The folder for the test logs must be outside the project folder')
+    # Short id and name, created exclusively (V31, V4UX-24): long Windows paths stay under 260 characters.
+    now, name = stamp(), safe_name(step['name'])[:LOG_LABEL]
+    directory = unique_dir(base, lambda ident: f'{now}-{ident}-suite-{name}')
     summary = directory / 'summary.log'
     snapshot = directory / 'snapshot'
     result = {'name': step['name'], 'command': suite_command(step), 'exit': -1,
               'log': str(summary), 'tail': '', 'failed_tests': [], 'test_results': [],
               'focused': only is not None}
     if not chosen or not chosen <= known or _cancelled(cancel):
-        result['tail'] = 'Selezione dei test non valida o annullata'
+        result['tail'] = 'The selection of tests is not valid or was cancelled'
         summary.write_text(result['tail'], encoding='utf-8')
         return result
     try:
         _snapshot(cwd, snapshot, cancel)
     except (OSError, ValueError, RuntimeError) as ex:
-        result['tail'] = f'Snapshot isolato non disponibile: {ex}'
+        result['tail'] = f'The isolated copy is not available: {ex}'
         summary.write_text(result['tail'], encoding='utf-8')
         return result
     results = _execute([(i, c) for i, c in enumerate(cases) if c['name'] in chosen], snapshot,
@@ -276,7 +277,7 @@ def run_suite(step, cwd, log_dir, env, timeout, cancel=None, only=None):
         _remove_tree(snapshot)
     except OSError as ex:
         result['exit'] = -1
-        result['tail'] = f'Pulizia snapshot fallita: {ex}\n'
+        result['tail'] = f'The isolated copy could not be removed: {ex}\n'
     complete = (len(results) == len(chosen) and all(r['complete'] for r in results)
                 and not _cancelled(cancel) and result['exit'] in (0, 1))
     if not complete:
@@ -284,7 +285,7 @@ def run_suite(step, cwd, log_dir, env, timeout, cancel=None, only=None):
     if failed and complete:
         result['progress'] = {'profile': digest(step), 'phase': 0, 'stage': 'test_suite',
                               'metric': {'kind': 'test_suite', 'ids': {digest(r['name']): 1 for r in failed}}}
-    lines = [f'{"FAILED-FIRST" if only is not None else "FULL"}: {len(results)} test, {len(failed)} falliti']
+    lines = [f'{"FAILED-FIRST" if only is not None else "FULL"}: {len(results)} test, {len(failed)} failed']
     for r in results:
         lines.append(f'{r["name"]}: exit={r["exit"]} · stdout={r["log"]} · stderr={r["stderr_log"]}')
         if r['exit'] != 0:

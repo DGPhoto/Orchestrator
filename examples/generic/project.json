@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "project": {
-    "id": "esempio",
-    "name": "Progetto di esempio"
+    "id": "example",
+    "name": "Example project"
   },
   "repositories": {
     "app": {
@@ -56,7 +56,7 @@
         "-p",
         "--output-format",
         "json",
-        "Leggi le istruzioni su stdin."
+        "Read the instructions on stdin."
       ],
       "capabilities": [
         "code",
@@ -83,7 +83,7 @@
   },
   "governance": {
     "humans": {
-      "ops": {
+      "human": {
         "roles": [
           "operator"
         ]

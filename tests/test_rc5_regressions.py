@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from helpers import Env, git
 from orchestrator.core import procs
-from orchestrator.core.gitops import Git, IntegrityError
+from orchestrator.core.gitops import Git, GitError, IntegrityError
 
 
 class LogIsolation(Env):
@@ -77,7 +77,15 @@ class Bootstrap(Env):
             self.assertEqual(svc.store.integration('app', branch), record)
         self.assertEqual(procs.scan_processes(svc.process_registry), [])
         logdir = svc.pipeline.log_dir('_integration', 'git')
-        self.assertGreater(len(list(logdir.glob('*.log'))), 20)
+        # V43: only commands that write leave their two files: clone, switch and push of each branch.
+        logs = set(logdir.glob('*.log'))
+        self.assertEqual(len(logs), 12)
+        # A command that fails keeps them too, even if it only reads: they are needed to find the cause.
+        with self.assertRaises(GitError) as raised:
+            svc.pipeline.git('_integration').run(results[0][0], 'rev-parse', '--verify', 'no-such-branch')
+        failed = set(logdir.glob('*.log')) - logs
+        self.assertEqual(len(failed), 2)
+        self.assertTrue(any(p.name in str(raised.exception) and p.read_text(encoding='utf-8') for p in failed))
 
     def test_r1_switch_mismatch_preserves_evidence_and_never_adopts(self):
         svc = self.service()
@@ -92,7 +100,7 @@ class Bootstrap(Env):
             with self.assertRaises(IntegrityError) as raised:
                 svc.pipeline.ensure_integration('app', 'dev')
         detail = str(raised.exception)
-        for fragment in ('Branch inatteso', 'wrong-branch', 'exit=0', 'stdout=', 'stderr=', 'switch:', '.log'):
+        for fragment in ('Unexpected branch', 'wrong-branch', 'exit=0', 'stdout=', 'stderr=', 'switch:', '.log'):
             self.assertIn(fragment, detail)
         self.assertFalse(svc.pipeline.integration_dir('app', 'dev').exists())
         self.assertIsNone(svc.store.integration('app', 'dev'))
@@ -108,7 +116,7 @@ class Bootstrap(Env):
                 result.stdout_path.write_text(result.stdout, encoding='utf-8')
             return result
         with patch.object(Git, '_run_result', wrong_head):
-            with self.assertRaisesRegex(IntegrityError, 'HEAD inatteso.*switch:'):
+            with self.assertRaisesRegex(IntegrityError, 'Unexpected HEAD.*switch:'):
                 svc.pipeline.ensure_integration('app', 'dev')
         self.assertFalse(svc.pipeline.integration_dir('app', 'dev').exists())
         self.assertIsNone(svc.store.integration('app', 'dev'))

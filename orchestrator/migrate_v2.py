@@ -61,26 +61,26 @@ def plan_report(v2_home, v2_plan, cfg, v3_plan):
         sp = v2_home / 'tasks' / t['id'] / 'state.json'
         s = read_json(sp) if sp.exists() else None
         if t['id'] not in v3:
-            problems.append(f"{t['id']} della v2 assente dal piano v3")
+            problems.append(f"{t['id']} of version 2 is missing from the v3 plan")
             continue
         nt = v3[t['id']]
         if nt['integration_branch'] != v2_plan['integration_branch']:
-            problems.append(f"{t['id']}: branch di integrazione v3 {nt['integration_branch']} diverso da {v2_plan['integration_branch']}")
+            problems.append(f"{t['id']}: integration branch of v3 {nt['integration_branch']} differs from {v2_plan['integration_branch']}")
         if s and s.get('phase') not in ('done',) and sorted(nt['allowed_paths']) != sorted(t['paths']):
-            problems.append(f"{t['id']}: perimetro v3 diverso da quello v2 (verificare che sia voluto)")
+            problems.append(f"{t['id']}: allowed paths of v3 differ from v2 (check that this is intended)")
         if s is None:
-            rows.append((t['id'], 'non avviato', 'PENDING/READY secondo dipendenze'))
+            rows.append((t['id'], 'not started', 'PENDING/READY according to its dependencies'))
             continue
         ph = s.get('phase')
         if ph == 'done':
-            target = f"DONE (integrato {(s.get('candidate') or s.get('expected_head', ''))[:12]})"
+            target = f"DONE (merged {(s.get('candidate') or s.get('expected_head', ''))[:12]})"
         elif ph == 'blocked':
             kind = 'BLOCKED_HUMAN' if any(x in str(s.get('error', '')) for x in HUMAN_ERRORS) else 'BLOCKED_TECHNICAL'
-            target = f"{kind} con domanda registrata ({str(s.get('error', ''))[:80]})"
+            target = f"{kind} with a recorded question ({str(s.get('error', ''))[:80]})"
         elif ph == 'refreshing':
-            target = 'BLOCKED_TECHNICAL (refresh v2 interrotto: verifica manuale)'
+            target = 'BLOCKED_TECHNICAL (v2 refresh interrupted: check it by hand)'
         else:
-            target = f'READY, passo {PHASES.get(ph, "?")}' + (' (journal di integrazione)' if ph == 'integrating' else '')
+            target = f'READY, step {PHASES.get(ph, "?")}' + (' (interrupted merge)' if ph == 'integrating' else '')
         rows.append((t['id'], ph, target))
     return control, rows, problems
 
@@ -93,41 +93,41 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
     v3_plan = read_json(instance / 'plan.json')
     errors, warnings = validate_plan(v3_plan, cfg)
     if errors:
-        print('Piano v3 non valido:\n- ' + '\n- '.join(errors))
+        print('The v3 plan is not valid:\n- ' + '\n- '.join(errors))
         return 2
     busy = []
     if (v2_home / 'RUNNING.lock').exists():
-        busy.append('RUNNING.lock della v2 presente')
+        busy.append('RUNNING.lock of version 2 is present')
     busy += [f'ACTIVE.lock in {d.name}' for d in (v2_home / 'tasks').glob('*') if (d / 'ACTIVE.lock').exists()]
     for name in ('plan-amend.json', 'plan-amend.pending', 'coordinator.session'):
         if (v2_home / name).exists():
-            busy.append(f'{name} presente')
+            busy.append(f'{name} is present')
     control, rows, problems = plan_report(v2_home, v2_plan, cfg, v3_plan)
-    print(f"Migrazione v2 -> v3 · home v2 {v2_home} · integrazione {v2_plan['integration_branch']} @ {control['head']}")
+    print(f"Migration v2 -> v3 · v2 folder {v2_home} · integration {v2_plan['integration_branch']} @ {control['head']}")
     for tid, ph, target in rows:
         print(f'  {tid:<6} v2 {ph:<12} -> v3 {target}')
     for p in problems:
-        print('  problema:', p)
+        print('  problem:', p)
     for b in busy:
-        print('  v2 attiva o non ferma:', b)
+        print('  version 2 is running or did not stop:', b)
     if not apply:
-        print('Anteprima: nessuna scrittura. Per eseguire: --apply --confirm-v2-stopped --as <responsabile>.')
+        print('Preview: nothing was written. To do it: --apply --confirm-v2-stopped --as <person>.')
         return 1 if (problems or busy) else 0
-    if busy or [p for p in problems if 'assente' in p or 'branch' in p]:
-        print('Migrazione rifiutata: risolvere i problemi sopra.')
+    if busy or [p for p in problems if 'is missing' in p or 'branch' in p]:
+        print('Migration refused: solve the problems above.')
         return 2
     if problems and not confirm_scope_change:
-        print('Migrazione rifiutata: differenze di perimetro richiedono --confirm-scope-change.')
+        print('Migration refused: different allowed paths need --confirm-scope-change.')
         return 2
     if not confirmed or not who or not cfg.can_approve_plan(who):
-        print('Migrazione rifiutata: servono --confirm-v2-stopped e --as con un responsabile autorizzato ad approvare il piano.')
+        print('Migration refused: --confirm-v2-stopped is required, and --as with a person allowed to approve the plan.')
         return 2
     store = Store(instance)
     if store.get('plan/current.json', None) is not None or store.tasks():
-        print('Migrazione rifiutata: l\'istanza v3 ha già uno stato.')
+        print('Migration refused: the v3 project already has a saved state.')
         return 2
     if (instance / 'RUNNING.lock').exists():
-        print('Migrazione rifiutata: istanza v3 in esecuzione.')
+        print('Migration refused: the v3 instance is running.')
         return 2
     rid = v3_plan['tasks'][0]['repository']
     rcfg = cfg.repo(rid)
@@ -135,7 +135,7 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
     if not offline:
         remote = _git(instance, 'ls-remote', rcfg['url'], f'refs/heads/{ib}').split()
         if not remote or remote[0] != control['head']:
-            print(f"Migrazione rifiutata: {ib} sul remoto ({remote[0][:12] if remote else '-'}) diverso dalla testa v2 {control['head'][:12]}.")
+            print(f"Migration refused: {ib} in the online copy ({remote[0][:12] if remote else '-'}) differs from the v2 version {control['head'][:12]}.")
             return 2
     tag = stamp()
     backup = instance / 'migration' / tag
@@ -154,7 +154,7 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
     manifest = {'utc': iso(), 'by': who, 'v2_home': str(v2_home), 'integration_head': control['head'], 'tasks': {}}
     try:
         store.save_integration(rid, ib, {'repo': rid, 'branch': ib, 'head': control['head'], 'since': iso(), 'migrated_from_v2': True})
-        svc.install_plan(v3_plan, who, f'migrazione dalla v2 ({v2_home})')
+        svc.install_plan(v3_plan, who, f'migration from v2 ({v2_home})')
         questions = Questions(instance, svc.clock, cfg.project_id)
         for t in v2_plan['tasks']:
             sp = v2_home / 'tasks' / t['id'] / 'state.json'
@@ -177,7 +177,7 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
             if ph == 'develop' and (s.get('quota_until') or 0) > time.time():
                 sid = cfg.role_agent('coder')
                 until = max(s['quota_until'], svc.services.get(sid).get('until') or 0)
-                svc.services.temporary(sid, WAITING_QUOTA, 'Attesa quota migrata dalla v2', until, [900], t['id'])
+                svc.services.temporary(sid, WAITING_QUOTA, 'Waiting for the usage limit, taken from v2', until, [900], t['id'])
             if ph == 'done':
                 n.update(status=DONE, step=None, integrated_sha=s.get('candidate') or s.get('expected_head'), done_at=iso())
             else:
@@ -197,7 +197,7 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
                     perim = Perimeter(rcfg, mandate['allowed_paths'])
                     committed = _git(dest, 'diff', '--name-only', n['base'], n['expected_head']).splitlines()
                     if any(not perim.allowed(p) or (v2_repo / p).is_symlink() for p in changed + committed):
-                        raise RuntimeError(f"{t['id']}: lavoro v2 incompatibile con il perimetro v3")
+                        raise RuntimeError(f"{t['id']}: the v2 work does not fit the allowed paths of v3")
                     for p in changed:
                         src, dst = v2_repo / p, dest / p
                         if src.is_file():
@@ -206,7 +206,7 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
                         elif dst.exists():
                             dst.unlink()
                     if _git(dest, 'rev-parse', 'HEAD') != s['expected_head'] or _fp(dest, changed) != _fp(v2_repo, changed):
-                        raise RuntimeError(f"{t['id']}: copia del lavoro parziale non verificata")
+                        raise RuntimeError(f"{t['id']}: the copy of the partial work could not be verified")
                     n['migrated_partial'] = changed
                 if ph in PHASES:
                     n.update(status=READY, step=PHASES[ph])
@@ -217,9 +217,9 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
                         n['integration_journal'] = {'branch': ib, 'base': s.get('base'), 'candidate': s.get('candidate'), 'started': iso()}
                 else:
                     human = ph == 'blocked' and any(x in str(s.get('error', '')) for x in HUMAN_ERRORS)
-                    reason = f"Migrato dalla v2 in stato {ph}: {s.get('error', '')}"
+                    reason = f"Taken from v2 in the state {ph}: {s.get('error', '')}"
                     q, _ = questions.ask(task=t['id'], recipient=cfg.route_question('technical'), problem=reason,
-                                         recommendation='Verificare il motivo del blocco v2 e rispondere per riprendere nella v3.',
+                                         recommendation='Check why v2 stopped, then answer to go on in v3.',
                                          phase=ph, branch=n['branch'], sha=n['expected_head'],
                                          kind='decision' if human else 'technical_block')
                     resume = s.get('blocked_from') if s.get('blocked_from') in ('develop', 'review') else STEP_DEVELOP
@@ -231,7 +231,7 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
                                           'partial': n.get('migrated_partial', [])}
             svc.log.info('MIGRATION', f"{t['id']}: v2 {ph} -> v3 {n['status']} ({n['step']})", task=t['id'], event='migrated')
         write_json(backup / 'MANIFEST.json', manifest)
-        svc.log.info('MIGRATION', f'Migrazione dalla v2 completata da {who}; backup e manifesto in {backup}', event='migration_done')
+        svc.log.info('MIGRATION', f'Migration from v2 completed by {who}; backup and manifest in {backup}', event='migration_done')
     except Exception as ex:
         # Nessuno stato v3 a metà: quanto creato si sposta nel backup e la v2 resta la via operativa.
         failed = backup / 'failed-v3-state'
@@ -239,9 +239,9 @@ def migrate(instance, v2_home, v2_plan_path, apply, confirmed, who, offline=Fals
         for name in ('state', 'worktrees', 'questions', 'QUESTIONS.md'):
             if (instance / name).exists():
                 shutil.move(str(instance / name), str(failed / name))
-        print(f'Migrazione NON riuscita ({ex}). Lo stato v3 parziale è stato spostato in {failed}; la v2 non è stata modificata.')
+        print(f'Migration FAILED ({ex}). The partial v3 state was moved to {failed}; version 2 was not changed.')
         return 2
     finally:
         svc.release()
-    print(f'Migrazione completata. Manifesto: {backup / "MANIFEST.json"}')
+    print(f'Migration completed. List of the saved files: {backup / "MANIFEST.json"}')
     return 0

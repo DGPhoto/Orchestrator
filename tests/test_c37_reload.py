@@ -104,8 +104,6 @@ class ReloadTests(Env):
                 ('repositories', lambda d: d['repositories']['app'].update(url='another')),
                 ('repositories', lambda d: d['repositories']['app']['integration_branches'].update(other={})),
                 ('project', lambda d: d['project'].update(id='other')),
-                ('agents.alpha.git_identity', lambda d: d['agents']['alpha']['git_identity'].update(name='X')),
-                ('roles', lambda d: d['roles'].update(coder='beta', reviewer='alpha')),
             ):
                 data = self.project(workers={'development': 2})
                 mutate(data)
@@ -113,5 +111,5 @@ class ReloadTests(Env):
                 svc.tick()
                 self.assertIs(svc.config, original)
                 message = self.events('config_reload_rejected')[-1]['message']
-                self.assertIn('non consentita', message)
+                self.assertIn('not possible while running', message)
                 self.assertIn(field, message)

@@ -173,7 +173,7 @@ class Review(Env):
         cfg['workers']['development'] = 2
         write_json(path, cfg)
         svc.tick()
-        message = 'ricarica di project.json in attesa di: T1 (develop)'
+        message = 'project.json will be read again after: T1 (develop)'
         with redirect_stdout(io.StringIO()) as out:
             cmd_status(self.instance)
         self.assertIn(message, out.getvalue())

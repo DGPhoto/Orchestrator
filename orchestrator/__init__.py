@@ -1,2 +1,2 @@
-"""Orchestratore generico per lo sviluppo software assistito da agenti (v3)."""
-__version__ = '3.0.0-rc8'
+"""Orkestrator: software development with AI assistants. The package keeps its first name."""
+__version__ = '4.0.0-rc1'

@@ -197,7 +197,7 @@ class ReviewRegressions(Env):
         new = copy.deepcopy(svc.plan)
         new['tasks'][0]['title'] = 'edited directly'
         write_json(svc.store.state_dir / 'plan/current.json', new)
-        with self.assertRaisesRegex(StartupRefused, 'incoerente'):
+        with self.assertRaisesRegex(StartupRefused, 'does not match its recorded revision'):
             self.service(approve=False)
 
     def test_h06_invalid_empty_validation_refused(self):

@@ -100,7 +100,7 @@ class Adapter:
         if out and Path(out).exists():
             text = Path(out).read_text(encoding='utf-8', errors='replace')
         elif files.get('output_required'):
-            return text, None, {'invalid': 'File della risposta finale assente'}
+            return text, None, {'invalid': 'The file with the final reply is missing'}
         return text, None, {}
 
     def limits(self, now):
@@ -111,7 +111,7 @@ class Adapter:
         if type(minimum) in (int, float) and 0 < minimum <= 100:
             reset = blocking_reset(self.limits(now), minimum)
             if reset is not None:
-                return AgentResult(kind=QUOTA, reset_at=reset, detail=f'Quota residua sotto il {minimum}%')
+                return AgentResult(kind=QUOTA, reset_at=reset, detail=f'Less than {minimum}% of the usage limit is left')
         return None
 
     def run(self, mode, prompt, workdir, job_dir, timeout=None, cancel=None, on_start=None):
@@ -139,7 +139,7 @@ class Adapter:
             import shutil
             exe = shutil.which(args[0]) or ''
             if os.name == 'nt' and exe.lower().endswith(('.cmd', '.bat')):
-                raise ValueError('input "arg" non ammesso con uno shim .cmd/.bat: il prompt sarebbe interpretato da cmd.exe; usare stdin o file')
+                raise ValueError('input "arg" is not allowed with a .cmd/.bat program: cmd.exe would interpret the prompt; use stdin or file')
             args.append(prompt)
         env = build_env(self.env_cfg, self.id)
         r = run_process(args, workdir, job_dir, f'{self.id}-{mode}', stdin_text=stdin,

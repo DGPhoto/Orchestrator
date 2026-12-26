@@ -86,7 +86,7 @@ class AggregateTests(unittest.TestCase):
         run_validation({'steps': [step]}, self.src, self.logs, {}, cancel=cancel)
         text = self.live.read_text(encoding='utf-8')
         self.assertIn('started\nhealthy\n===== exit=0', text)
-        self.assertIn('annullato\n===== exit=-1', text)
+        self.assertIn('cancelled\n===== exit=-1', text)
 
     def _check_results(self):
         pre = dict(command('prepare', 'print(42)'), when_changed=['manifest'])

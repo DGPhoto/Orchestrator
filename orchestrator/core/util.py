@@ -185,6 +185,210 @@ def is_locked(path):
     return True
 
 
+def acquire_stable(path, make_parent=True):
+    """Take the lock of ``path`` and make sure the file is still the one at ``path``: a lock file removed
+    by its previous holder between our open and our lock would protect nothing (POSIX only; Windows
+    cannot remove a file that is open). Returns the held ProcessLock or None if someone else holds it.
+
+    Such a lock file may be removed only with ``release_removing`` (V25, V4RC13-X01)."""
+    path = Path(path)
+    while True:
+        if not make_parent and not path.parent.is_dir():
+            raise FileNotFoundError(2, 'No such folder', str(path.parent))
+        lock = ProcessLock(path)
+        if not lock.try_acquire():
+            return None
+        if os.name == 'nt':
+            return lock
+        try:
+            now, held = os.stat(path), os.fstat(lock.fd)
+            if (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino):
+                return lock
+        except OSError:
+            pass
+        lock.release()                                  # removed meanwhile: take the new file
+
+
+def release_removing(lock):
+    """Give back a lock taken with ``acquire_stable`` and remove its file (V25, V4RC13-X01).
+
+    On POSIX the file is removed *while still held*: whoever opened it before can only fail to lock it or,
+    after our release, find that it is no longer the file at the path (``acquire_stable`` then takes the new
+    one). Removing it after the release would let a second holder lock and verify the file and then lose
+    it, so that a third one creates and locks another file: two holders at once. Windows cannot remove a
+    file that is still open (here or in another process), so there the file is removed after the release
+    and only if nobody has it open."""
+    if lock is None or lock.fd is None:
+        return
+    path = lock.path
+    if os.name == 'nt':
+        lock.release()
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    try:
+        now, held = os.stat(path), os.fstat(lock.fd)
+        if (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino):
+            path.unlink()
+    except OSError:
+        pass
+    lock.release()
+
+
+# --- shared use of an installation (V20, X09) ---------------------------------------------------
+#
+# Every engine start holds a "use" of the installation it runs from: an exclusively locked file of its
+# own in <engine>/.orchestrator-users/. A use is registered only while holding the installation gate
+# <engine>/.orchestrator-install.lock, which install.py keeps for the whole installation, update or
+# removal. So: several engines (several projects) share the installation; the installer, holding the
+# gate, sees every live use (a locked file) and no new use can appear until it ends. Only exclusive
+# operating-system locks are used, so it works the same with fcntl and msvcrt.
+
+INSTALL_MANIFEST = '.orchestrator-install.json'
+INSTALL_GATE = '.orchestrator-install.lock'
+INSTALL_USERS = '.orchestrator-users'
+INSTALL_USE_ENV = 'ORCH_INSTALL_USE'
+
+
+class InstallationBusy(OrchestratorError):
+    """The installation is being installed, updated or removed right now."""
+
+
+class InstallationUse:
+    """Held by every engine start for its whole life. Does nothing for a folder that is not an
+    installation (no manifest: a development checkout)."""
+
+    POLL = 0.05                                         # seconds between two looks at a busy gate (inherited use)
+
+    def __init__(self, root, instance=None, what='engine', env=None, sleep=None):
+        self.root = Path(root)
+        self.instance = instance
+        self.what = what
+        self.env = os.environ if env is None else env
+        self.sleep = sleep or time.sleep
+        self.lock = None
+        self.path = None
+
+    def inherited(self):
+        """The parent process (``supervise``) holds a live use of this installation right now."""
+        value = self.env.get(INSTALL_USE_ENV)
+        if not value:
+            return False
+        path = Path(value)
+        try:
+            if path.parent.resolve() != (self.root / INSTALL_USERS).resolve():
+                return False
+        except OSError:
+            return False
+        return path.is_file() and is_locked(path)
+
+    def _gate(self):
+        try:
+            return acquire_stable(self.root / INSTALL_GATE, make_parent=False)
+        except OSError:                                 # the engine folder is gone (removed)
+            return None
+
+    def _busy(self):
+        return InstallationBusy(
+            'Orkestrator is being installed, updated or removed in {} right now. '
+            'Wait until it ends, then start again.'.format(self.root))
+
+    def acquire(self):
+        """Register a use of its own (V25, V4RC12-X09: also a ``start`` launched by ``supervise``, so that
+        the engine stays protected if the supervisor ends before it). While the parent's use is live no
+        installation can go ahead: a busy gate is then only an installer about to refuse, or another start
+        registering, so the child waits for it; as soon as the parent's use is gone it is refused like any
+        other start."""
+        if not (self.root / INSTALL_MANIFEST).is_file():
+            return self
+        while True:
+            gate = self._gate()
+            if gate is not None:
+                break
+            if not self.inherited():
+                raise self._busy()
+            self.sleep(self.POLL)
+        try:
+            if not (self.root / INSTALL_MANIFEST).is_file():
+                raise self._busy()                      # removed while we waited for the gate
+            folder = self.root / INSTALL_USERS
+            folder.mkdir(exist_ok=True)
+            import secrets
+            name = '{}-{}'.format(os.getpid(), secrets.token_hex(6))
+            path = folder / (name + '.lock')
+            lock = ProcessLock(path)
+            if not lock.try_acquire():                  # cannot happen: the name is new
+                raise InstallationBusy('Could not register the start in {}.'.format(folder))
+            try:
+                write_json(folder / (name + '.json'), {
+                    'pid': os.getpid(), 'what': self.what,
+                    'instance': str(self.instance) if self.instance is not None else None})
+            except OSError:
+                pass
+            self.lock, self.path = lock, path
+        finally:
+            gate.release()
+        return self
+
+    def release(self):
+        if self.lock is None:
+            return
+        self.lock.release()
+        self.lock = None
+        for path in (self.path, self.path.with_suffix('.json')):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        self.path = None
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+def installation_users(root, remove_stale=True):
+    """Live uses of the installation in ``root`` (call it while holding the gate): a list of dicts with
+    ``pid``, ``what`` and ``instance``. Files left by an engine that ended without cleaning up are
+    removed."""
+    folder = Path(root) / INSTALL_USERS
+    users = []
+    try:
+        entries = sorted(folder.iterdir())
+    except OSError:
+        return users
+    for path in entries:
+        if path.suffix != '.lock' or path.is_symlink() or not path.is_file():
+            continue
+        info = path.with_suffix('.json')
+        lock = ProcessLock(path)
+        if lock.try_acquire():
+            lock.release()
+            if remove_stale:
+                for stale in (path, info):
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+            continue
+        try:
+            data = json.loads(info.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            data = {}
+        users.append(data if isinstance(data, dict) else {})
+    if remove_stale:
+        try:
+            folder.rmdir()                              # only if empty
+        except OSError:
+            pass
+    return users
+
+
 def write_text_atomic(path, text):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -256,7 +460,7 @@ def exclusive_lock(path, payload=''):
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        raise LockBusy(f'Lock presente: {path}')
+        raise LockBusy(f'Already in use, lock file present: {path}')
     try:
         os.write(fd, (payload or str(os.getpid())).encode('utf-8'))
         os.close(fd)

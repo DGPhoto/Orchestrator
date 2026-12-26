@@ -404,6 +404,9 @@ def main(argv=None):
     p.add_argument('--status', action='store_true')
     a = p.parse_args(argv)
     cfg = read(a.config)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('instance'), str):
+        p.error('this file does not name a project ("instance"). The supervisor.json of an installation is '
+                'used by "ork start": there is nothing else to run')
     instance = Path(cfg['instance']).resolve()
     root = Path(cfg['runtime']).resolve()
     if not instance.is_dir() or not (instance / 'state' / 'plan' / 'current.json').is_file():

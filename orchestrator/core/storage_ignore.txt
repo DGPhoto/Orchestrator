@@ -1,0 +1,28 @@
+# Built-in list of files that Orkestrator always leaves alone in the project folder.
+# Same syntax as a .gitignore file; upper and lower case do not matter. See docs/V4-V05.md.
+
+# Files that the operating system creates by itself
+.DS_Store
+._*
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+.TemporaryItems/
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+# Lock and temporary files of Office and LibreOffice
+~$*
+.~lock.*#
+# Editor swap and backup files
+*.swp
+*.swo
+*~
+.#*
+# Google Drive and other sync programs (temporary transfer folders)
+.tmp.drivedownload/
+.tmp.driveupload/
+# Caches
+__pycache__/
+*.pyc

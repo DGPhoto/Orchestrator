@@ -1,5 +1,67 @@
 # Changelog
 
+## 4.0.0-rc1 (release candidate)
+
+The product has a new name: **Orkestrator**. Version 4 puts simple commands, a menu, an installer and guides for
+beginners on top of the engine of version 3. The steps of the work stay the same: code, checks, independent review,
+merge. The notes for users, with the known limits and what comes in rc2, are in
+[docs/V4-RELEASE-NOTES.md](docs/V4-RELEASE-NOTES.md).
+
+### New
+
+- **Name.** Orchestrator is now Orkestrator. The repository was renamed from `DGPhoto/Orchestrator` to
+  `DGPhoto/Orkestrator`; the earlier address redirects to the new one. The Python package keeps its name:
+  `python -m orchestrator` remains valid.
+- **Commands.** `ork` (or `orkestrator`) opens a menu. `ork start`, `stop`, `pause`, `resume`, `status`, `log`,
+  `questions`, `answer`, `doctor`, `task add`, `settings`, `update`, `version` and `help` do one thing each.
+- **Installation** with one file on Windows, macOS and Linux (`install.cmd`, `install.command`, `install.py`), and
+  removal that keeps the projects. `ork doctor` checks the computer and says how to fix each problem.
+- **Guided project** with `ork new-project`: GitHub, Google Drive for desktop or a folder on this computer. With the
+  last two, the project folder always has the latest approved version as normal files, and changes made by hand are
+  never overwritten without a question.
+- **Readable activity**: `logs/activity.log` in English and local time, also in a window that opens with `ork start`.
+- **Autonomy**: `autonomous`, `balanced` or `supervised` says how often your approval is asked.
+- **Automatic updates** of an installation, with a return to the version before if the new one does not work.
+- **Guides for beginners** in [English](docs/guide/QUICKSTART-EN.md) and [Italian](docs/guide/GUIDA-RAPIDA-IT.md).
+- **Default identity** `human`: `--as` is optional.
+- **Safer work**: a pause when the disk is almost full, clean-up of old git logs, secrets refused in `env.set`, stronger
+  recovery of requests, questions and processes after a sudden stop.
+
+### Updating from 3.x
+
+What stays the same:
+
+- The projects of 3.x work with version 4 without a conversion: `project.json`, `plan.json`, `state/`, the logs, the
+  branches, the keys in `~/.orchestrator/keys` and the settings folder keep their names and formats.
+- The commands of 3.x (`python -m orchestrator --instance FOLDER ...`, with `--as`, `supervise`, `plan apply`, ...)
+  still exist.
+- Without the new `autonomy` setting, a project asks only for the approvals written in its plan, as in 3.x.
+- Reviews already done stay valid: the default instructions for the AI assistants did not change.
+
+What changes:
+
+- Messages, questions and logs are in English. Texts already saved keep their words. Correct the scripts that read
+  the earlier Italian messages.
+- **`env.set` refuses names that look like secrets** (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`): a project that has
+  one does not start. Move the secret to `env.agent_private`, as explained in
+  [docs/RC7-OPERATIONS.md](docs/RC7-OPERATIONS.md). `ork doctor` names the variables.
+- The simple commands need to know who gives them. If `project.json` has people but no `governance.default_human`, the
+  first `ork` command proposes one and saves it.
+- An installation made with `install.py` updates itself if you say yes. A copy of the source code does not.
+- **An engine managed by the parent program of 3.x** (`python -m supervisor_runtime --config ...`) takes the highest
+  `engine/*` tag, also a release candidate and also a new major version. It will therefore install 4.0.0-rc1 by itself
+  after the tag is published. To stay on 3.x, stop that parent program before then.
+
+To use a 3.x project with the new commands (every step and the way back are in section 14 of the
+[guide](docs/guide/QUICKSTART-EN.md)):
+
+1. Stop version 3: `python3 -m orchestrator --instance "FOLDER" stop --as NAME`. Wait until `status` says that the
+   process is not active. Never let the two versions work on the same project at the same time.
+2. Make a backup copy of the whole `FOLDER`. Keep the folder of the 3.x program.
+3. Install version 4 in a **new** folder. The installer refuses to write over a 3.x program.
+4. Check and start the project: `ork doctor --instance "FOLDER"`, then `ork start --instance "FOLDER"`.
+5. To avoid typing `--instance` every time, set `ORCH_INSTANCE` to `FOLDER`.
+
 ## 3.0.0-rc8 (development candidate)
 
 ### Upgrade notes
@@ -39,10 +101,10 @@
 
 - C53: named `test_suite` validation steps, persistent mandate-scoped failed-first retries, mandatory complete rerun before gates, per-case physical work/temp directories and configurable bounded parallelism with exclusive barriers. Process registry context carried into each test worker. Existing opaque command steps remain unchanged; selective retry requires explicit named cases. See `docs/RC8-TEST-SUITES.md`.
 
-- RC8 development continuation (18 Dec): C30 recognizes complete Bash suite summaries on both streams, rejects ambiguous summaries and smaller suites, and measures stagnation against the best observation. David reconfirmed no absolute failure cap; three consecutive stagnant validations remain the limit. Regression: ten improving failed attempts across restart, then green validation, review and integration.
+- RC8 development continuation (18 Dec): C30 recognizes complete Bash suite summaries on both streams, rejects ambiguous summaries and smaller suites, and measures stagnation against the best observation. The operator reconfirmed no absolute failure cap; three consecutive stagnant validations remain the limit. Regression: ten improving failed attempts across restart, then green validation, review and integration.
 - C50 independent follow-up: fix rounded quota resets across local midnight and New Year, preserve bounded fallback and DST ambiguity handling, increment reset parser to 5; two new boundary regressions.
 
-- C50 (rc8.2): a provider clock time that has just passed ("try again at 3:00 PM", "resets 3pm", "resets Dec 13, 5pm") is treated as an imminent reset, retried after 60 s, instead of the same time tomorrow or next year. Grace window 30 min; beyond it the previous behaviour is unchanged. Reset parser version 4, so waits persisted by version 3 are re-parsed on restart. 6 regression tests, red without the fix. Written by Claude at David's request (ChatGPT weekly quota exhausted); see the C04 review above.
+- C50 (rc8.2): a provider clock time that has just passed ("try again at 3:00 PM", "resets 3pm", "resets Dec 13, 5pm") is treated as an imminent reset, retried after 60 s, instead of the same time tomorrow or next year. Grace window 30 min; beyond it the previous behaviour is unchanged. Reset parser version 4, so waits persisted by version 3 are re-parsed on restart. 6 regression tests, red without the fix. See the C04 review above.
 - RC8 independent review follow-up (rc8.1 development revision): recognize pnpm lifecycle markers on stderr as well as stdout, without treating concatenated capture files as a timeline. Deduplicate mirrored diagnostics, reject conflicting summaries and marker sequences. Add 14 regression tests, synthetic Windows-style stream fixture and read-only local replay helper. Actual Windows-log replay and native review still required.
 
 - Replace the absolute consecutive validation-failure limit with a persistent high-water stagnation budget. Preserve legacy configuration/state compatibility. Recognize progress through outer steps, restricted serial pnpm child scripts and strict reductions of identifiable Biome/TypeScript/Vitest diagnostics. No validation shortcut or promotion on failure.
