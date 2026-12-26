@@ -3,7 +3,9 @@
 The parents, the update journal, the locks and the look at the projects are the real ones; the engines are
 fake (they follow the same files as the real engine), the published versions are in memory, the clock is fake.
 """
+import contextlib
 import datetime
+import io
 import json
 import os
 import tempfile
@@ -132,10 +134,12 @@ class World(unittest.TestCase):
         self.source.tags = tags
         self.modes, self.work, self.steps, self.starts = {}, {}, [], []
         self.engines, self.parents, self.locks = {}, {}, {}
-        for change in (patch.object(ProjectParent, 'note', lambda *a: None),
-                       patch.object(os, 'fsync', lambda fd: None)):      # thousands of fake seconds: quick writes
-            change.start()
-            self.addCleanup(change.stop)
+        quick = patch.object(os, 'fsync', lambda fd: None)     # thousands of fake seconds: quick writes
+        quick.start()
+        self.addCleanup(quick.stop)
+        silent = contextlib.redirect_stdout(io.StringIO())     # the parent writes its lines as it really does
+        silent.__enter__()
+        self.addCleanup(silent.__exit__, None, None, None)
         for name in self.names:
             self.start(name)
 

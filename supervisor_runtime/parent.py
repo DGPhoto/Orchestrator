@@ -21,6 +21,7 @@ An error on a file never ends the parent and never keeps the project from workin
 cannot be used, a version already confirmed is started and the update is tried again later; if the parent
 cannot write in ``manager/``, the engine is started without this protocol (``linked`` is False): it is restarted
 after a crash as usual, but does not change version. A new version is never tried in these conditions.
+A start that an error stops halfway is tried again later: this parent never waits for an engine that is not there.
 
 Only the standard library; no engine imports.
 """
@@ -39,8 +40,9 @@ from .inuse import WAIT_SECONDS, EngineUse, held
 from .local import locked, pid_exists, read, write
 from .manager import BACKOFF, PROBATION_SECONDS, SHORT_CRASH
 from .releases import engine_env
-from .updates import (LOCK_FILE, SWITCH_LOCK, UNTRIED, WAIT, Result, confirmed_engine, message_detached, read_journal,
-                      selected_engine, usable_record, version_name)
+from .updates import (LOCK_FILE, SWITCH_LOCK, UNTRIED, WAIT, Result, confirmed_engine, message_detached,
+                      message_not_started, message_unreadable, read_journal, selected_engine, usable_record,
+                      version_name)
 
 MARK = 'ork'                  # manager/state.json written here, not by the RC7 parent
 PARENT_FILE = 'parent.json'
@@ -56,6 +58,14 @@ ACTIVE_TELL_SECONDS = 40      # the same for the message to begin. Both less tha
 POSTPONE_SECONDS = 900        # an installation that cannot go on (a project cannot be checked) waits this long
 EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
 CARRIED_OUT = '.carried-out.json'  # a stop carried out that no saved state records (engine, V43)
+
+
+def _print(text, stream):
+    """The console may be a file on a full disk (``ork start``) or closed: never a reason to stop."""
+    try:
+        print(text, file=stream, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def _dict(path):
@@ -140,7 +150,7 @@ class UpdateWorker:
             self.done.put(results)
         except Exception as ex:         # updating is never a reason to stop working
             self.done.put([])
-            print('update step failed: ' + type(ex).__name__, file=sys.stderr, flush=True)
+            _print('update step failed: ' + type(ex).__name__, sys.stderr)
 
     def run(self, check, activate):
         self.collect()
@@ -206,6 +216,10 @@ class ProjectParent:
         self.unsaved = False            # parent.json could not be written
         self.untold = None              # monotonic: since when a message to the engine cannot be written
         self.recovering = False         # the engine was last started after a crash
+        self.again = False              # how to start again if a start stops halfway: True as after a crash
+        self.unstarted = 0              # starts in a row that stopped halfway
+        self.unread = False             # already said that service.json cannot be read
+        self.trouble = None             # last error of step() written in the log
         self.old_stop = None            # stop already in service.json when an engine was last started
         self.handled = set()            # requests already there when an engine was last started
         self.result = None              # exit code: the parent has finished
@@ -213,7 +227,7 @@ class ProjectParent:
     # -- files
     def note(self, text):
         line = datetime.fromtimestamp(self.clock(), timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ ') + text
-        print(line, flush=True)
+        _print(line, sys.stdout)
         try:
             self.log.parent.mkdir(parents=True, exist_ok=True)
             with open(self.log, 'a', encoding='utf-8') as f:
@@ -290,6 +304,25 @@ class ProjectParent:
             return {n for n in os.listdir(self.instance / 'control' / 'inbox') if n.endswith('.json')}
         except OSError:
             return set()
+
+    def stop_waits(self):
+        """The person asked for a stop that no engine has received."""
+        inbox = self.instance / 'control' / 'inbox'
+        return any(_dict(inbox / name).get('cmd') == 'stop' for name in self.requests())
+
+    def refusal(self):
+        """(known, why an automatic restart is not allowed or None). known is False if the state of the project
+        cannot be read now: then nothing is decided, and it is looked at again later."""
+        try:
+            denial = self.denial(self.instance)
+        except (OSError, ValueError, AttributeError) as ex:     # AttributeError: not a JSON object
+            if not self.unread:
+                self.unread = True
+                self.note('state of the project not readable: ' + type(ex).__name__)
+                self.announce([Result('unreadable', message_unreadable())])
+            return False, None
+        self.unread = False
+        return True, denial
 
     # -- which version
     def target(self):
@@ -382,8 +415,39 @@ class ProjectParent:
     # -- engine
     def launch(self, recover=False):
         # Not while the updater is changing the version. If that cannot be known, a confirmed version is safe.
-        with self.switch(WAIT_SECONDS) as got:
-            return self.start_engine(self.target() if got else self.confirmed(), recover)
+        self.again = recover
+        try:
+            with self.switch(WAIT_SECONDS) as got:
+                self.start_engine(self.target() if got else self.confirmed(), recover)
+        except OSError as ex:
+            self.not_started(ex)
+
+    def not_started(self, ex=None):
+        """An error stopped a start (or the end of an engine) halfway: start again later, however many times it
+        takes. Without this the parent would wait for ever for an engine that is not there."""
+        cause = type(ex).__name__ if ex else 'interrupted'
+        if self.proc is not None or self.result is not None:    # the error came after the decision
+            return self.note('after the start of the engine: ' + cause)
+        self.release()
+        self.unstarted += 1
+        delay = BACKOFF[min(self.unstarted, len(BACKOFF)) - 1]
+        self.phase, self.trial, self.limit = 'BACKOFF', False, self.monotonic() + delay
+        self.note('start not completed (%s): starting again in %d s' % (cause, delay))
+        if self.stop_waits():
+            self.note('a stop was requested: no restart')
+            return self.finish(EXIT_STOPPED)
+        self.handled = self.requests()
+        self.save()
+        if self.unstarted == 1:
+            self.announce([Result('not_started', message_not_started())])
+
+    def release(self):
+        use, self.use = self.use, None
+        if use:
+            try:
+                use.release()
+            except OSError as ex:
+                self.note('use of the version not released: ' + type(ex).__name__)
 
     def register(self, record):
         """(record to start, its registered use or None)."""
@@ -397,8 +461,9 @@ class ProjectParent:
             return (self.confirmed() if self.on_trial(record) else record), None
 
     def start_engine(self, record, recover=False):
-        """Call it while holding switch.lock, or with a confirmed version."""
-        record, use = self.register(record)
+        """Call it while holding switch.lock, or with a confirmed version. After an OSError: not_started()."""
+        self.again = recover
+        record, self.use = self.register(record)
         self.trial = self.on_trial(record)
         self.nonce, self.active_since, self.phase = uuid.uuid4().hex, None, 'STARTING'
         self.engine = {k: record.get(k) for k in ('tag', 'path', 'base')}
@@ -408,15 +473,14 @@ class ProjectParent:
         self.unlink = False
         if not self.linked:
             if self.trial:              # it could not be watched
-                if use:
-                    use.release()
-                record, use = self.register(self.confirmed())
+                self.release()
+                record, self.use = self.register(self.confirmed())
                 self.trial = False
                 self.engine = {k: record.get(k) for k in ('tag', 'path', 'base')}
             self.phase, self.active_since = 'ACTIVE', self.clock()
             self._forget(PARENT_FILE)   # for the other parents this project does not take part
             self.announce([Result('detached', message_detached())])
-        self.use, self.recovering = use, recover
+        self.recovering = recover
         command = [self.python, '-m', 'orchestrator', '--instance', str(self.instance), 'start']
         if self.linked:
             command += ['--parent-token', self.nonce]
@@ -431,6 +495,7 @@ class ProjectParent:
         self.note('starting version %s%s' % (version_name(record), ' (new, on trial)' if self.trial else ''))
         try:
             self.proc = self.spawn(command, cwd=record['path'], env=engine_env(record['path']))
+            self.unstarted = 0
         except OSError as ex:
             self.note('the engine could not be started: ' + type(ex).__name__)
             self.proc = None
@@ -439,10 +504,8 @@ class ProjectParent:
     def ended(self, code):
         """The engine is not running any more: what comes next."""
         phase, was_trial = self.phase, self.trial
-        self.proc = None
-        if self.use:
-            self.use.release()
-            self.use = None
+        self.proc, self.again = None, True
+        self.release()
         self._forget('state.json')
         if self.unlink:                 # ended by this parent, before any work: started again without messages
             return self.launch(self.recovering)
@@ -466,12 +529,13 @@ class ProjectParent:
             return None
         svc = self.service()
         if code == EXIT_CONFIG:
-            denial = self.denial(self.instance)
-            if denial and denial != 'no previously installed plan':
-                self.note('automatic restart refused: ' + denial)
-            else:
-                self.hold('configuration or startup refused (exit 2)')
-            return self.finish(EXIT_CONFIG)
+            known, denial = self.refusal()
+            if known:                   # else backoff() decides, when the state can be read
+                if denial and denial != 'no previously installed plan':
+                    self.note('automatic restart refused: ' + denial)
+                else:
+                    self.hold('configuration or startup refused (exit 2)')
+                return self.finish(EXIT_CONFIG)
         if svc.get('safe_mode') or svc.get('paused'):
             self.note('protected or paused: no automatic restart')
             return self.finish(EXIT_STOPPED)
@@ -500,11 +564,16 @@ class ProjectParent:
 
     # -- one step
     def step(self):
-        self.update()
+        try:
+            self.update()
+        except OSError as ex:           # the updates never keep this parent from following its engine
+            self.not_completed('look at the updates', ex)
         if self.unsaved and self.linked:
             self.save()
         code = self.proc.poll() if self.proc is not None else None
-        if self.proc is not None and code is not None:
+        if self.proc is None and self.phase not in ('PARKED', 'BACKOFF'):
+            self.not_started()          # an error came in the middle of ended()
+        elif self.proc is not None and code is not None:
             self.ended(code)
         elif self.phase == 'STARTING':
             self.starting()
@@ -518,6 +587,12 @@ class ProjectParent:
             self.parked()
         elif self.phase == 'BACKOFF':
             self.backoff()
+
+    def not_completed(self, what, ex):
+        text = '%s not completed: %s' % (what, type(ex).__name__)
+        if text != self.trouble:        # not the same line at every step
+            self.trouble = text
+            self.note(text)
 
     def update(self):
         policy = self.policy()
@@ -592,6 +667,13 @@ class ProjectParent:
     def parked(self):
         """The engine is stopped. It starts again as soon as the version is decided, or if there is no
         reason to wait any more; a request of the person (stop, answer, pause) never waits here."""
+        try:
+            self.leave_parked()
+        except OSError as ex:
+            self.again = False
+            self.not_started(ex)
+
+    def leave_parked(self):
         asked = self.requests() - self.handled
         with self.switch(0) as got:
             if got is None:
@@ -608,12 +690,19 @@ class ProjectParent:
             self.start_engine(target)
 
     def backoff(self):
-        if self.requests() or self.monotonic() >= self.limit:
-            denial = self.denial(self.instance)  # for example a request that waits: the person decides
-            if denial:
-                self.note('automatic restart refused: ' + denial)
+        late = self.monotonic() >= self.limit
+        if not self.again:              # not after a crash: the start of the person, or of another version
+            if late or self.requests() - self.handled:
+                self.launch()
+            return
+        if self.requests() or late:
+            known, denial = self.refusal()  # for example a request that waits: the person decides
+            if denial or (not known and self.requests()):
+                self.note('automatic restart refused: ' + (denial or 'a request waits'))
                 return self.finish(EXIT_STOPPED)
-        if self.monotonic() >= self.limit:
+            if not known:
+                return
+        if late:
             self.launch(recover=True)
 
     def begin(self):
@@ -631,12 +720,15 @@ class ProjectParent:
     def run(self):
         """Exit code, like ``supervise``. Call it while holding the project's supervisor.lock."""
         try:
-            self.begin()
+            try:
+                self.begin()
+            except OSError as ex:       # step() starts the engine
+                self.not_completed('start of the parent', ex)
             while self.result is None:
                 try:
                     self.step()
                 except OSError as ex:   # whatever file it was: the engine must not remain without its parent
-                    self.note('step of the parent not completed: ' + type(ex).__name__)
+                    self.not_completed('step of the parent', ex)
                 if self.result is None:
                     self.sleep(START_LOOP_SECONDS if self.phase == 'STARTING' else LOOP_SECONDS)
         except KeyboardInterrupt:

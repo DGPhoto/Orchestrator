@@ -87,6 +87,16 @@ def message_detached():
             'not be written. Will try again at the next start.')
 
 
+def message_not_started():
+    return ('Orchestrator could not start working on this project, because a file could not be read or written. '
+            'It will try again by itself.')
+
+
+def message_unreadable():
+    return ('The engine ended and the saved state of this project (state/service.json) cannot be read now. '
+            'Work will start again by itself as soon as it can be read.')
+
+
 def message_rolled_back(version, previous, reason=''):
     why = ' (%s)' % reason if reason else ''
     return ('The update to %s did not work%s. Went back to version %s. '
@@ -132,7 +142,7 @@ def message_install_later(version, reason, next_check, now=None, tz=None):
 
 LEVELS = {'available': 'INFO', 'waiting': 'INFO', 'installing': 'INFO', 'updated': 'OK',
           'rolled_back': 'ERROR', 'retry_later': 'WARN', 'rejected': 'WARN', 'withdrawn': 'INFO',
-          'untried': 'INFO', 'detached': 'WARN'}
+          'untried': 'INFO', 'detached': 'WARN', 'not_started': 'WARN', 'unreadable': 'WARN'}
 
 
 @dataclass
@@ -140,8 +150,8 @@ class Result:
     """Outcome of one updater action.
 
     kind: up_to_date | not_due | available | waiting | installing | trial | untried |
-          detached (parent.py) | updated | rolled_back | retry_later | rejected | withdrawn | locked |
-          unsupported | idle
+          updated | rolled_back | retry_later | rejected | withdrawn | locked | unsupported | idle
+          and, from parent.py, detached | not_started | unreadable
     message: text for activity.log ('' = nothing worth logging)
     """
     kind: str
