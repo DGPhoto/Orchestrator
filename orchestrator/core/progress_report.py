@@ -368,13 +368,17 @@ def _time_worked(seconds, partial):
     return ('at least ' if partial else '') + duration_text(seconds)
 
 
+# First line of a gate report: written by pipeline.py today, and before 4.0 ("# Gate automatico (agent)").
+REVIEW_HEADER = re.compile(r'\s*#+\s*(automatic review|gate)\b', re.IGNORECASE)
+
+
 def _review_summary(text, clean):
     """Short summary of a gate report: the reviewer's own text, without the header written by the engine."""
     if not isinstance(text, str) or not text.strip():
         return None
     lines = text.strip().splitlines()
     i = 0
-    if lines and lines[0].lstrip().startswith('#') and 'gate' in lines[0].lower():
+    if lines and REVIEW_HEADER.match(lines[0]):
         i = 1
         while i < len(lines) and not lines[i].strip():
             i += 1

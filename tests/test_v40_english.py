@@ -18,6 +18,7 @@ from orchestrator.adapters import protocol
 from orchestrator.core.eventlog import read_events
 from orchestrator.core.pipeline import Pipeline
 from orchestrator.core.plan import validate_plan
+from orchestrator.core.progress_report import _review_summary
 from orchestrator.ui import commands
 from orchestrator.ui.activity import describe
 
@@ -132,6 +133,19 @@ class WhatAPersonReads(Env):
         self.assertTrue(gates, 'the report of the review is one of the files checked')
         self.assertIn('This is not a human approval', gates[0])
         self.assertIn('step develop started', seen['orchestrator.log'])
+
+    def test_summary_of_a_review_without_the_header_of_the_engine(self):
+        words = 'The greeting is right and the test covers it.'
+        self.set_scenario({'code': [{'write': {'src/a.txt': 'A'}, 'status': 'DONE'}],
+                           'review': [{'verdict': 'APPROVED', 'report': words + '\n\nMore text.'}]})
+        svc = self.service()
+        self.run_ticks(svc, 10)
+        report = self.tstate(svc, 'T1')['report']
+        self.assertTrue(report.startswith('# Automatic review ('), 'the header really written by the engine')
+        self.assertEqual(_review_summary(report, lambda text, one_line: text), words)
+        earlier = ('# Gate automatico (claude)\n\n- Task: T1\n- Verdetto: **APPROVED**\n'
+                   '- Non è approvazione umana né autorizzazione al merge.\n\n' + words + '\n')
+        self.assertEqual(_review_summary(earlier, lambda text, one_line: text), words, 'reports already saved')
 
     def test_replies_that_cannot_be_understood(self):
         self.set_scenario({'code': [{'raw': 'STATUS: DONE\nSTATUS: STOP'}] * 6, 'review': []})

@@ -1295,24 +1295,31 @@ def create_shortcuts(s, target, previous):
 
 def replace_old_shortcuts(s, target, previous, places):
     """Remove the icons with the name used before 4.0 (V40), where the new icon is now in ``places``. Only icons
-    recorded by the installation that are still ours. Returns the recorded ones that are still there."""
+    recorded by the installation that are still ours. Returns the recorded ones that are still there: the person
+    is told about each of them, because the file they open is gone after an update."""
     c = s.c
     recorded, left = shortcut_hashes(previous), []
+    works = c.files.exists(target / 'launchers' / (OLD_NAME + '.command'))   # a changed one can stay (same folder)
     for value in sorted({p for p in (previous or {}).get('shortcuts', []) if isinstance(p, str)}):
         path = Path(value)
         if path.name not in OLD_SHORTCUT_NAMES or not c.files.exists(path):
             continue
-        if path.parent in places and _our_shortcut(c, path, target, recorded.get(value)):
+        if path.parent not in places:
+            why = 'was left there, because no new icon was added in that folder'
+        elif _our_shortcut(c, path, target, recorded.get(value)):
             try:
                 c.files.remove_file(path)
                 continue
             except OSError as ex:
-                s.say('The earlier icon {} could not be removed: {}. Delete it yourself.'.format(
-                    value, reason_of(ex)), 'WARN')
-        elif path.parent in places:
-            s.say('The earlier icon {} was changed after the installation: it was left as it is. It does not open '
-                  'Orkestrator any more.'.format(value), 'WARN')
+                why = 'could not be removed: ' + reason_of(ex)
+        elif _unreadable(path):
+            why = 'was left there: this program is not allowed to read it'
+        else:
+            why = 'was changed after the installation: it was left as it is'
         left.append(value)
+        s.say('The earlier icon {} {}.{}'.format(
+            value, why, '' if works else ' It does not open Orkestrator any more: delete it yourself. '
+            'You can always use: {}'.format(target / launcher_name(c))), 'WARN')
     return left
 
 
@@ -1823,12 +1830,14 @@ def finish_install(s, target, manifest, previous):
     s.step('Icons')
     if s.opts.no_shortcuts:
         s.say('Skipped (--no-shortcuts).')
+        replace_old_shortcuts(s, target, previous, [])        # nothing is removed: only says which ones stay
     elif wants_shortcuts(s, previous):
         manifest['shortcuts_wanted'] = True
         manifest['shortcuts'], manifest['shortcut_files'] = create_shortcuts(s, target, previous)
     else:
         manifest['shortcuts_wanted'] = False
         s.say('No icons were added. You can always use: ' + str(target / launcher_name(c)))
+        replace_old_shortcuts(s, target, previous, [])
     write_manifest(target, manifest)
 
     s.step('Typing "ork" or "orkestrator" in any terminal window')

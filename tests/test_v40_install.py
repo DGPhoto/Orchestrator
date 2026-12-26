@@ -127,6 +127,7 @@ class Update(V40Install):
         self.assertTrue(any('echo mine' in p.read_text(encoding='utf-8') for p in kept if p.is_file()))
         self.assertIn('X-Mine=1', icon.read_text(encoding='utf-8'))
         self.assertIn(f'The earlier icon {icon} was changed', self.text)
+        self.check_told(icon)
         self.assertIn(str(icon), self.manifest()['shortcuts'], 'still recorded')
 
     def test_earlier_icon_stays_if_the_new_one_cannot_be_made(self):
@@ -137,6 +138,61 @@ class Update(V40Install):
         self.assertEqual((desktop / 'orkestrator.desktop').read_text(encoding='utf-8'), 'mine')
         self.assertTrue((desktop / 'orchestrator.desktop').is_file())
         self.assertIn(str(desktop / 'orchestrator.desktop'), self.manifest()['shortcuts'])
+        self.check_told(desktop / 'orchestrator.desktop')
+        self.assertNotIn('applications/orchestrator.desktop', self.text.replace(os.sep, '/'), 'that one was replaced')
+
+    def check_told(self, icon):
+        [line] = [ln for ln in self.text.splitlines() if f'The earlier icon {icon} ' in ln]
+        self.assertIn('It does not open Orkestrator any more: delete it yourself.', line)
+        self.assertIn(f'You can always use: {self.target / "ork"}', line)
+
+    def test_told_when_macos_does_not_give_access_to_the_desktop(self):
+        self.platform = 'darwin'
+        self.install_earlier('--target', str(self.target))
+        new, old = (self.home / 'Desktop' / f'{n}.command' for n in ('Orkestrator', OLD))
+        create = installer.Executor.create_text
+
+        def denied(files, path, *args, **kw):
+            if Path(path) == new:
+                raise PermissionError(1, 'Operation not permitted')
+            return create(files, path, *args, **kw)
+        with patch.object(installer.Executor, 'create_text', denied):
+            self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
+        self.assertFalse(new.exists())
+        self.assertTrue(old.is_file())
+        self.assertFalse((self.target / 'launchers' / 'Orchestrator.command').exists(), 'what the icon opens is gone')
+        self.check_told(old)
+        # Access given: the next installation replaces it, and there is nothing more to say.
+        self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
+        self.assertTrue(new.is_file())
+        self.assertFalse(old.exists())
+
+    def test_told_with_no_shortcuts(self):
+        self.install_earlier('--target', str(self.target))
+        self.assertEqual(self.install('--yes', '--no-shortcuts', '--target', str(self.target)), 0, self.text)
+        for folder in (self.home / 'Desktop', self.home / '.local' / 'share' / 'applications'):
+            icon = folder / 'orchestrator.desktop'
+            self.assertTrue(icon.is_file(), 'nothing is removed')
+            self.check_told(icon)
+            self.assertIn(str(icon), self.manifest()['shortcuts'])
+
+    def test_told_if_the_earlier_icon_cannot_be_removed(self):
+        self.install_earlier('--target', str(self.target))
+        icon = self.home / 'Desktop' / 'orchestrator.desktop'
+        remove = installer.Executor.remove_file
+
+        def denied(files, path, *args, **kw):
+            if Path(path) == icon:
+                raise PermissionError(1, 'Operation not permitted')
+            return remove(files, path, *args, **kw)
+        with patch.object(installer.Executor, 'remove_file', denied):
+            self.assertEqual(self.install('--yes', '--target', str(self.target)), 0, self.text)
+        self.check_told(icon)
+
+    def test_nothing_to_say_without_earlier_icons(self):
+        self.install_earlier('--no-shortcuts', '--target', str(self.target))
+        self.assertEqual(self.install('--yes', '--no-shortcuts', '--target', str(self.target)), 0, self.text)
+        self.assertNotIn('earlier icon', self.text)
 
     def test_removal_of_an_earlier_installation(self):
         self.install_earlier('--target', str(self.target))
