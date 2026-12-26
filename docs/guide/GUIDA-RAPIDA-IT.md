@@ -383,6 +383,7 @@ These files of yours will be put online:
     notes.txt
   Everybody who can open that repository will be able to read them.
 Put these 2 files online? Type y for yes, n for no [y/N]: y
+  For another kind of work (Writing), type mode at the next question.
 Create the project? Type y for yes, n for no [Y/n]: y
 Creating the repository on GitHub...
 The repository was created: https://github.com/your-name/my-second-project.git
@@ -524,12 +525,14 @@ Choose a number from 1 to 3, or press Enter for the default:
 
 Your new project:
   Name: My first project
+  Kind of work: Coding 1.1
   Project folder (this computer): ~/My first project (new)
   Writes the code: ChatGPT (Codex)   Checks the code: Claude (Claude Code)
   Authors at the same time: 1
   How much it asks you: balanced, also asks your approval before each finished task goes into your project.
   Automatic check: only a very basic check, that Python files have no syntax errors
   Orkestrator's files for this project: ~/Orkestrator/instances/my-first-project
+  For another kind of work (Writing), type mode at the next question.
 Create the project? Type y for yes, n for no [Y/n]:
 
 The project "My first project" was created and is now your default project.
@@ -553,6 +556,9 @@ Lo schermo dice che il controllo si può cambiare dopo. In questa versione non c
 
 Alla fine la procedura propone di descrivere subito il primo task. In questa guida la risposta è
 `n`, così puoi leggere prima la sezione 5; rispondendo `y` ti fa le stesse domande della sezione 5.
+
+Per scrivere testi invece di programmi, scrivi `mode` a questa domanda e scegli Writing: gli assistenti diventano uno
+scrittore e un revisore di bozze.
 
 Se qualcosa va storto: rispondi `n` a "Create the project?" e non viene creato nulla. Premi
 Ctrl+C in qualsiasi momento per interrompere. Se esiste già un progetto con lo stesso nome, la

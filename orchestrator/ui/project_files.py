@@ -28,7 +28,7 @@ STAGING_NAME = re.compile(re.escape(STAGING) + r'[0-9a-f]{16}')
 LOCKS = ('instance.lock', 'supervisor.lock')     # taken by every way of starting the engine
 HELD = (*LOCKS, 'state/' + LAUNCHER_LOCK)         # what the wizard holds in an old project until it moves
 # Everything the engine, its command lines and this wizard write at the top of a project folder.
-KNOWN = {'project.json', 'plan.json', 'supervisor.json', 'templates', 'state', 'logs', 'control', 'questions',
+KNOWN = {'project.json', 'plan.json', 'supervisor.json', 'templates', 'modes', 'state', 'logs', 'control', 'questions',
          'storage', 'worktrees', 'tmp', 'manager', 'migration', 'reports', 'discarded', 'dashboard.html',
          'PROGRESS.md', 'QUESTIONS.md', 'notifications.jsonl', 'RUNNING.lock', '.nohooks', *LOCKS}
 # Backups and private folders of the wizard, and the temporary files of the engine's own writes

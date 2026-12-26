@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from .util import OrchestratorError, safe_name
+from . import modes
 from . import storage as _storage
 from .plan import AUTONOMY_LEVELS
 from .roles import AUTHOR, EARLIER_AUTHOR, ROLE_NAMES, canonical_keys, canonical_role, two_names
@@ -76,6 +77,14 @@ class ReloadBlocked(ConfigError):
     file): they are checked again without a new edit (V12)."""
 
 
+class ModeNotUsable(ReloadBlocked):
+    """The mode chosen in project.json or in the plan cannot be used (V51). The text is for the person."""
+
+    def __init__(self, reason):
+        super().__init__(str(reason), ['mode: '])
+        self.summary = f'The new settings were not applied; the previous ones remain in use. {reason}'
+
+
 VERDICTS = ('APPROVED', 'CHANGES_REQUIRED', 'VERIFICATION_PENDING', 'STOP')
 
 DEFAULTS = {
@@ -102,7 +111,7 @@ DEFAULTS = {
 }
 
 ROOT_FIELD = 'project.json'
-SETTINGS_GROUPS = (*DEFAULTS, 'project', 'repositories', 'agents', 'roles', 'storage', 'autonomy')
+SETTINGS_GROUPS = (*DEFAULTS, 'project', 'repositories', 'agents', 'roles', 'storage', 'autonomy', 'mode')
 
 AGENT_DEFAULTS = {
     'adapter': 'command', 'command': [], 'model': None, 'model_args': ['--model', '{model}'],
@@ -291,6 +300,18 @@ class ProjectConfig:
     def path(self, rel):
         p = Path(rel)
         return p if p.is_absolute() else self.root / p
+
+    def mode_for(self, plan=None):
+        """Mode in use: the one of the plan, else the one of project.json, else None (Coding as before V51: the
+        instructions of the project, or the ones in the engine)."""
+        chosen = plan.get('mode') if isinstance(plan, dict) else None
+        return self.mode if chosen is None else self._find_mode(chosen)
+
+    def _find_mode(self, chosen):
+        try:
+            return None if chosen is None else modes.find(chosen, self.root)
+        except modes.ModeProblem as ex:
+            raise ModeNotUsable(ex) from ex
 
     def integration_branch_cfg(self, rid, branch):
         return self.repo(rid).get('integration_branches', {}).get(branch)
@@ -589,6 +610,7 @@ class ProjectConfig:
                 errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET} (it reads {v})')
         if errors:
             raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
+        self.mode = self._find_mode(d.get('mode'))
 
 
 # Errors that malformed but syntactically valid JSON can raise while settings are merged and checked.

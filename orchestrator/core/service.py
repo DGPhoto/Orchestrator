@@ -20,6 +20,7 @@ from typing import NamedTuple
 from ..adapters import make_adapter
 from ..adapters.provider_limits import describe
 from . import diskspace
+from . import modes
 from .config import ConfigError, ReloadBlocked, load_config
 from .diskspace import is_disk_full
 from .eventlog import LEVELS, EventLog, read_events
@@ -131,8 +132,10 @@ class Service:
         questions = Questions(self.instance, self.clock, config.project_id)
         svc = store.service()
         plan = store.get('plan/current.json', None)
+        config.mode_for(plan)  # V51: ConfigError if the mode of the plan cannot be used
         # Everything was readable: replace the old values all together.
         self.config, self._checked_source, self._read_error = config, config.source, None
+        self._mode = None      # (settings, plan, mode found for them)
         self._rejected = None  # last refusal written in the log: (content of project.json, reason)
         self.log, self.store, self.services, self.questions = log, store, services, questions
         self.svc, self.plan, self._adapters = svc, plan, {}
@@ -165,6 +168,45 @@ class Service:
             changed = True
         if changed:
             self.save_svc()
+
+    # ------------------------------------------------------------------ modalità (V51)
+    @property
+    def mode(self):
+        """Mode in use, or None. Settings and plan are replaced, never changed in place, and only while no step that
+        depends on the mode is running."""
+        config, plan, found = self.config, self.plan, self._mode
+        if found is None or found[0] is not config or found[1] is not plan:
+            found = self._mode = (config, plan, config.mode_for(plan))
+        return found[2]
+
+    def accept_mode(self, config, plan):
+        """Keep a copy of the mode before it is used: its files can then change without changing this project."""
+        mode = config.mode_for(plan)
+        if mode is None:
+            self.svc.pop('mode', None)
+        else:
+            modes.accept(self.store.state_dir, mode)
+            self.svc['mode'] = mode.words()
+        self.log.task_word = mode.words()['task'] if mode else 'task'
+
+    def mode_notes(self):
+        """One line for each thing a person should know about the mode: changed files, newer version, own texts."""
+        mode = self.mode
+        if mode is None:
+            return
+        found = modes.notes(mode, self.instance)
+        for role, kind in (('author', 'code'), ('reviewer', 'review')):
+            path = self.config.instructions_path(role, kind)
+            try:
+                own = path is not None and not modes.standard(role, path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue        # the step itself reports it
+            if own:
+                found.append(('WARN', f'The {mode.role_name(role)} follows the instructions of the project in {path}, '
+                                      f'not the ones of the mode {mode.label}. To use the mode, remove "instructions" '
+                                      'from project.json.'))
+        for level, text in found:
+            self.log.emit(level, 'CONFIG', text, event='mode_note', summary=text)
 
     # ------------------------------------------------------------------ contesto per la pipeline
     @property
@@ -324,6 +366,7 @@ class Service:
         cur_sha = plan_hash(cur) if cur else None
         if cur_sha not in (j['old_sha'], j['new_sha']):
             raise OrchestratorError('The installed plan is not the one expected by the record')
+        self.accept_mode(self.config, new_plan)
         write_json(self.store.state_dir / 'plan' / 'revisions' / f"{j['new_rev']:04d}.json",
                    {k: v for k, v in j.items() if k != 'text'} | {'plan': new_plan})
         if cur_sha != j['new_sha']:
@@ -564,6 +607,7 @@ class Service:
                 self._discard_carried_out()
             self.log.info('ORCHESTRATOR', f'Service started, project {self.config.project_id}, pid {os.getpid()}', event='start',
                           config=self.config.redacted())
+            self.accept_mode(self.config, self.plan)
             controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
             self.refresh_process_holds(recover=True)
             with process_scope(self.process_registry, '_recovery'):
@@ -614,6 +658,7 @@ class Service:
                 if not probation(self, managed_token):
                     raise StartupRefused('Managed probation aborted')
             self.pipeline.git_logs.sweep(self.inline)
+            self.mode_notes()
         except Exception:
             self.release()
             raise
@@ -733,6 +778,8 @@ class Service:
         if changes:
             self.log.info('CONFIG', 'project.json updated: ' + ', '.join(changes),
                           event='config_reloaded', changes=changes)
+            if any(c.startswith('mode') for c in changes):
+                self.mode_notes()
         return True
 
     def check_reload(self, candidate):
@@ -765,6 +812,7 @@ class Service:
                 if t.get('started') and t.get('status') != DONE and not t.get('developed_by'):
                     t['developed_by'] = old.role_agent('author')
                     self.store.save_task(t)
+        self.accept_mode(candidate, self.plan)
         self.config = candidate
         self.pipeline.cfg = candidate
         self._adapters.clear()
@@ -2197,6 +2245,8 @@ class Service:
         touched = set(d['changed']) | set(d['removed'])
         if touched & set(self._process_holds):
             return {'ok': False, 'error': 'Earlier processes must end before their tasks can change'}
+        if self.jobs and (self.plan or {}).get('mode') != new.get('mode'):
+            touched |= {t['id'] for t in self.tasks()}  # V51: the mode is about every task
         if touched & set(self.jobs):
             self._held |= touched  # nessun nuovo passo per questi task finché la modifica non è applicata
             return {'ok': True, 'deferred': True}
@@ -2210,6 +2260,9 @@ class Service:
                                                       'by': who, 'at': iso(self.clock.now()), 'id': f"plan-{self.svc['plan']['rev']}"})
                 self.store.save_task(s)
         self._branch_cache = {}
+        if 'mode' in d['top_level']:
+            self._requeue_waiting(False)  # a reply given for the earlier instructions is not repaired
+            self.mode_notes()
         return {'ok': True, 'message': f"revision {self.svc['plan']['rev']}", 'warnings': warnings}
 
     def cmd_integration_accept(self, who, a):

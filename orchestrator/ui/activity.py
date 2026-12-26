@@ -38,6 +38,7 @@ CATALOG = {
     'interrupted': ('INFO', 'Work was interrupted.'),
     'keyboard_interrupt': ('WARN', 'A keyboard interrupt requested a stop.'),
     'managed_drain': ('INFO', 'Waiting for current work to finish before stopping.'),
+    'mode_note': (None, 'Please check the mode of this project.'),
     'migrated': ('OK', 'Existing data was transferred.'),
     'migration_done': ('OK', 'The transfer is complete.'),
     'network_retry': ('WARN', 'Network problem. Will try again.'),
@@ -217,7 +218,8 @@ def local_time(value, tz=None):
     return local.strftime('%Y-%m-%d %H:%M:%S ') + local.isoformat()[-6:]
 
 
-def describe(record, tz=None):
+def describe(record, tz=None, word='task'):
+    """``word``: how the mode of the project calls a task (V51)."""
     event = record.get('event') or 'unknown'
     data = record.get('data') or {}
     level, phrase = CATALOG.get(event, (None, f'Activity recorded ({event.replace("_", " ")}).'))
@@ -277,7 +279,7 @@ def describe(record, tz=None):
             n = int(count.group(1))
             phrase = (f'The files in the project folder ({n}) were saved as the first version.' if n
                       else 'The project folder is empty: the project starts from zero.')
-    elif event == 'config_reload_rejected':
+    elif event in ('config_reload_rejected', 'mode_note'):
         phrase = str(data.get('summary') or phrase)
     elif event == 'step_start':
         phrase = {
@@ -297,13 +299,13 @@ def describe(record, tz=None):
         else:
             phrase += ' ' + SEE_QUESTIONS
     if record.get('task'):
-        subject = f'Task {record["task"]}'
+        subject = f'{word[:1].upper()}{word[1:]} {record["task"]}'
         if data.get('title'):
             subject += f' "{data["title"]}"'
         others = [str(x) for x in data.get('others') or []] if event == 'conflict_resolving' else []
         if others:
             names = ', '.join(others[:-1]) + ' and ' + others[-1] if len(others) > 1 else others[0]
-            phrase = (f'{subject} changed the same lines as task{"s" if len(others) > 1 else ""} {names}; '
+            phrase = (f'{subject} changed the same lines as {word}{"s" if len(others) > 1 else ""} {names}; '
                       f'the AI is merging the {"two " if len(others) == 1 else ""}changes')
         else:
             phrase = subject + (' finished and merged.' if event == 'integrated' else ' — ' + phrase)
@@ -311,6 +313,6 @@ def describe(record, tz=None):
     return level, ' '.join(''.join(c if c.isprintable() else ' ' for c in phrase).split())
 
 
-def format_activity(record, tz=None):
-    level, phrase = describe(record, tz)
+def format_activity(record, tz=None, word='task'):
+    level, phrase = describe(record, tz, word)
     return f"{local_time(record['ts'], tz)}  {level:<10}{phrase}"

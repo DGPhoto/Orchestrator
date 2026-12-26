@@ -13,6 +13,16 @@
     "schema_version": {
       "const": 1
     },
+    "mode": {
+      "type": "object",
+      "description": "V51. Kind of work: name and version of a mode (docs/V4-V51.md). Another version is used only after it is written here. Absent: Coding, with the instructions the project already has.",
+      "required": ["name", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"},
+        "version": {"type": "string", "pattern": "^\\d{1,6}(\\.\\d{1,6}){0,2}$"}
+      }
+    },
     "autonomy": {
       "enum": [
         "autonomous",

@@ -28,7 +28,7 @@ from pathlib import Path
 
 from .. import __version__
 from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, STRUCTURE_ERRORS, ConfigError, IdentityError,
-                           load_config)
+                           ModeNotUsable, load_config)
 from ..core.diskspace import WHAT_TO_DO, free_bytes, low_text, min_free
 from ..core.questions import ONLY_CHOICES, resolve, upgrade
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
@@ -282,6 +282,8 @@ def settings_problem(ex):
     name = SETTINGS_FILE[0].upper() + SETTINGS_FILE[1:]
     if isinstance(ex, IdentityError):
         return identity_problem(ex.who, ex.roles)
+    if isinstance(ex, ModeNotUsable):       # V51: already written for the person
+        return text
     keys = getattr(ex, 'fields', [])
     if keys or 'Settings not valid' in text:
         # Valid JSON of the wrong shape or wrong values (V26): name the settings, never the internal text.
@@ -563,6 +565,9 @@ def tasks_to_approve(instance):
 def plan_errors(errors):
     """The plan problems found by the engine rules, in plain English: only the tasks they are about are
     named (the rules write their reasons for the technical log)."""
+    for error in errors:
+        if str(error).startswith('mode: '):     # V51: already written for the person
+            return f'{PLAN_FILE} has problems. {str(error)[6:]}'
     names = []
     for error in errors:
         match = re.match(r'([A-Za-z0-9][\w.-]*): ', str(error))
@@ -1015,15 +1020,26 @@ def lines_backwards(f, end, block=65536):
         yield rest.decode('utf-8', 'replace').rstrip('\r')
 
 
+def mode_words(instance):
+    """The words of the mode in use, saved by the engine (V51)."""
+    words = _read(instance / 'state' / 'service.json', {}).get('mode')
+    return {'task': 'task', 'tasks': 'tasks', **(words if isinstance(words, dict) else {})}
+
+
+def capital(word):
+    return word[:1].upper() + word[1:]
+
+
 def last_error(instance):
     """Most recent ERROR line of the activity log since the last start (searched from the end), or None:
     an error from before the last start is over (V28, V4UX-12), and so is the error of a task that is now
     finished (V48)."""
     path = instance / 'logs' / 'activity.log'
     finished = {}
+    word = re.escape(capital(mode_words(instance)['task']))
 
     def over(line):
-        task = re.match(r'Task ([A-Za-z0-9][\w.-]*) ', (line.split(None, 4)[4:] or [''])[0])
+        task = re.match(rf'(?:Task|{word}) ([A-Za-z0-9][\w.-]*) ', (line.split(None, 4)[4:] or [''])[0])
         if not task:
             return False
         tid = task.group(1)
@@ -1113,7 +1129,7 @@ def cmd_status(a, ctx):
                else 'blocked' if status in BLOCKED else 'waiting')
         counts[key] += 1
     if plan:
-        ctx.write('Tasks: ' + ', '.join(f'{n} {k}' for k, n in counts.items()),
+        ctx.write(capital(mode_words(instance)['tasks']) + ': ' + ', '.join(f'{n} {k}' for k, n in counts.items()),
                   'ERROR' if counts['blocked'] else None)
     else:
         ready = tasks_to_approve(instance)

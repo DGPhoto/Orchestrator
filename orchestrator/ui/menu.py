@@ -419,6 +419,9 @@ class Menu:
                        'Check your computer with menu choice 9.') from ex
         project = cfg.data.get('project') or {}
         self.say(f"Name: {project.get('name') or project.get('id') or instance.name}")
+        words = commands.mode_words(instance)
+        if words.get('shown'):      # V51
+            self.say(f"Kind of work: {words['shown']}")
         roles = cfg.data.get('roles') or {}
         if roles.get('author'):
             self.say(f"AI assistant that writes the code: {assistant_name(cfg, roles['author'])}")

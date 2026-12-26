@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 
 from ..adapters.protocol import ProtocolError, check_recovered_code
+from . import modes
 from .diskspace import DiskFull, GitLogs, full_text, git_limits, min_free, size_text
 from .gitops import (Git, GitError, IntegrityError, NetworkUnavailable, Perimeter, conflict_marks, fingerprint,
                      git_config_fingerprint)
@@ -894,14 +895,19 @@ class Pipeline:
         return '\n'.join(out)
 
     def template(self, agent_cfg, mode, default):
+        """Instructions of the project, else of the mode chosen (V51), else ``default``. A file that still has the
+        text of Coding, as the project wizard writes it, is not a choice of the person: the mode comes first."""
+        chosen, role = self.ctx.mode, 'author' if mode == 'code' else 'reviewer'
         rel = (agent_cfg.get('instructions') or {}).get(mode) or self.cfg.data.get('instructions', {}).get(mode)
         if rel:
             p = self.cfg.path(rel)
             try:
-                return p.read_text(encoding='utf-8')
+                text = p.read_text(encoding='utf-8')
             except OSError:
                 raise TaskBlocked('technical', f'Instructions file missing: {p}', topic='instructions_missing', path=p)
-        return default
+            if chosen is None or not modes.standard(role, text):
+                return text
+        return default if chosen is None else chosen.template(role, agent_cfg.get('adapter'))
 
     def values(self, task, t, extra=None):
         v = {'project': self.cfg.project_name, 'task_id': task['id'], 'title': task['title'],

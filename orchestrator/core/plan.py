@@ -9,6 +9,7 @@ import fnmatch
 import json
 import re
 
+from . import modes
 from .roles import AUTHOR, EARLIER_AUTHOR, canonical_role
 from .util import OrchestratorError, canonical_json, sha256_bytes
 
@@ -220,6 +221,11 @@ def validate_plan(plan, config=None, workers=1, previous=None):
         return ['the plan must be a JSON object'], []
     if plan.get('schema_version') != 1:
         errors.append('schema_version must be 1')
+    if plan.get('mode') is not None:    # V51: the mode of the plan goes before the one of project.json
+        try:
+            modes.selection(plan['mode']) if config is None else config.mode_for(plan)
+        except OrchestratorError as ex:
+            errors.append(f'mode: {ex}')
     tasks = plan.get('tasks')
     if not isinstance(tasks, list) or not tasks:
         return errors + ['tasks: a list with at least one task'], warnings

@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "name": "coding",
+  "version": "1.1",
+  "title": "Coding",
+  "description": "Programs: an author writes the code, an independent reviewer checks it. Text of the projects made with ork new-project.",
+  "roles": {
+    "author": {
+      "name": "author",
+      "instructions": "author.md"
+    },
+    "reviewer": {
+      "name": "reviewer",
+      "instructions": "reviewer.md"
+    }
+  }
+}

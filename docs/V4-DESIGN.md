@@ -166,6 +166,12 @@ vuota è rifiutata anche con `--yes` e non viene toccata; una cartella che è o 
 del motore o quella delle impostazioni è sempre rifiutata. Subito prima di scrivere la procedura
 ricontrolla che l'istanza sia ancora un'istanza Orkestrator e ancora ferma.
 
+### Modalità di lavoro (V51, D17/D18)
+Una **modalità** è una cartella con `mode.json` e un file di istruzioni per ruolo: solo istruzioni, skill e vocabolario.
+Passi, controlli, review, integrazione e regole di sicurezza restano al motore. Incluse: Coding (predefinita, stessi
+prompt della rc1) e Writing. Il progetto sceglie nome e versione in `project.json` o `plan.json` e conserva la copia
+accettata in `state/modes/`. Formato ed esempio in `docs/V4-V51.md`.
+
 ### Installazione (V07)
 - L'utente scarica lo zip della release da GitHub, lo estrae, e fa doppio clic su
   `install.cmd` (Windows) / `install.command` (macOS) o lancia `python3 install.py` (Linux).

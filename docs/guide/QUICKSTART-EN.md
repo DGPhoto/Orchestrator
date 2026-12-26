@@ -365,6 +365,7 @@ These files of yours will be put online:
     notes.txt
   Everybody who can open that repository will be able to read them.
 Put these 2 files online? Type y for yes, n for no [y/N]: y
+  For another kind of work (Writing), type mode at the next question.
 Create the project? Type y for yes, n for no [Y/n]: y
 Creating the repository on GitHub...
 The repository was created: https://github.com/your-name/my-second-project.git
@@ -500,12 +501,14 @@ Choose a number from 1 to 3, or press Enter for the default:
 
 Your new project:
   Name: My first project
+  Kind of work: Coding 1.1
   Project folder (this computer): ~/My first project (new)
   Writes the code: ChatGPT (Codex)   Checks the code: Claude (Claude Code)
   Authors at the same time: 1
   How much it asks you: balanced, also asks your approval before each finished task goes into your project.
   Automatic check: only a very basic check, that Python files have no syntax errors
   Orkestrator's files for this project: ~/Orkestrator/instances/my-first-project
+  For another kind of work (Writing), type mode at the next question.
 Create the project? Type y for yes, n for no [Y/n]:
 
 The project "My first project" was created and is now your default project.
@@ -528,6 +531,9 @@ change a choice") says what you can do.
 
 At the end the wizard offers to describe the first task right away. In this guide the answer is
 `n`, so that you can first read section 5; answering `y` asks the same questions as section 5.
+
+To write texts instead of programs, type `mode` here and choose Writing: the assistants become a writer and a
+copy editor.
 
 If it goes wrong: answer `n` at "Create the project?" and nothing is created. Press Ctrl+C at any
 time to stop. If a project with the same name already exists, the wizard asks before replacing it

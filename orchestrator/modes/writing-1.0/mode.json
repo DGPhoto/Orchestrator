@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "name": "writing",
+  "version": "1.0",
+  "title": "Writing",
+  "description": "Books, articles, guides and other texts: a writer writes, a copy editor checks.",
+  "words": {
+    "task": "chapter",
+    "tasks": "chapters"
+  },
+  "roles": {
+    "author": {
+      "name": "writer",
+      "instructions": "author.md"
+    },
+    "reviewer": {
+      "name": "copy editor",
+      "instructions": "reviewer.md"
+    }
+  }
+}

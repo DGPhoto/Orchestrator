@@ -38,6 +38,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ..core import modes
 from ..core.config import ConfigError, ProjectConfig
 from ..core.plan import AUTONOMY_LEVELS, DEFAULT_AUTONOMY
 from ..core.procs import cmd_command
@@ -96,57 +97,9 @@ SYNTAX_CHECK = ('import ast, pathlib, sys\n'
                 '        bad = 1\n'
                 'sys.exit(bad)\n')
 
-CODER_TEMPLATE = """You are the developer of the project {{project}}.
-Task {{task_id}}: {{title}}
-
-What to do:
-{{description}}
-
-Goal: {{objective}}
-
-Done when:
-{{acceptance_criteria}}
-
-References: {{references}}
-
-You may change only these files and folders: {{allowed_paths}}. Changes anywhere else are undone.
-Do not use git to commit or push, do not deploy anything, do not read passwords, keys or other secrets.
-Never change a test just to make it pass.
-{{dependency_note}}
-Before asking for a decision, check whether the references and the project documents already answer it.
-
-Decisions already taken:
-{{decisions}}
-
-Previous review:
-{{gate_report}}
-
-Last automatic checks:
-{{last_validation}}
-{{notices}}
-{{status_protocol}}
-"""
-
-REVIEWER_TEMPLATE = """You are the independent reviewer of the project {{project}}.
-Task {{task_id}}: {{title}}. Review the changes git diff {{base}}...{{candidate}} (exact version: {{candidate}}).
-
-What had to be done:
-{{description}}
-
-Done when:
-{{acceptance_criteria}}
-
-Files and folders the developer could change: {{allowed_paths}}.
-Do not change any file, do not commit or push, do not access passwords or keys.
-The developer says the work is: {{agent_status}}. The evidence below was collected by Orkestrator.
-Answer with a JSON object {"sha": "...", "verdict": "...", "report": "..."}; verdict is one of: {{verdicts}}.
-
-Previous review:
-{{gate_report}}
-
-Evidence:
-{{last_validation}}
-"""
+# The instructions written in templates/ are the ones of the mode Coding (V51).
+CODING = modes.coding()[0]
+CODER_TEMPLATE, REVIEWER_TEMPLATE = CODING.texts['author'], CODING.texts['reviewer']
 
 
 # --- options (non-interactive mode) ---------------------------------------------------------------
@@ -176,6 +129,7 @@ def add_options(sp):
     sp.add_argument('--authors', '--coders', action=SameOption, type=int, metavar='N',
                     help='how many tasks can be written at the same time (--coders is the earlier name)')
     sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS, help='how often your permission is asked')
+    sp.add_argument('--mode', metavar='NAME', help='kind of work: coding (default), writing, or a mode of your own')
     sp.add_argument('--validation', metavar='COMMAND', help='command run on every change')
     sp.add_argument('--auto-update', choices=('on', 'off'), help='let Orkestrator install its new versions by itself')
     sp.add_argument('--update-channel', choices=updates.CHANNELS, help='versions to install by itself')
@@ -595,15 +549,17 @@ AGENT_COMMANDS = {
 ADAPTERS = {'codex': 'codex', 'claude': 'claude-code'}
 
 
-def agent_config(cli, role, sessions):
+def agent_config(cli, role, sessions, templates=True):
     """Settings of one AI assistant. A review is always read-only; the assistant that only reviews has no
-    command that can change files."""
+    command that can change files. ``templates``: with instructions in files of the project."""
     write, read = AGENT_COMMANDS[cli]
     agent = {'adapter': ADAPTERS[cli], 'command': list(write if role == 'author' else read),
              'commands': {'review': list(read)}}
     agent['capabilities'] = ['code', 'review']
     agent['max_sessions'] = sessions
-    agent['instructions'] = {'code': TEMPLATES['author']} if role == 'author' else {'review': TEMPLATES['reviewer']}
+    if templates:
+        agent['instructions'] = ({'code': TEMPLATES['author']} if role == 'author'
+                                 else {'review': TEMPLATES['reviewer']})
     return agent
 
 
@@ -620,13 +576,16 @@ def build_project(answers):
     if author_id == reviewer_id:
         raise ValueError('author and reviewer must be two different assistants')
     authors = answers['authors']
+    mode = answers.get('mode', CODING)
+    templates = mode.name == modes.DEFAULT      # another mode is followed directly (V51)
     data = {
         'schema_version': 1,
         'project': {'id': answers['id'], 'name': answers['name']},
+        'mode': {'name': mode.name, 'version': mode.version},
         'autonomy': answers['autonomy'],
         'workers': {'development': authors},
-        'agents': {author_id: agent_config(answers['author'], 'author', authors),
-                   reviewer_id: agent_config(answers['reviewer'], 'reviewer', 1)},
+        'agents': {author_id: agent_config(answers['author'], 'author', authors, templates),
+                   reviewer_id: agent_config(answers['reviewer'], 'reviewer', 1, templates)},
         'roles': {'author': author_id, 'reviewer': reviewer_id},
         'validation': {'steps': [{'name': answers['check_name'], 'command': answers['check']}]},
         'governance': {'humans': {'human': {'roles': ['operator']}}, 'plan_approvers': ['operator'],
@@ -721,7 +680,8 @@ class Wizard:
         text = self.io.read(f'{prompt}{shown}: ')
         return text or (default or '')
 
-    def yes_no(self, prompt, default=False):
+    def yes_no(self, prompt, default=False, other=None):
+        """True or False; ``other`` if the person types that word."""
         while True:
             hint = 'Y/n' if default else 'y/N'
             text = self.io.read(f'{prompt} Type y for yes, n for no [{hint}]: ').lower()
@@ -731,6 +691,8 @@ class Wizard:
                 return True
             if text in ('n', 'no'):
                 return False
+            if other and text == other:
+                return other
             self.say('Type y for yes or n for no.', 'ERROR')
 
     def confirmed(self, prompt, scripted_hint):
@@ -759,6 +721,7 @@ class Wizard:
         if not self.scripted:
             self.say('A new project in 6 short steps. Press Enter to keep the suggestion in [brackets]. '
                      'Press Ctrl+C at any time to stop: nothing is created until you confirm at the end.')
+        self.step_mode()
         self.step_name()
         self.step_storage()
         self.step_agents(agents)
@@ -770,6 +733,29 @@ class Wizard:
             self.say('Nothing was created.')
             return 0
         return self.create()
+
+    # kind of work (V51): Coding, unless --mode or the last question says otherwise
+    def step_mode(self):
+        """``--mode`` is checked before anything else. The others can be chosen at the end (``summary``)."""
+        self.modes, problems = modes.available()
+        for problem in problems:
+            self.say(problem, 'WARN')
+        wanted = self.opt('mode') or modes.DEFAULT
+        chosen = next((m for m in self.modes if m.name == wanted), None)
+        if chosen is None:
+            raise Stop(f'There is no mode "{one_line(wanted, 40)}" that can be used. Choose one of: '
+                       + ', '.join(m.name for m in self.modes) + '. Nothing was created.', 2)
+        self.answers['mode'] = chosen
+
+    def show_mode(self):
+        self.say(f"  Kind of work: {self.answers['mode'].shown}")
+
+    def choose_mode(self):
+        names = {m.name: m for m in self.modes}
+        self.answers['mode'] = names[self.choose('What kind of work is this project?',
+                                                 [(m.name, f"{m.title}: {m.data['description']}") for m in self.modes],
+                                                 self.answers['mode'].name)]
+        self.show_mode()
 
     # 1) name and instance folder
     def step_name(self):
@@ -1406,6 +1392,7 @@ class Wizard:
         self.say('')
         self.say('Your new project:', 'INFO')
         self.say(f"  Name: {ans['name']}")
+        self.show_mode()
         if ans['storage'] == 'github':
             extra = ' (empty: a first version will be put in it)' if ans['empty'] else ''
             self.say(f"  Kept on GitHub: {self.repository_text()}{extra}")
@@ -1424,7 +1411,14 @@ class Wizard:
             return False
         if self.scripted:
             return True
-        return self.yes_no('Create the project?', default=True)
+        others = [m.title for m in self.modes if m is not ans['mode']]
+        if others:
+            self.say(f"  For another kind of work ({', '.join(others[:4])}), type mode at the next question.")
+        while True:
+            answer = self.yes_no('Create the project?', default=True, other='mode' if others else None)
+            if answer != 'mode':
+                return answer
+            self.choose_mode()
 
     def create(self):
         dest = project_files.Destination(self.answers['instance'], self.ctx, self.seen)
@@ -1457,7 +1451,8 @@ class Wizard:
         return self.finished(dest)
 
     def texts(self):
-        return {TEMPLATES['author']: CODER_TEMPLATE, TEMPLATES['reviewer']: REVIEWER_TEMPLATE,
+        coding = self.answers['mode'].name == modes.DEFAULT
+        return {**({TEMPLATES['author']: CODER_TEMPLATE, TEMPLATES['reviewer']: REVIEWER_TEMPLATE} if coding else {}),
                 'plan.json': json.dumps({'schema_version': 1, 'tasks': []}, indent=2) + '\n',
                 'project.json': json.dumps(build_project(self.answers), indent=2, ensure_ascii=False) + '\n'}
 

@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "name": "coding",
+  "version": "1.0",
+  "title": "Coding",
+  "description": "Programs: an author writes the code, an independent reviewer checks it. Text of the projects without instructions of their own (in Italian).",
+  "roles": {
+    "author": {
+      "name": "author",
+      "instructions": "author.md"
+    },
+    "reviewer": {
+      "name": "reviewer",
+      "instructions": "reviewer.md"
+    }
+  }
+}

@@ -135,6 +135,7 @@ class EventLog:
         self.json_path = self.dir / 'events.jsonl'
         self.activity_path = self.dir / 'activity.log'
         self.activity_tz = activity_tz
+        self.task_word = 'task'     # how the mode calls a task (V51)
         self._activity_warned = False
         self._activity_lock_path = self.dir / '.activity.lock'
         self._activity_queue = collections.deque()
@@ -231,7 +232,7 @@ class EventLog:
     def _queue_activity(self, record):
         """Called under the audit lock: formats the line and queues it, never touches the file."""
         try:
-            data = (format_activity(record, self.activity_tz) + '\n').encode('utf-8')
+            data = (format_activity(record, self.activity_tz, self.task_word) + '\n').encode('utf-8')
         except Exception:
             self._activity_failed()
             return None
