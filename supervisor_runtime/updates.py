@@ -45,6 +45,7 @@ RETRY_SECONDS = 900           # after a failed check (no network, no permission)
 TRIAL_SECONDS = PROBATION_SECONDS
 PHASES = ('IDLE', 'PENDING', 'TRIAL', 'ROLLBACK')
 WAIT = 'wait'                 # answer of a health check: the trial has not begun yet, the deadline moves
+UNTRIED = 'untried'           # the same, and nothing is trying it now: it waits for a project that works
 _VERSION_DIR = re.compile(r'^\d+\.\d+\.\d+(?:-rc\d+)?-[0-9a-f]{40,64}$')
 
 
@@ -73,6 +74,17 @@ def message_installing(version):
 
 def message_updated(version):
     return 'Updated to %s.' % version_name(version)
+
+
+def message_untried(version, previous):
+    return ('Version %s is installed and will be tried as soon as a project works with it. If it does not work, '
+            'Orchestrator goes back to version %s by itself.'
+            % (version_name(version), version_name(previous) or 'previous'))
+
+
+def message_detached():
+    return ('This project works without automatic updates for now, because the folder "manager" of the project could '
+            'not be written. Will try again at the next start.')
 
 
 def message_rolled_back(version, previous, reason=''):
@@ -119,15 +131,16 @@ def message_install_later(version, reason, next_check, now=None, tz=None):
 
 
 LEVELS = {'available': 'INFO', 'waiting': 'INFO', 'installing': 'INFO', 'updated': 'OK',
-          'rolled_back': 'ERROR', 'retry_later': 'WARN', 'rejected': 'WARN', 'withdrawn': 'INFO'}
+          'rolled_back': 'ERROR', 'retry_later': 'WARN', 'rejected': 'WARN', 'withdrawn': 'INFO',
+          'untried': 'INFO', 'detached': 'WARN'}
 
 
 @dataclass
 class Result:
     """Outcome of one updater action.
 
-    kind: up_to_date | not_due | available | waiting | installing | trial |
-          updated | rolled_back | retry_later | rejected | withdrawn | locked |
+    kind: up_to_date | not_due | available | waiting | installing | trial | untried |
+          detached (parent.py) | updated | rolled_back | retry_later | rejected | withdrawn | locked |
           unsupported | idle
     message: text for activity.log ('' = nothing worth logging)
     """
@@ -240,8 +253,12 @@ def _usable(record):
 
 
 def usable_record(value):
-    """The same for a value read from a file that may hold anything."""
-    return _usable(_record(value))
+    """The same for a value read from a file that may hold anything. None also if the folder cannot be read
+    now: nothing could be started from it."""
+    try:
+        return _usable(_record(value))
+    except OSError:
+        return None
 
 
 def usable_pointer(root):
@@ -339,7 +356,8 @@ class Updater:
     current: record or version string of the base installation in use.
     gate: ActivityGate-like object with `report()`; None means no project.
     health: callable(record) -> True (works) / False (broken) / None (not yet known) /
-            WAIT (the trial has not begun, for example a step has to finish first).
+            WAIT (the trial has not begun, for example a step has to finish first) /
+            UNTRIED (no project is working: the trial stays open, however long, until one does).
     on_switch: callable(record) after the selected engine changed (restart hook);
                repeated if a crash made it uncertain that it was called, or if it raised.
     """
@@ -619,6 +637,10 @@ class Updater:
             self._extra = []     # not saved: it is said again when it is
             return self._retry(classify_error(ex))
 
+    def report_local(self, ex):
+        """Result for an error on the runtime folder met by the parent: said once, together with those of step()."""
+        return self._retry(classify_local_error(ex), save=False)
+
     def _retry(self, reason, save=True, version=None):
         now = self.clock()
         key = (reason, version_name(version) if version else None)
@@ -709,10 +731,13 @@ class Updater:
             verdict = self.health(record)
         except Exception:
             verdict = None  # unknown: the deadline decides
-        if verdict == WAIT:
+        if verdict in (WAIT, UNTRIED):
             if (self.s['trial_deadline'] or 0) < now + self.trial_seconds / 2:
                 self.s['trial_deadline'] = now + self.trial_seconds
                 self.save()
+            if verdict == UNTRIED:
+                previous = usable_record(self.s['previous']) or self.base
+                return Result('untried', message_untried(record, previous), version_name(record))
             return Result('trial', version=version_name(record))
         if verdict is True and not self.s['switch_failed']:
             self.s.update(phase='IDLE', trial_started=None, trial_deadline=None, rollback_reason=None)

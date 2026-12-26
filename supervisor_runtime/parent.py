@@ -14,8 +14,13 @@ no difference. What is new is the change of version, which every parent of the i
 Files of a project: ``manager/parent.json`` (this parent, for the others), ``manager/state.json`` (RC7 protocol,
 read by the engine: orchestrator/core/managed.py) and ``manager/ready.json`` (written by the engine).
 
-An engine is never killed while it works. The only one that can be ended is a new version that did not become
-ready in time: it has not started any step.
+An engine is never killed while it works. The only one that can be ended is one that has not been told to begin:
+it has not started any step.
+
+An error on a file never ends the parent and never keeps the project from working. If the folder of the updates
+cannot be used, a version already confirmed is started and the update is tried again later; if the parent
+cannot write in ``manager/``, the engine is started without this protocol (``linked`` is False): it is restarted
+after a crash as usual, but does not change version. A new version is never tried in these conditions.
 
 Only the standard library; no engine imports.
 """
@@ -26,14 +31,16 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .inuse import EngineUse, held
-from .local import locked, read, write
+from .inuse import WAIT_SECONDS, EngineUse, held
+from .local import locked, pid_exists, read, write
 from .manager import BACKOFF, PROBATION_SECONDS, SHORT_CRASH
 from .releases import engine_env
-from .updates import SWITCH_LOCK, WAIT, read_journal, selected_engine, usable_record, version_name
+from .updates import (LOCK_FILE, SWITCH_LOCK, UNTRIED, WAIT, Result, confirmed_engine, message_detached, read_journal,
+                      selected_engine, usable_record, version_name)
 
 MARK = 'ork'                  # manager/state.json written here, not by the RC7 parent
 PARENT_FILE = 'parent.json'
@@ -43,6 +50,9 @@ START_LOOP_SECONDS = 0.2
 UPDATE_SECONDS = 5.0          # between two looks at the update journal (the look online is every hour)
 SOAK_SECONDS = 60             # a new version must work this long before it is confirmed
 ABORT_SECONDS = 60            # a new version that was asked to give up has this long to end
+ABORT_TELL_SECONDS = 20       # no message can be written to a new version to give up: then it is ended
+ACTIVE_TELL_SECONDS = 40      # the same for the message to begin. Both less than cli.PARENT_WAIT_SECONDS (60),
+                              # after which an engine without an answer works by itself
 POSTPONE_SECONDS = 900        # an installation that cannot go on (a project cannot be checked) waits this long
 EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
 CARRIED_OUT = '.carried-out.json'  # a stop carried out that no saved state records (engine, V43)
@@ -63,7 +73,8 @@ def live_parent(instance):
     if not lock.exists() or not locked(lock):
         return None
     data = _dict(Path(instance) / 'manager' / PARENT_FILE)
-    return data if data.get('phase') else None
+    # A file that an earlier parent left, and this one could not replace, says nothing.
+    return data if data.get('phase') and pid_exists(data.get('pid')) else None
 
 
 def protected(instance):
@@ -74,7 +85,10 @@ def protected(instance):
 
 def trial_health(instances, default, *, clock=time.time, soak=SOAK_SECONDS):
     """``health`` for the Updater: the new version works when every project that is running has worked with it
-    for ``soak`` seconds. With no project running, ``default`` (does the version start at all?) decides."""
+    for ``soak`` seconds. With no project at work it is not confirmed: UNTRIED, unless ``default`` (does the
+    version start at all? asked once) already says that it does not work."""
+    starts = {}
+
     def health(record):
         used = waiting = False
         for instance in instances():
@@ -97,7 +111,11 @@ def trial_health(instances, default, *, clock=time.time, soak=SOAK_SECONDS):
             used = True
         if waiting:
             return WAIT
-        return True if used else default(record)
+        if used:
+            return True
+        if record['path'] not in starts:
+            starts[record['path']] = default(record)
+        return False if starts[record['path']] is False else UNTRIED
     return health
 
 
@@ -161,11 +179,12 @@ class ProjectParent:
         self.policy = policy
         self.updater = updater
         self.others = others
+        self.announce = announce
         self.denial = denial
         self.approve_by = approve_by
         self.python = python
         self.clock, self.monotonic, self.sleep, self.spawn = clock, monotonic, sleep, spawn
-        self.worker = UpdateWorker(updater, announce, threaded)
+        self.worker = UpdateWorker(updater, self.update_results, threaded)
         self.directory = self.instance / 'manager'
         self.log = self.instance / 'logs' / 'supervisor.log'
         self.phase = 'STARTING'
@@ -181,6 +200,13 @@ class ProjectParent:
         self.failures = 0
         self.postponed = 0              # clock: no new drain before this
         self.next_update = 0.0          # monotonic
+        self.blocked = 0                # clock: the folder of the updates could not be used, no change before this
+        self.linked = True              # the engine and this parent speak through manager/
+        self.unlink = False             # the next engine is started without
+        self.unsaved = False            # parent.json could not be written
+        self.untold = None              # monotonic: since when a message to the engine cannot be written
+        self.recovering = False         # the engine was last started after a crash
+        self.old_stop = None            # stop already in service.json when an engine was last started
         self.handled = set()            # requests already there when an engine was last started
         self.result = None              # exit code: the parent has finished
 
@@ -196,18 +222,46 @@ class ProjectParent:
             pass
 
     def save(self):
-        """Tell the other parents. If it cannot be written they see an older state, or none: they wait."""
+        """Tell the other parents. If it cannot be written they see an older state, or none: they wait, and
+        step() tries again. True if written."""
         try:
             write(self.directory / PARENT_FILE, {
                 'schema': 1, 'pid': os.getpid(), 'phase': self.phase, 'engine': self.engine, 'trial': self.trial,
-                'nonce': self.nonce, 'active_since': self.active_since, 'failed': self.failed})
+                'nonce': self.nonce, 'active_since': self.active_since, 'failed': self.failed,
+                'postponed': max(self.postponed, self.blocked)})
+            self.unsaved = False
         except OSError as ex:
-            self.note('parent state not saved: ' + type(ex).__name__)
+            if not self.unsaved:
+                self.note('parent state not saved: ' + type(ex).__name__)
+            self.unsaved = True
+        return not self.unsaved
 
     def tell_engine(self, phase, candidate=None):
-        write(self.directory / 'state.json', {
-            'schema': 1, 'parent': MARK, 'desired': 'RUN', 'phase': phase, 'nonce': self.nonce,
-            'candidate': candidate})
+        """True if the engine can read the message. If not, the caller tries again at the next step and its own
+        phase does not change meanwhile."""
+        try:
+            write(self.directory / 'state.json', {
+                'schema': 1, 'parent': MARK, 'desired': 'RUN', 'phase': phase, 'nonce': self.nonce,
+                'candidate': candidate})
+        except OSError as ex:
+            there = _dict(self.directory / 'state.json')
+            if there.get('nonce') != self.nonce or there.get('phase') != phase:   # else: an error after the change
+                if self.untold is None:
+                    self.untold = self.monotonic()
+                    self.note('message %s to the engine not written: %s' % (phase, type(ex).__name__))
+                return False
+        self.untold = None
+        return True
+
+    def untold_for(self, seconds):
+        return self.untold is not None and self.monotonic() - self.untold >= seconds
+
+    def terminate(self):
+        """Only for an engine that has not been told to begin."""
+        try:
+            self.proc.terminate()
+        except OSError:             # it has just ended
+            pass
 
     def _forget(self, *names):
         for name in names:
@@ -225,6 +279,11 @@ class ProjectParent:
         svc = self.service()
         return bool(svc.get('stopped_by_operator') or svc.get('stop_requested')
                     or any(name.endswith(CARRIED_OUT) for name in self.requests()))
+
+    def stop_seen(self):
+        """What tells one stop from another. An engine that starts clears it and changes ``started``."""
+        svc = self.service()
+        return svc.get('started'), svc.get('stopped_at'), {n for n in self.requests() if n.endswith(CARRIED_OUT)}
 
     def requests(self):
         try:
@@ -267,30 +326,106 @@ class ProjectParent:
         except Exception:
             return False
 
-    # -- engine
-    def launch(self, record, recover=False, locked_already=False):
-        if not locked_already:
-            with held(self.root / SWITCH_LOCK):  # not while the updater is changing the version
-                return self.launch(self.target() if record is None else record, recover, True)
-        use = None
-        if not record.get('base'):
-            use = EngineUse(self.root, record['path'])
-            if not use.acquire():       # removed or damaged meanwhile
-                record, use = self.base, None
+    def update_results(self, results):
+        self.announce(results)
+        if results and results[-1].kind == 'retry_later' and self.phase in ('DRAIN', 'PARKED'):
+            # The installation did not happen, for a reason that is not a step in progress: work meanwhile.
+            self.postponed = max(self.postponed, results[-1].next_check or 0)
+
+    # -- the folder of the updates may be impossible to use: no permission, disk full, file in use
+    def unavailable(self, ex):
+        self.blocked = self.clock() + POSTPONE_SECONDS
+        self.note('the folder of the updates cannot be used: ' + type(ex).__name__)
+        self.announce([self.updater.report_local(ex)])
+
+    @contextmanager
+    def switch(self, wait):
+        """switch.lock: True if held, False if another program has it, None if it cannot be used now."""
+        lock = held(self.root / SWITCH_LOCK, wait=wait)
+        try:
+            got = lock.__enter__()
+        except OSError as ex:
+            self.unavailable(ex)
+            yield None
+            return
+        try:
+            yield got
+        finally:
+            lock.__exit__(None, None, None)
+
+    def can_change(self):
+        """Before the engine is asked to stop for another version: could that version be installed and started?"""
+        with self.switch(0) as got:
+            if not got:
+                return False
+        try:
+            with held(self.root / LOCK_FILE, wait=0):
+                pass
+            record = self.target()
+            if not record.get('base'):
+                use = EngineUse(self.root, record['path'])
+                use.acquire()
+                use.release()
+        except OSError as ex:
+            self.unavailable(ex)
+            return False
+        return True
+
+    def confirmed(self):
+        """A version that has already worked: during a trial, the one before it."""
+        return confirmed_engine(self.root) or self.base
+
+    def on_trial(self, record):
         journal = read_journal(self.root)
-        self.trial = journal.get('phase') == 'TRIAL' and (journal.get('current') or {}).get('tag') == record['tag']
+        return journal.get('phase') == 'TRIAL' and (journal.get('current') or {}).get('tag') == record['tag']
+
+    # -- engine
+    def launch(self, recover=False):
+        # Not while the updater is changing the version. If that cannot be known, a confirmed version is safe.
+        with self.switch(WAIT_SECONDS) as got:
+            return self.start_engine(self.target() if got else self.confirmed(), recover)
+
+    def register(self, record):
+        """(record to start, its registered use or None)."""
+        if record.get('base'):
+            return record, None
+        use = EngineUse(self.root, record['path'])
+        try:
+            return (record, use) if use.acquire() else (self.base, None)    # removed or damaged meanwhile
+        except OSError as ex:
+            self.unavailable(ex)        # not registered, but the version selected or confirmed is not removed
+            return (self.confirmed() if self.on_trial(record) else record), None
+
+    def start_engine(self, record, recover=False):
+        """Call it while holding switch.lock, or with a confirmed version."""
+        record, use = self.register(record)
+        self.trial = self.on_trial(record)
+        self.nonce, self.active_since, self.phase = uuid.uuid4().hex, None, 'STARTING'
         self.engine = {k: record.get(k) for k in ('tag', 'path', 'base')}
-        self.use, self.nonce, self.active_since, self.phase = use, uuid.uuid4().hex, None, 'STARTING'
-        self.handled = self.requests()
+        self.handled, self.old_stop, self.untold = self.requests(), self.stop_seen(), None
         self._forget('ready.json', 'state.json')
-        self.save()
-        command = [self.python, '-m', 'orchestrator', '--instance', str(self.instance), 'start',
-                   '--parent-token', self.nonce]
+        self.linked = self.save() and not self.unlink
+        self.unlink = False
+        if not self.linked:
+            if self.trial:              # it could not be watched
+                if use:
+                    use.release()
+                record, use = self.register(self.confirmed())
+                self.trial = False
+                self.engine = {k: record.get(k) for k in ('tag', 'path', 'base')}
+            self.phase, self.active_since = 'ACTIVE', self.clock()
+            self._forget(PARENT_FILE)   # for the other parents this project does not take part
+            self.announce([Result('detached', message_detached())])
+        self.use, self.recovering = use, recover
+        command = [self.python, '-m', 'orchestrator', '--instance', str(self.instance), 'start']
+        if self.linked:
+            command += ['--parent-token', self.nonce]
         if recover:
             command.append('--recover-only')
         elif self.approve_by:
             command += ['--approve-plan', '--as', self.approve_by]
-        self.approve_by = None
+        if recover or not self.linked:
+            self.approve_by = None      # else kept until the engine has started: a new version may fail before
         self.started = self.monotonic()
         self.limit = self.started + PROBATION_SECONDS if self.trial else None
         self.note('starting version %s%s' % (version_name(record), ' (new, on trial)' if self.trial else ''))
@@ -309,7 +444,10 @@ class ProjectParent:
             self.use.release()
             self.use = None
         self._forget('state.json')
-        if self.stopped_by_person():
+        if self.unlink:                 # ended by this parent, before any work: started again without messages
+            return self.launch(self.recovering)
+        # A new version that crashes at once leaves in the file the stop of an earlier day: not a stop of now.
+        if self.stopped_by_person() and not (was_trial and self.stop_seen() == self.old_stop):
             self.note('stopped by the operator (exit %s): no restart' % code)
             return self.finish(EXIT_STOPPED)
         if code == EXIT_BUSY:
@@ -319,8 +457,9 @@ class ProjectParent:
             self.failed = self.engine['tag']    # seen by trial_health: the updater goes back for everybody
             self.note('version %s did not work here (exit %s): back to the version before'
                       % (version_name(self.engine), code))
+            self.next_update = 0        # the updater goes back now
             self.save()
-            return self.launch(None)
+            return self.launch()
         if phase == 'DRAIN':
             self.phase = 'PARKED'
             self.save()
@@ -362,6 +501,8 @@ class ProjectParent:
     # -- one step
     def step(self):
         self.update()
+        if self.unsaved and self.linked:
+            self.save()
         code = self.proc.poll() if self.proc is not None else None
         if self.proc is not None and code is not None:
             self.ended(code)
@@ -371,7 +512,7 @@ class ProjectParent:
             self.active()
         elif self.phase == 'ABORT' and self.monotonic() >= self.limit:
             self.note('the new version does not end by itself: ending it (it has not started any work)')
-            self.proc.terminate()
+            self.terminate()
             self.limit = self.monotonic() + ABORT_SECONDS
         elif self.phase == 'PARKED':
             self.parked()
@@ -393,10 +534,18 @@ class ProjectParent:
             self.worker.run(policy.auto, policy.auto)
 
     def starting(self):
+        if self.unlink:
+            return                      # it is ending
         ready = _dict(self.directory / 'ready.json')
         if ready.get('nonce') == self.nonce:
+            self.approve_by = None      # the plan is installed
             if not self.trial or ready.get('version') == version_name(self.engine):
-                self.tell_engine('ACTIVE')
+                if not self.tell_engine('ACTIVE'):
+                    if self.untold_for(ACTIVE_TELL_SECONDS):
+                        self.note('the engine cannot be told to begin: starting it again without messages')
+                        self.unlink = True
+                        self.terminate()
+                    return
                 self.phase, self.active_since = 'ACTIVE', self.clock()
                 self.save()
                 return
@@ -405,8 +554,14 @@ class ProjectParent:
             self.give_up('it did not become ready in time')
 
     def give_up(self, reason):
-        self.note('version %s: %s' % (version_name(self.engine), reason))
-        self.tell_engine('ABORT')
+        first = self.untold is None
+        told = self.tell_engine('ABORT')
+        if first:
+            self.note('version %s: %s' % (version_name(self.engine), reason))
+        if not told:
+            if not self.untold_for(ABORT_TELL_SECONDS):
+                return                  # starting() comes here again
+            self.terminate()
         self.phase, self.limit = 'ABORT', self.monotonic() + ABORT_SECONDS
         self.save()
 
@@ -414,20 +569,33 @@ class ProjectParent:
         if self.trial and read_journal(self.root).get('phase') not in ('TRIAL', None):
             self.trial = False          # confirmed, or gone back: a later crash is an ordinary one
             self.save()
+        if not self.linked:
+            return
         if protected(self.instance):
+            if self.trial and self.active_since is not None:
+                self.active_since = None    # a pause is not work: the trial begins when it ends
+                self.save()
+            return
+        if self.active_since is None:
+            self.active_since = self.clock()
+            self.save()
+        if self.clock() < self.blocked:
             return
         waiting = self.pending()
-        if self.differs(self.target()) or (waiting and self.together()):
+        if (self.differs(self.target()) or (waiting and self.together())) and self.can_change():
+            if not self.tell_engine('DRAIN', {'tag': waiting or self.target()['tag']}):
+                return
             self.note('new version: waiting for the steps in progress to end')
             self.phase, self.trial = 'DRAIN', False
             self.save()
-            self.tell_engine('DRAIN', {'tag': waiting or self.target()['tag']})
 
     def parked(self):
         """The engine is stopped. It starts again as soon as the version is decided, or if there is no
         reason to wait any more; a request of the person (stop, answer, pause) never waits here."""
         asked = self.requests() - self.handled
-        with held(self.root / SWITCH_LOCK, wait=0) as got:
+        with self.switch(0) as got:
+            if got is None:
+                return self.start_engine(self.confirmed())
             if not got:
                 return
             target = self.target()
@@ -437,7 +605,7 @@ class ProjectParent:
                         return
                     self.postponed = self.clock() + POSTPONE_SECONDS
                     self.note('a project could not be checked: the installation is postponed')
-            self.launch(target, locked_already=True)
+            self.start_engine(target)
 
     def backoff(self):
         if self.requests() or self.monotonic() >= self.limit:
@@ -446,23 +614,29 @@ class ProjectParent:
                 self.note('automatic restart refused: ' + denial)
                 return self.finish(EXIT_STOPPED)
         if self.monotonic() >= self.limit:
-            self.launch(None, recover=True)
+            self.launch(recover=True)
 
     def begin(self):
         """An explicit start: forget a suspended restart and what an earlier parent left."""
-        (self.instance / 'state' / 'supervisor-hold.json').unlink(missing_ok=True)
         old = self.directory / 'state.json'
-        if old.exists() and _dict(old).get('parent') != MARK:
-            old.replace(self.directory / 'state-rc7.json')  # journal of an RC7 parent, not running now
+        try:
+            (self.instance / 'state' / 'supervisor-hold.json').unlink(missing_ok=True)
+            if old.exists() and _dict(old).get('parent') != MARK:
+                old.replace(self.directory / 'state-rc7.json')  # journal of an RC7 parent, not running now
+        except OSError as ex:
+            self.note('files of an earlier start not removed: ' + type(ex).__name__)
         self.updater.request_check()
-        self.launch(None)
+        self.launch()
 
     def run(self):
         """Exit code, like ``supervise``. Call it while holding the project's supervisor.lock."""
         try:
             self.begin()
             while self.result is None:
-                self.step()
+                try:
+                    self.step()
+                except OSError as ex:   # whatever file it was: the engine must not remain without its parent
+                    self.note('step of the parent not completed: ' + type(ex).__name__)
                 if self.result is None:
                     self.sleep(START_LOOP_SECONDS if self.phase == 'STARTING' else LOOP_SECONDS)
         except KeyboardInterrupt:

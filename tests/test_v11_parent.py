@@ -40,7 +40,8 @@ class Engine:
         self.world = world
         self.command = command
         self.instance = Path(command[command.index('--instance') + 1])
-        self.token = command[command.index('--parent-token') + 1]
+        self.token = command[command.index('--parent-token') + 1] if '--parent-token' in command else None
+        self.asked = None                                  # when it told the parent that it is ready
         self.version = ui.base_version(cwd)
         self.code = None
         self.active = self.draining = False
@@ -80,15 +81,21 @@ class Engine:
             return self.end(1)
         if mode == 'crash later' and self.active:
             return self.end(1)
-        if mode != 'hang':
+        if self.token is None:
+            self.active = True
+        elif mode != 'hang':
+            self.asked = self.asked or self.world.now
             write(self.instance / 'manager' / 'ready.json',
-                  {'nonce': self.token, 'pid': os.getpid(), 'version': self.version})
+                  {'nonce': self.token, 'pid': os.getpid(),
+                   'version': '9.9.9' if mode == 'wrong version' else self.version})
         told = read(self.instance / 'manager' / 'state.json', {})
-        if told.get('nonce') == self.token:
+        if self.token and told.get('nonce') == self.token:
             if told['phase'] == 'ABORT' and mode != 'hang':
                 return self.end(1)
             self.active = self.active or told['phase'] == 'ACTIVE'
             self.draining = told['phase'] == 'DRAIN'
+        if self.asked and self.world.now - self.asked >= 60:   # cli.PARENT_WAIT_SECONDS: works by itself
+            self.active = True
         inbox = self.instance / 'control' / 'inbox'
         for request in inbox.glob('*.json'):
             request.unlink()

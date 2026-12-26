@@ -314,10 +314,16 @@ def join_parent(svc, token, sleep=time.sleep, monotonic=time.monotonic):
     From then on the parent can ask for a stop between two steps (core/managed.py, check_drain). False: the
     parent gave this version up. A parent that ended meanwhile never keeps the work from starting."""
     from .core import managed
-    write_json(svc.instance / 'manager' / 'ready.json',
-               {'nonce': token, 'pid': os.getpid(), 'version': __version__, 'epoch': time.time()})
-    end = monotonic() + PARENT_WAIT_SECONDS
+    end, told = monotonic() + PARENT_WAIT_SECONDS, False
     while monotonic() < end:
+        if not told:
+            try:
+                write_json(svc.instance / 'manager' / 'ready.json',
+                           {'nonce': token, 'pid': os.getpid(), 'version': __version__, 'epoch': time.time()})
+            except OSError:     # disk full or file in use, perhaps only for a moment
+                sleep(0.5)
+                continue
+            told, end = True, monotonic() + PARENT_WAIT_SECONDS
         try:
             state = managed.state(svc.instance)
         except (OSError, ValueError):
@@ -328,7 +334,7 @@ def join_parent(svc, token, sleep=time.sleep, monotonic=time.monotonic):
             svc.manager_token = token
             return True
         sleep(0.1)
-    return True
+    return told     # never work if the parent cannot know it: it could take this engine for one that hangs
 
 
 def forget_ended_parent(instance):

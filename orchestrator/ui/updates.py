@@ -248,7 +248,9 @@ def look(instance, clock=time.time, pid_alive=_pid_alive):
                 busy, detail = False, 'not running'
     except (OSError, ValueError) as ex:
         busy, detail = None, 'could not be checked: ' + type(ex).__name__
-    return Shared(instance, st.name, busy, detail, st.engine in (RUNNING, PAUSED, STARTING), parent is not None)
+    later = parent.get('postponed') if parent else 0    # this parent cannot take part in an installation now
+    cooperating = parent is not None and not (type(later) in (int, float) and clock() < later)
+    return Shared(instance, st.name, busy, detail, st.engine in (RUNNING, PAUSED, STARTING), cooperating)
 
 
 class Projects:
@@ -295,9 +297,10 @@ def write_activity(instance, level, text, now=None, tz=None):
 
 
 class Announcer:
-    """Writes the results of the updater in the log of every project that is running. The wait for a step is
-    said once for each version, not at every look, and only in the project's own log: the parent of every
-    other project sees it and says it too."""
+    """Writes the results of the updater in the log of every project that is running. The wait for a step, or for
+    a project that tries the version, is said once for each version, not at every look, and only in the
+    project's own log: the parent of every other project sees it and says it too."""
+    OWN = ('waiting', 'untried', 'detached')
 
     def __init__(self, projects, own=None, clock=time.time, tz=None):
         self.projects, self.own, self.clock, self.tz = projects, own, clock, tz
@@ -306,10 +309,10 @@ class Announcer:
     def fresh(self, results):
         out = []
         for r in results:
-            if r.kind == 'waiting':
-                if self.waiting == r.version:
+            if r.kind in ('waiting', 'untried'):
+                if self.waiting == (r.kind, r.version):
                     continue
-                self.waiting = r.version
+                self.waiting = (r.kind, r.version)
             elif r.kind in ('installing', 'rolled_back', 'withdrawn'):
                 self.waiting = None
             if r.message:
@@ -327,7 +330,7 @@ class Announcer:
         if self.own and self.own not in folders:
             folders.append(self.own)
         for r in results:
-            for folder in folders if r.kind != 'waiting' else [self.own] if self.own else []:
+            for folder in folders if r.kind not in self.OWN else [self.own] if self.own else []:
                 write_activity(folder, r.level, r.message, self.clock(), self.tz)
 
 
@@ -469,11 +472,13 @@ def cmd_update(a, ctx, source=None):
             for r in announcer.fresh(results):
                 ctx.write(r.message, r.level)
             announcer.waiting = None
-            announcer([r for r in results if r.kind != 'waiting' and r.kind != 'retry_later'])
+            announcer([r for r in results if r.kind not in ('waiting', 'untried', 'retry_later')])
             last = results[-1] if results else None
             kinds = {r.kind for r in results}
             if 'updated' in kinds:
                 updater.prune()
+                return 0
+            if 'untried' in kinds:      # nothing works now: the next start is the real trial
                 return 0
             if 'rolled_back' in kinds:
                 return 1

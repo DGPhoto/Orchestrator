@@ -67,10 +67,13 @@ class Update(Installed, V03Case):
         self.source.tag('4.0.0', 1)
         self.assertEqual(self.orch_default('update'), 0, self.text)
         self.assertIn('A new version 4.0.0 is available', self.text)
-        self.assertIn('Updated to 4.0.0.', self.text)
+        self.assertIn('Version 4.0.0 is installed and will be tried as soon as a project works with it.', self.text)
+        self.assertIn('goes back to version 4.0.0-rc1 by itself', self.text)
+        self.assertNotIn('Updated to', self.text)          # nothing has worked with it yet
         self.assertEqual(self.selected(), 'engine/4.0.0')
+        self.assertEqual(self.journal()['phase'], 'TRIAL')
         self.assertEqual(self.orch_default('update'), 0)
-        self.assertIn('You have the latest version (4.0.0).', self.text)
+        self.assertIn('will be tried as soon as a project works with it', self.text)
 
     def test_check_only_looks(self):
         self.source.tag('4.0.0', 1)
@@ -102,7 +105,8 @@ class Update(Installed, V03Case):
         self.assertEqual(self.orch_default('update'), 0, self.text)
         log = (self.instance / 'logs' / 'activity.log').read_text(encoding='utf-8')
         self.assertIn('INFO      A new version 4.0.0 is available, it will be installed after the current task.', log)
-        self.assertIn('OK        Updated to 4.0.0.', log)
+        self.assertIn('INFO      Installing version 4.0.0.', log)
+        self.assertNotIn('Updated to', log)     # this engine still runs the version before
 
     def test_trial_that_fails(self):
         self.source.tag('4.0.0', 1)
