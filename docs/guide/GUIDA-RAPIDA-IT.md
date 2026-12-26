@@ -989,10 +989,38 @@ messaggio dopo `ork start` mostra il comando esatto).
 - Gli aggiornamenti automatici: voce 7 del menu, poi `2`, oppure la sezione 13.
 - Gli assistenti, il numero di coder e il controllo automatico: in questa versione non c'è un comando. La schermata
   delle impostazioni indica un file (`project.json`) che una persona esperta può modificare per te. Senza aiuto, crea di
-  nuovo il progetto: ferma Orkestrator (`ork stop`), avvia `ork new-project`, scrivi lo **stesso nome**, rispondi `y` a
-  `Replace it?` (sostituirlo?) e scegli la **stessa cartella del progetto** (con GitHub, incolla l'indirizzo dello
-  stesso repository). Il tuo programma resta com'è; le vecchie impostazioni, i task e la storia vanno in una cartella
-  di backup e l'elenco dei task parte vuoto.
+  nuovo il progetto, come spiegato qui sotto. Il nuovo elenco dei task parte vuoto.
+
+Per creare di nuovo un progetto tenuto in **una cartella su questo computer** o in **Google Drive**: ferma Orkestrator
+(`ork stop`), avvia `ork new-project`, scrivi lo **stesso nome**, rispondi `y` a `Replace it?` (sostituirlo?) e scegli la
+**stessa cartella del progetto**. Il tuo programma resta com'è; le vecchie impostazioni, i task e la storia vanno in una
+cartella di backup.
+
+Per creare di nuovo un progetto tenuto su **GitHub**:
+
+1. Aspetta che i task da conservare siano finiti e uniti, poi scrivi `ork stop`. Il lavoro non finito non viene copiato.
+2. Nella pagina GitHub del repository fai clic su **Code**, poi su **Download ZIP**, ed estrai il file. Ottieni una
+   cartella come `my-second-project-main`.
+3. Avvia `ork new-project` e scrivi **un altro nome**, per esempio `My second project 2`.
+4. Scegli GitHub e un repository **nuovo e vuoto**. Non usare il vecchio repository: il primo task si fermerebbe (vedi il
+   problema successivo).
+5. Quando la procedura chiede i file che hai già, scrivi la cartella estratta, per esempio
+   `~/Downloads/my-second-project-main`, e rispondi `y` quando chiede di mettere i file online.
+
+Il vecchio progetto e il suo repository, con tutta la storia, restano come sono.
+
+**"The online copy of the project already has a branch called orchestrator/t01..."** (la copia online ha già un branch
+con questo nome). Orkestrator tiene online il lavoro di ogni task sotto un nome proprio (un *branch*): `orchestrator/t01`
+per il task T01. Di solito la domanda compare quando un progetto è stato creato di nuovo sullo stesso repository GitHub:
+il nuovo T01 ha bisogno del nome già usato dal vecchio T01. La via più semplice è un repository nuovo, come spiegato
+sopra. Per restare sullo stesso repository:
+
+1. Nella pagina GitHub del repository apri l'elenco dei branch (**Branches**) e trova quello indicato nella domanda.
+2. Se il vecchio task era finito e unito, il suo lavoro è già nel progetto: elimina quel branch. Se **non** era unito,
+   eliminando il branch elimini il suo lavoro: chiedi prima a una persona esperta.
+3. Rispondi alla domanda con `1`, per esempio `ork answer Q-001 1`.
+
+La stessa domanda ritorna per ogni numero di task usato dal vecchio progetto.
 
 **Una nuova versione di Orkestrator.** Vedi la sezione 13.
 
@@ -1246,6 +1274,41 @@ Orkestrator, usa la voce 7 del menu.
 python3 -m orchestrator --instance "FOLDER" supervise --as NAME
 ```
 
-I task finiti con la versione 4 ci sono ancora. Se la versione 3 non riesce più a usare la cartella, rinominala, metti al
-suo posto la copia di sicurezza **con lo stesso nome** e avvia di nuovo. La copia conosce solo il lavoro fatto prima del
-passo 2; ciò che ha finito la versione 4 è ancora nel repository online.
+I task finiti con la versione 4 ci sono ancora. Questa è la via da preferire.
+
+### Se la versione 3 non riesce più a usare la cartella
+
+Usa la copia di sicurezza. La copia conosce solo il lavoro fatto prima del passo 2, mentre il repository online contiene
+anche ciò che ha finito la versione 4. Senza i comandi qui sotto la versione 3 si ferma con una domanda in italiano che
+dice `in quarantena`: ha trovato online del lavoro che non conosce.
+
+1. Con la versione 4 ferma, guarda i task e scrivi su un foglio quelli segnati `DONE`:
+
+```sh
+python3 -m orchestrator --instance "FOLDER" status
+```
+
+2. Rinomina la cartella, per esempio aggiungendo `-version4` al nome, e metti al suo posto la copia di sicurezza **con
+   lo stesso nome**. Non eliminare la cartella rinominata.
+3. Scrivi di nuovo il comando `status`. I task che hai segnato e che ora **non** sono `DONE` li ha finiti la versione 4.
+   **Prima di avviare la versione 3**, scrivi il primo comando una volta per ognuno di loro, con il suo numero al posto
+   di `TASK`. Salta quelli che non compaiono affatto nell'elenco. Poi scrivi una volta il secondo comando:
+
+```sh
+python3 -m orchestrator --instance "FOLDER" task suspend TASK --as NAME --reason "finished with version 4"
+python3 -m orchestrator --instance "FOLDER" integration accept REPOSITORY BRANCH --as NAME
+```
+
+   `REPOSITORY` e `BRANCH` sono in `project.json`: il primo è il nome sotto `repositories`, il secondo il nome sotto
+   `integration_branches`. Il primo comando evita che la versione 3 rifaccia il task, il secondo accetta la versione
+   online. Ogni risposta dice `in coda`: il comando verrà usato al prossimo avvio.
+4. Avvia la versione 3 con il comando `supervise` scritto sopra.
+
+I task sospesi restano `SUSPENDED`: il loro lavoro è nel repository online. Due casi non hanno una soluzione semplice:
+
+- un task che dipende da uno sospeso resta in attesa (`PENDING`);
+- un task che la versione 4 ha iniziato e non finito può fermarsi con `Il branch di sviluppo ... esiste già sul remoto`
+  (il suo branch è già online).
+
+In questi casi continua con la versione 4 e la cartella rinominata (ridalle il vecchio nome), oppure chiedi a una persona
+esperta.

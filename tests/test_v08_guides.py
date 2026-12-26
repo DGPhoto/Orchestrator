@@ -75,7 +75,7 @@ class Guides(unittest.TestCase):
             typed = [x for kind, body in blocks(found['earlier-version']) if kind == 'sh' for x in body.splitlines()]
             old = [x for x in typed if x.startswith('python3 -m orchestrator --instance "FOLDER" ')]
             used = {x.split('"FOLDER" ')[1].split()[0] for x in old}
-            self.assertEqual(used, {'stop', 'status', 'supervise'}, lang)
+            self.assertEqual(used, {'stop', 'status', 'supervise', 'task', 'integration'}, lang)
             self.assertLessEqual(used, set(sub.choices), lang)
 
     def test_windows_and_macos_warnings(self):

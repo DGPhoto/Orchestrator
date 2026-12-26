@@ -954,9 +954,36 @@ the exact command).
 - The automatic updates: menu choice 7, then `2`, or section 13.
 - The assistants, the number of coders and the automatic check: this version has no command for them. The settings
   screen names a file (`project.json`) that a technical person can change for you. Without help, create the project
-  again: stop Orkestrator (`ork stop`), run `ork new-project`, type the **same name**, answer `y` to `Replace it?`, and
-  choose the **same project folder** (with GitHub, paste the address of the same repository). Your program stays as it
-  is; the old settings, tasks and history go to a backup folder, and the list of tasks starts empty.
+  again, as explained here. The new list of tasks starts empty.
+
+To create again a project kept in **a folder on this computer** or in **Google Drive**: stop Orkestrator (`ork stop`),
+run `ork new-project`, type the **same name**, answer `y` to `Replace it?`, and choose the **same project folder**. Your
+program stays as it is; the old settings, tasks and history go to a backup folder.
+
+To create again a project kept on **GitHub**:
+
+1. Wait until the tasks you want to keep are finished and merged, then type `ork stop`. Unfinished work is not copied.
+2. On the GitHub page of the repository click **Code**, then **Download ZIP**, and extract the file. You get a folder
+   such as `my-second-project-main`.
+3. Run `ork new-project` and type **another name**, for example `My second project 2`.
+4. Choose GitHub and a **new, empty** repository. Do not use the old repository: the first task would stop (see the next
+   problem).
+5. When the wizard asks for the files you already have, type the extracted folder, for example
+   `~/Downloads/my-second-project-main`, and answer `y` when it asks to put the files online.
+
+The old project and its repository, with the whole history, stay as they are.
+
+**"The online copy of the project already has a branch called orchestrator/t01..."** Orkestrator keeps the work of each
+task online under a name of its own (a *branch*): `orchestrator/t01` for task T01. This question usually appears when a
+project was created again on the same GitHub repository: the new T01 needs the name that the old T01 used. The easiest way
+is a new repository, as explained above. To stay on the same repository:
+
+1. On the GitHub page of the repository open the list of branches (**Branches**) and find the one named in the question.
+2. If the old task was finished and merged, its work is already in your project: delete that branch. If it was **not**
+   merged, deleting the branch deletes its work: ask a technical person first.
+3. Answer the question with `1`, for example `ork answer Q-001 1`.
+
+The same question comes back for every task number that the old project used.
 
 **A new version of Orkestrator.** See section 13.
 
@@ -1206,6 +1233,40 @@ choice 7.
 python3 -m orchestrator --instance "FOLDER" supervise --as NAME
 ```
 
-The tasks finished with version 4 are still there. If version 3 cannot use the folder any more, rename it, put your backup
-copy in its place **with the same name**, and start again. The copy knows only the work done before step 2; what version 4
-finished is still in the online repository.
+The tasks finished with version 4 are still there. This is the way to prefer.
+
+### If version 3 cannot use the folder any more
+
+Use the backup copy. It knows only the work done before step 2, while the online repository also has what version 4
+finished. Without the commands below, version 3 stops with a question in Italian that says `in quarantena`: it found
+online work that it does not know.
+
+1. With version 4 stopped, look at the tasks and write down those marked `DONE`:
+
+```sh
+python3 -m orchestrator --instance "FOLDER" status
+```
+
+2. Rename the folder, for example by adding `-version4` to its name, and put your backup copy in its place **with the
+   same name**. Do not delete the renamed folder.
+3. Type the `status` command again. The tasks that you wrote down and that are **not** `DONE` now were finished by
+   version 4. **Before you start version 3**, type the first command once for each of them, with its number in place of
+   `TASK`. Skip those that are not in the list at all. Then type the second command once:
+
+```sh
+python3 -m orchestrator --instance "FOLDER" task suspend TASK --as NAME --reason "finished with version 4"
+python3 -m orchestrator --instance "FOLDER" integration accept REPOSITORY BRANCH --as NAME
+```
+
+   `REPOSITORY` and `BRANCH` are in `project.json`: the first is the name under `repositories`, the second the name under
+   `integration_branches`. The first command keeps version 3 from doing the task again, the second one accepts the online
+   version. Each answer says `in coda` (in the queue): the command is used at the next start.
+4. Start version 3 with the `supervise` command above.
+
+The suspended tasks stay `SUSPENDED`: their work is in the online repository. Two cases have no simple way out:
+
+- a task that depends on a suspended one keeps waiting (`PENDING`);
+- a task that version 4 began and did not finish can stop with `Il branch di sviluppo ... esiste già sul remoto` (its
+  branch is already online).
+
+In these cases go on with version 4 and the renamed folder (give it its old name again), or ask a technical person.
